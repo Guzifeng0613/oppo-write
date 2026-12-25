@@ -77,7 +77,7 @@ class StylusE2EInstrumentedTest {
     private fun shot(name: String) {
         sleep(500)
         Log.i(SHOT_TAG, name)
-        sleep(3600)
+        sleep(2800)
     }
 
     private fun milestone(msg: String) {
@@ -333,35 +333,60 @@ class StylusE2EInstrumentedTest {
         }
     }
 
-    // ==================== 主端到端验收 ====================
-
-    @Test
-    fun stylusFullWorkflowOnEmulator() {
+    private fun launchDemoActivity(cleanAll: Boolean): MainActivity {
         val appContext = context
-        // 授权测试用危险级自定义权限，保证 AMS 双击广播测试链路无权限拦截
         try {
             instrument.uiAutomation.executeShellCommand(
                 "pm grant ${appContext.packageName} com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK"
             ).close()
-        } catch (t: Throwable) {
-            Log.w(TAG, "pm grant app perm note: ${t.message}")
+        } catch (_: Throwable) {}
+        if (cleanAll) {
+            db.listDocs().forEach { db.deleteDoc(it.docHash) }
         }
-
-        // 清理旧测试残留，保证干净初始状态
-        db.listDocs().forEach { db.deleteDoc(it.docHash) }
-        ApiSettings.setBaseUrl(appContext, "http://10.0.2.2:18923/v1")
-        ApiSettings.setApiKey(appContext, "sk-mock-qa-key-2026")
-        ApiSettings.setModel(appContext, "gpt-4o-mini")
-        ApiSettings.setMode(appContext, TranslateMode.LOCAL)
-
+        onMain {
+            ApiSettings.setBaseUrl(appContext, "http://10.0.2.2:18923/v1")
+            ApiSettings.setApiKey(appContext, "sk-mock-qa-key-2026")
+            ApiSettings.setModel(appContext, "gpt-4o-mini")
+            ApiSettings.setMode(appContext, TranslateMode.LOCAL)
+        }
         val intent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)!!.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
         val activity = instrument.startActivitySync(intent) as MainActivity
-        sleep(7000)
+        sleep(if (cleanAll) 7000 else 6500)
+        ensureDemoDocOpen(activity)
+        return activity
+    }
 
-        // 0. 首页渲染就绪
+    private fun ensureDemoDocOpen(activity: MainActivity) {
+        val map = field<Map<Int, PdfPageView>>(activity, "pageViews")
+        val curInfo = field<Any>(activity, "currentDocInfo")
+        val curTitle = if (curInfo != null) (field<String>(curInfo, "title") ?: "") else ""
+        val docHash = if (curInfo != null) (field<String>(curInfo, "docHash") ?: "") else ""
+        if (map.isNullOrEmpty() || (!curTitle.contains("Attention") && !curTitle.contains("演示"))) {
+            milestone("ENSURE_DEMO fallback triggered, currentTitle='$curTitle'")
+            // 直接调用演示论文打开逻辑（与「打开内置演示论文」按钮一致）
+            val docs = db.listDocs()
+            val demo = docs.firstOrNull { it.title.contains("Attention") || it.title.contains("演示") }
+            if (demo != null) {
+                val m = activity.javaClass.getDeclaredMethod("openExistingDoc", demo.javaClass)
+                m.isAccessible = true
+                onMain { m.invoke(activity, demo) }
+                sleep(5000)
+            }
+        }
+        // 滚回顶部
+        onMain {
+            field<ScrollView>(activity, "pdfScrollView")?.scrollTo(0, 0)
+        }
+        sleep(500)
+    }
+
+    @Test
+    fun part1_highlightPreviewColorBarAndNoteBadge() {
+        val activity = launchDemoActivity(true)
         val pv0 = getPageView(activity, 0)
+        // 0. 首页渲染就绪
         getPageTextModel(pv0)
         sleep(1500)
         assertEquals("默认首页工具应为荧光笔", ToolMode.HIGHLIGHT.toString(), getToolMode(activity))
@@ -482,6 +507,34 @@ class StylusE2EInstrumentedTest {
         sleep(600)
         shot("06_badge_contrast_noted_h1_has_pencil_vs_pure_h2_no_icon")
 
+        milestone("PART1_COMPLETED_PASSED docHash=${pv0.docHash} h1=$h1Id h2=$h2Id")
+    }
+
+    @Test
+    fun part2_markdownIsolationAndBidirectionalIndexJump() {
+        val activity = launchDemoActivity(false)
+        setToolModeByButton(activity, "🖍 荧光笔")
+        val pv0 = getPageView(activity, 0)
+        getPageTextModel(pv0)
+        val docHash0 = pv0.docHash
+        val h1Db = db.getIndexes(docHash0).firstOrNull { it.noteText == NOTE_TEXT_BODY }
+            ?: throw AssertionError("找不到 part1 写入文本笔记的高亮，请先运行 part1")
+        val h1Id = h1Db.indexId
+        val h2Db = db.getIndexes(docHash0).firstOrNull { it.pageIndex == 0 && it.indexId != h1Id && !it.hasAnyNote() }
+            ?: throw AssertionError("找不到 part1 写入的纯荧光高亮，请先运行 part1")
+        val h2Id = h2Db.indexId
+        var pvLoc = IntArray(2)
+        var noteRoot: View? = null
+        // 先滚到 h1 附近使其可见
+        onMain {
+            val sv = field<ScrollView>(activity, "pdfScrollView")!!
+            pv0.getLocationOnScreen(pvLoc)
+            val r = pv0.getHighlightRectInView(h1Id)
+            if (r != null) {
+                sv.scrollBy(0, (pvLoc[1] + r.centerY() - 480f).toInt())
+            }
+        }
+        sleep(500)
         // 5. 再给 h1 添加 Markdown 批注，验证文本与 Markdown 独立存储互不覆盖
         val h1RectNow = pv0.getHighlightRectInView(h1Id)!!
         onMain { pv0.getLocationOnScreen(pvLoc) }
@@ -563,6 +616,16 @@ class StylusE2EInstrumentedTest {
             dismissAnyNotePopup(activity)
         }
 
+        milestone("PART2_COMPLETED_PASSED")
+    }
+
+    @Test
+    fun part3_penColorsDoubleTapPalmTranslationAndImport() {
+        val activity = launchDemoActivity(false)
+        val pv0 = getPageView(activity, 0)
+        getPageTextModel(pv0)
+        var pvLoc = IntArray(2)
+        val appContext = context
         // 7. 圆珠笔黑/红/蓝三色快选 + 停顿 500ms 自动画直线 + 橡皮擦除
         setToolModeByButton(activity, "✒ 圆珠笔")
         assertEquals("切换到圆珠笔模式", ToolMode.PEN.toString(), getToolMode(activity))
@@ -757,7 +820,8 @@ class StylusE2EInstrumentedTest {
         }
         sleep(600)
         val trModel = getPageTextModel(pv0)
-        val trLine = pickLine(trModel, 150f, 480f)
+        val usedRows = db.getIndexes(pv0.docHash).filter { it.pageIndex == 0 }.map { it.charStart }.toSet()
+        val trLine = pickLine(trModel, 200f, 560f)
         val tc = scrollLineIntoViewAndLocate(pv0, trLine)
         drawStylusPath(straightPath(tc[0], tc[1], tc[2], tc[3], steps = 12), stepDelayMs = 24L)
         // 等本地翻译浮窗出现（浮窗标题或引擎标签含“本地”）
@@ -876,7 +940,7 @@ class StylusE2EInstrumentedTest {
         shot("14_imported_second_pdf_annotated_before_restart")
 
         val allDocs = db.listDocs()
-        milestone("ALL_STYLUS_E2E_STEPS_PASSED docsInShelf=${allDocs.size} indexesDoc1=${db.getIndexes(pv0.docHash).size} indexesDoc2=${db.getIndexes(hlNew.docHash).size}")
+        milestone("PART3_COMPLETED_PASSED docsInShelf=${allDocs.size} indexesDoc1=${db.getIndexes(pv0.docHash).size} indexesDoc2=${db.getIndexes(hlNew.docHash).size}")
     }
 
     private fun expandPolyline(pts: List<Pair<Float, Float>>, sub: Int): List<Pair<Float, Float>> {
