@@ -26,6 +26,13 @@ object RenderAccelPrefs {
     fun isPrefetchEnabled(context: Context): Boolean = sp(context).getBoolean(K_PREFETCH, true)
     fun setPrefetchEnabled(context: Context, v: Boolean) { sp(context).edit().putBoolean(K_PREFETCH, v).apply() }
 
+    /** 荧光高亮厚度倍率（相对字高，默认 1.3x，可调范围 0.8x ~ 2.2x）。 */
+    fun getHighlightWidthScale(context: Context): Float =
+        sp(context).getFloat("highlight_width_scale", 1.3f).coerceIn(0.7f, 2.4f)
+    fun setHighlightWidthScale(context: Context, v: Float) {
+        sp(context).edit().putFloat("highlight_width_scale", v.coerceIn(0.7f, 2.4f)).apply()
+    }
+
     /**
      * 应用窗口刷新率偏好：开启时选择当前分辨率下屏幕支持的最高刷新率模式（如 OPPO Pad 5 Pro 的 120/144Hz），
      * 返回选中的刷新率 Hz。

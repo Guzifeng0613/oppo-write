@@ -23,13 +23,16 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 硬件加速与驱动中心（参考 Oronix「图形与驱动」交互理念独立实现）：
@@ -41,7 +44,7 @@ import kotlinx.coroutines.withContext
  */
 class GpuAccelActivity : Activity() {
 
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var uiScope: CoroutineScope
     private val density: Float get() = resources.displayMetrics.density
     private fun dp(v: Float): Int = (v * density + 0.5f).toInt()
 
@@ -61,6 +64,9 @@ class GpuAccelActivity : Activity() {
     private lateinit var releaseChipsRow: LinearLayout
     private lateinit var onlineStatusText: TextView
     private lateinit var recommendTopButton: Button
+    private lateinit var statusBanner: TextView
+    private var busyFlow: Boolean = false
+    private var resultDialog: AlertDialog? = null
 
     private var profile: GpuDeviceProfile? = null
     private var onlineCatalog: DriverCatalogLogic.OnlineCatalog? = null
@@ -78,6 +84,16 @@ class GpuAccelActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            runOnUiThread {
+                busyFlow = false
+                recommendTopButton.isEnabled = true
+                recommendTopButton.text = "一键安装并加速"
+                setBanner("操作出现异常已终止：${throwable.message ?: throwable.javaClass.simpleName}", false)
+                showResultDialog(false, "操作未完成", listOf("发生异常：${throwable.message ?: "未知异常"}", "阅读器主进程未受影响，当前仍使用系统原厂图形驱动。"))
+            }
+        }
+        uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main + handler)
         window.statusBarColor = COLOR_PRIMARY
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -104,8 +120,18 @@ class GpuAccelActivity : Activity() {
             setPadding(dp(12f), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        recommendTopButton = makeBtn("一键极速推荐配置", primary = true) { runOneTapRecommend() }
+        recommendTopButton = makeBtn("一键安装并加速", primary = true) { runOneTapRecommend() }
         topBar.addView(recommendTopButton)
+
+        statusBanner = TextView(this).apply {
+            text = "就绪：可直接离线安装内置驱动，或点右上角一键安装并自检加速效果"
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COLOR_INK)
+            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            background = rounded(Color.rgb(224, 231, 255), 0f)
+        }
+        root.addView(statusBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val scroll = ScrollView(this)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -125,8 +151,8 @@ class GpuAccelActivity : Activity() {
 
         // 卡片 3：内置离线驱动包
         val bundledCard = cardColumn()
-        bundledCard.addView(sectionTitle("骁龙 GPU 驱动 · 内置离线包（点一下直接安装）"))
-        bundledCard.addView(subText("已把适配骁龙 8 至尊版（Adreno 840）等芯片的核心驱动包放进 APK：A8xx（你的专属推荐）、Banners-AIO（全系合并）、Standard（6/7 系通用）。不联网也能点一下秒装，自动核对官方 SHA-256。"))
+        bundledCard.addView(sectionTitle("内置离线驱动（点一下安装）"))
+        bundledCard.addView(subText("无需联网即可安装，自动校验完整性并做硬件自检。"))
         bundledListColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bundledCard.addView(bundledListColumn)
         content.addView(bundledCard, cardLp())
@@ -143,7 +169,7 @@ class GpuAccelActivity : Activity() {
         })
         onlineHeader.addView(makeBtn("刷新列表", primary = false) { loadOnlineCatalog(force = true) })
         onlineCard.addView(onlineHeader)
-        onlineCard.addView(subText("驱动来源：Mesa Turnip 公开构建（The412Banner/Banners-Turnip），索引目录与 Oronix 相同（oronix-packages/drivers.json）。下载强制官方 SHA-256 校验，镜像篡改无法通过校验。"))
+        onlineCard.addView(subText("在线下载 Mesa Turnip 公开构建驱动，下载后自动校验完整性。"))
 
         val importRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6f), 0, dp(6f)) }
         importRow.addView(makeBtn("📁 本地导入驱动包 (.zip / .so)", primary = false) { pickLocalDriverFile() })
@@ -166,12 +192,21 @@ class GpuAccelActivity : Activity() {
         onlineCard.addView(onlineListColumn)
         content.addView(onlineCard, cardLp())
 
-        // 卡片 5：说明
+        // 卡片 5：极简说明入口（原理详情点开才看，主界面干净）
         val noteCard = cardColumn()
-        noteCard.addView(sectionTitle("关于硬件驱动与加速的说明"))
-        noteCard.addView(subText("1. 你的阅读器界面、PDF 与笔迹本身由 Android 系统图形栈使用厂商预装的官方 Adreno 驱动加速（在下方开关中可进一步开启 GPU 硬件层与 144Hz 高刷跟手）。"))
-        noteCard.addView(subText("2. 本页安装的 Turnip 驱动包为开源 Mesa Vulkan 驱动（MIT 许可），保存在应用私有目录内，不修改系统分区；启用后会生成标准 Vulkan ICD 配置（icd.json），供应用内 Vulkan 渲染/计算组件优先调用。"))
-        noteCard.addView(subText("3. 点「自检」会在一次性独立子进程（:gpuprobe）中真实加载该驱动并创建 Vulkan 实例、读出 GPU 设备名；若驱动导致崩溃或超时，只会终止子进程并触发熔断隔离，绝不影响你的论文与阅读器。"))
+        noteCard.addView(TextView(this).apply {
+            text = "驱动与加速原理说明 ›"
+            textSize = 13f
+            setTextColor(COLOR_PRIMARY)
+            setPadding(0, dp(2f), 0, dp(2f))
+            setOnClickListener {
+                AlertDialog.Builder(this@GpuAccelActivity)
+                    .setTitle("驱动与加速说明")
+                    .setMessage("1. 阅读器界面、PDF 与笔迹由系统原厂驱动硬件加速，高刷与预渲染开关可降低延迟、加快翻页。\n\n2. 本页安装的 Turnip 为开源 Vulkan 驱动，保存在应用私有目录内，不修改系统分区；启用后生成 ICD 配置供应用内 Vulkan 组件调用。\n\n3. 「自检」在独立子进程中真实加载驱动并初始化 GPU 设备，失败或超时只会隔离该驱动并自动回退原厂，不影响你的论文和阅读。")
+                    .setPositiveButton("知道了", null)
+                    .show()
+            }
+        })
         content.addView(noteCard, cardLp())
 
         profile = GpuDeviceProbe.probe(this)
@@ -308,8 +343,8 @@ class GpuAccelActivity : Activity() {
         switchCardColumn.addView(sectionTitle("阅读器 GPU 加速开关（点开关立即生效）"))
 
         addSwitchRow(
-            title = "笔迹与荧光 GPU 硬件加速层",
-            desc = "开启后荧光标记层与手写笔迹层交由 GPU 硬件纹理缓存渲染，滚动大页 PDF 更顺滑",
+            title = "荧光与笔迹离屏纹理层",
+            desc = "纹理缓存加速（超长页面建议关闭防卡顿）",
             initial = RenderAccelPrefs.isOverlayGpuLayerEnabled(this)
         ) { enabled ->
             RenderAccelPrefs.setOverlayGpuLayerEnabled(this, enabled)
@@ -317,8 +352,8 @@ class GpuAccelActivity : Activity() {
         }
 
         addSwitchRow(
-            title = "高刷新率跟手模式（最高 144Hz）",
-            desc = "OPPO Pad 5 Pro 支持最高 144Hz 屏幕刷新率，开启后可降低手写笔轨迹显示延迟",
+            title = "高刷新率跟手",
+            desc = "开启屏幕最高刷新率，降低手写延迟",
             initial = RenderAccelPrefs.isHighRefreshEnabled(this)
         ) { enabled ->
             RenderAccelPrefs.setHighRefreshEnabled(this, enabled)
@@ -328,8 +363,8 @@ class GpuAccelActivity : Activity() {
         }
 
         addSwitchRow(
-            title = "相邻页预渲染缓存",
-            desc = "提前渲染前后相邻页 PDF 位图到内存缓存，翻页秒开不等待",
+            title = "相邻页预渲染",
+            desc = "提前渲染相邻页，翻页秒开",
             initial = RenderAccelPrefs.isPrefetchEnabled(this)
         ) { enabled ->
             RenderAccelPrefs.setPrefetchEnabled(this, enabled)
@@ -524,31 +559,130 @@ class GpuAccelActivity : Activity() {
 
     /* ==================== 安装 / 启用 / 卸载 / 自检 动作 ==================== */
 
-    private fun startInstallAsset(asset: DriverAsset, autoEnableAfterInstall: Boolean = true) {
-        if (!installingKeys.add(asset.key)) return
+    private fun setBanner(text: String, success: Boolean?) {
+        if (!::statusBanner.isInitialized) return
+        statusBanner.text = text
+        when (success) {
+            null -> { // 进行中：靛蓝底
+                statusBanner.background = rounded(Color.rgb(224, 231, 255), 0f)
+                statusBanner.setTextColor(Color.rgb(49, 46, 129))
+            }
+            true -> { // 成功：绿色底
+                statusBanner.background = rounded(Color.rgb(209, 250, 229), 0f)
+                statusBanner.setTextColor(Color.rgb(6, 95, 70))
+            }
+            false -> { // 失败：红色底
+                statusBanner.background = rounded(Color.rgb(254, 226, 226), 0f)
+                statusBanner.setTextColor(Color.rgb(153, 27, 27))
+            }
+        }
+    }
+
+    private fun showResultDialog(success: Boolean, title: String, lines: List<String>, negativeText: String? = null, onNegative: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            runCatching { resultDialog?.dismiss() }
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(22f), dp(8f), dp(22f), dp(4f))
+            }
+            val statusTv = TextView(this).apply {
+                text = if (success) "✓ 成功" else "✕ 未完成 / 未通过"
+                textSize = 15f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(if (success) COLOR_GREEN else COLOR_RED)
+                setPadding(0, 0, 0, dp(10f))
+            }
+            container.addView(statusTv)
+            for (line in lines) {
+                container.addView(TextView(this).apply {
+                    text = line
+                    textSize = 13.5f
+                    setTextColor(COLOR_INK)
+                    setLineSpacing(0f, 1.25f)
+                    setPadding(0, dp(3f), 0, dp(3f))
+                })
+            }
+            val builder = AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(container)
+                .setPositiveButton("知道了", null)
+            if (negativeText != null) {
+                builder.setNegativeButton(negativeText) { _, _ -> onNegative?.invoke() }
+            }
+            resultDialog = builder.show()
+        }
+    }
+
+    private fun startInstallAsset(asset: DriverAsset, autoEnableAfterInstall: Boolean = true, fromOneTap: Boolean = false, preAcceleratedHz: Float? = null) {
+        if (!installingKeys.add(asset.key)) {
+            showResultDialog(false, "正在安装中", listOf("驱动 ${asset.variant} 正在安装或自检，请勿重复点击，稍等片刻即可看到结果弹窗。"))
+            return
+        }
+        busyFlow = true
+        recommendTopButton.isEnabled = false
+        recommendTopButton.text = "正在配置…"
+        setBanner(if (asset.isBundled) "正在安装 ${asset.variant}（内置离线包）…" else "正在下载安装 ${asset.variant}（${asset.tag}）…", null)
         refreshAllLists()
-        toast(if (asset.isBundled) "开始安装 ${asset.variant}（内置离线包）…" else "开始下载安装 ${asset.variant}（${asset.tag}）…")
         uiScope.launch {
+            var installedItem: InstalledDriver? = null
+            var installError: String? = null
             try {
                 val item = GpuDriverStore.installOnlineWithProgress(this@GpuAccelActivity, asset, object : GpuDriverStore.ProgressListener {
                     override suspend fun onStage(stage: String, percent: Int) {
-                        withContext(Dispatchers.Main) { updateProgressUi(asset.key, stage, percent) }
+                        withContext(Dispatchers.Main) {
+                            updateProgressUi(asset.key, stage, percent)
+                            setBanner("${asset.variant}：$stage（$percent%）", null)
+                        }
                     }
                 })
-                updateProgressUi(asset.key, "安装完成", 100)
-                toast("驱动 ${item.asset.variant} 安装成功！SHA-256 与 ELF 校验通过")
-                if (autoEnableAfterInstall) {
-                    enableDriverInternal(item, runProbeAfter = true)
-                } else {
-                    refreshAllLists()
-                }
-            } catch (e: Exception) {
-                toast("安装未完成：${e.message ?: "未知错误"}")
-                refreshAllLists()
-            } finally {
-                installingKeys.remove(asset.key)
-                refreshAllLists()
+                installedItem = item
+                updateProgressUi(asset.key, "文件安装完成", 100)
+                setBanner("✓ 驱动文件安装成功（SHA-256 校验通过），正在启用并自检…", true)
+            } catch (t: Throwable) {
+                installError = t.message ?: t.javaClass.simpleName
             }
+
+            val newItem = installedItem
+            if (newItem == null || installError != null) {
+                installingKeys.remove(asset.key)
+                busyFlow = false
+                recommendTopButton.isEnabled = true
+                recommendTopButton.text = "一键安装并加速"
+                refreshAllLists()
+                val msg = installError ?: "安装未返回结果"
+                setBanner("安装失败：$msg", false)
+                showResultDialog(false, "驱动安装失败", listOf(
+                    "驱动：${asset.variant}（${asset.tag}）",
+                    "失败原因：$msg",
+                    "内置包不依赖网络；若使用在线包请检查网络后重试。",
+                    "你的阅读器与系统原厂驱动未受影响，可继续正常使用。"
+                ))
+                return@launch
+            }
+
+            // 安装成功：清除旧的熔断标记以便重新检测，随后启用并自检
+            GpuDriverStore.resetBreakerForSha(this@GpuAccelActivity, newItem.realSha256)
+            if (!autoEnableAfterInstall) {
+                installingKeys.remove(asset.key)
+                busyFlow = false
+                recommendTopButton.isEnabled = true
+                recommendTopButton.text = "一键安装并加速"
+                refreshAllLists()
+                setBanner("✓ ${newItem.asset.variant} 安装成功（SHA-256 校验通过），可在卡片上点击「启用」", true)
+                showResultDialog(true, "驱动安装成功", listOf(
+                    "驱动名称：${newItem.asset.variant}（${newItem.asset.tag}）",
+                    "驱动文件：${newItem.metaDriverName.ifBlank { "Mesa Turnip" }} ${newItem.metaDriverVersion}",
+                    "完整性校验：SHA-256 与 ELF 格式校验全部通过 ✓",
+                    "存放位置：应用私有目录（未修改系统分区）",
+                    "当前状态：已安装，尚未启用（点卡片上的「启用」即可启用并自检）"
+                ))
+                return@launch
+            }
+
+            installingKeys.remove(asset.key)
+            enableAndProbeFlow(newItem, preAcceleratedHz)
         }
     }
 
@@ -566,60 +700,168 @@ class GpuAccelActivity : Activity() {
     }
 
     private fun enableDriver(installed: InstalledDriver) {
-        // 熔断状态检查：未解除熔断时先弹窗提示，允许用户选择只启用存档或先自检
+        if (busyFlow) {
+            showResultDialog(false, "正在处理中", listOf("当前已有安装或自检任务进行中，请稍候。"))
+            return
+        }
         if (GpuDriverStore.isBlockedSha(this, installed.realSha256)) {
             AlertDialog.Builder(this)
-                .setTitle("该驱动处于熔断保护状态")
-                .setMessage("它此前在本机自检加载时发生过异常。建议先切回原厂驱动，或选择其他变体。仍要尝试先重置保护再自检吗？")
-                .setPositiveButton("重置并自检") { _, _ ->
+                .setTitle("该驱动此前触发了熔断保护")
+                .setMessage("上次自检时该驱动加载异常或超时。要解除保护并重新尝试自检吗？")
+                .setPositiveButton("重置并重新自检") { _, _ ->
                     GpuDriverStore.resetBreakerForSha(this, installed.realSha256)
-                    runProbeFor(installed, enableIfOk = true)
+                    enableAndProbeFlow(installed)
                 }
                 .setNegativeButton("取消", null)
                 .show()
             return
         }
-        enableDriverInternal(installed, runProbeAfter = true)
+        enableAndProbeFlow(installed)
     }
 
     private fun enableDriverInternal(installed: InstalledDriver, runProbeAfter: Boolean) {
         GpuDriverStore.setActiveKey(this, installed.key)
-        toast("已启用驱动 ${installed.asset.variant}，正在后台自检兼容性…")
         refreshAllLists()
-        if (runProbeAfter) {
-            runProbeFor(installed, enableIfOk = false)
+        if (runProbeAfter) runProbeFor(installed, enableIfOk = false)
+    }
+
+    /** 启用驱动并执行子进程自检：全程顶部常驻横幅更新 + 完成必弹结果对话框（不依赖 Toast）。 */
+    private fun enableAndProbeFlow(installed: InstalledDriver, preAcceleratedHz: Float? = null) {
+        busyFlow = true
+        probingKeys.add(installed.key)
+        recommendTopButton.isEnabled = false
+        recommendTopButton.text = "自检中…"
+        GpuDriverStore.resetBreakerForSha(this@GpuAccelActivity, installed.realSha256)
+        GpuDriverStore.setActiveKey(this, installed.key)
+        refreshAllLists()
+        setBanner("已启用 ${installed.asset.variant}，正在独立子进程中做 Vulkan 硬件自检（约需几秒）…", null)
+
+        uiScope.launch {
+            var outcome: DriverProbeOutcome? = null
+            var thrown: Throwable? = null
+            try {
+                outcome = withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(26_000L) {
+                        try {
+                            GpuDriverProbeRunner.probeIsolated(this@GpuAccelActivity, installed)
+                        } catch (t: Throwable) {
+                            DriverProbeOutcome(false, false, "自检过程发生异常", "子进程自检抛异常：${t.message ?: t.javaClass.simpleName}")
+                        }
+                    }
+                }
+                if (outcome == null) {
+                    outcome = DriverProbeOutcome(false, false, "自检超时未返回", "超过 26 秒未收到自检子进程返回结果，已终止等待。请尝试切回原厂驱动或更换其他驱动变体。")
+                }
+            } catch (t: Throwable) {
+                thrown = t
+            }
+
+            probingKeys.remove(installed.key)
+            busyFlow = false
+            recommendTopButton.isEnabled = true
+            recommendTopButton.text = "一键安装并加速"
+
+            val o = outcome ?: DriverProbeOutcome(false, false, "自检异常终止", thrown?.message ?: "未知异常")
+            val hz = try { RenderAccelPrefs.applyRefreshRate(this@GpuAccelActivity) } catch (_: Throwable) { RenderAccelPrefs.currentRefreshRate(this@GpuAccelActivity) }
+            refreshAllLists()
+            renderSwitchCard()
+
+            // 读取自检落盘后的最新驱动状态
+            val latest = GpuDriverStore.listInstalled(this@GpuAccelActivity).firstOrNull { it.key == installed.key } ?: installed
+            val activeNow = GpuDriverStore.getActiveKey(this@GpuAccelActivity) == installed.key
+
+            if (o.verified && activeNow) {
+                profile = try { GpuDeviceProbe.probe(this@GpuAccelActivity, forceRefresh = true) } catch (_: Throwable) { profile }
+                renderDeviceCard()
+                val gpuName = latest.probeDeviceName.ifBlank { profile?.sysVulkanDeviceName ?: "Adreno GPU" }
+                val vkVer = latest.probeApiVersion.ifBlank { profile?.sysVulkanApiVersion ?: "" }
+                setBanner("✓ 安装与加速配置成功：${installed.asset.variant} · $gpuName · ${"%.1f".format(hz)} Hz", true)
+                showResultDialog(true, "加速配置成功（已安装并通过硬件自检）", listOf(
+                    "驱动变体：${installed.asset.variant}（${installed.asset.tag}）",
+                    "驱动版本：${installed.metaDriverVersion.ifBlank { installed.metaDriverName.ifBlank { "Mesa Turnip" } }}",
+                    "GPU 设备：$gpuName",
+                    "Vulkan API：${if (vkVer.isNotBlank()) "Vulkan $vkVer" else "已就绪"}",
+                    "真机自检：Vulkan 实例与逻辑设备 VkDevice 创建成功 ✓",
+                    "当前生效加速状态：",
+                    "  • 屏幕刷新率：${"%.1f".format(hz)} Hz（高刷跟手开启）",
+                    "  • 相邻页预渲染：${if (RenderAccelPrefs.isPrefetchEnabled(this@GpuAccelActivity)) "已开启" else "已关闭"}",
+                    "  • 当前自定义 Vulkan 驱动：已启用 ✓",
+                    "说明：阅读器界面与手写笔迹由系统 GPU 硬件渲染，上述加速项已实时生效；自定义 Vulkan 驱动已写入应用私有目录供 Vulkan 组件优先加载。"
+                ))
+            } else {
+                // 自检未通过：自动回退系统原厂驱动，确保阅读与手写安全不卡顿
+                if (GpuDriverStore.getActiveKey(this@GpuAccelActivity) == installed.key) {
+                    GpuDriverStore.setActiveKey(this@GpuAccelActivity, "")
+                }
+                refreshAllLists()
+                renderSwitchCard()
+                val reason = o.detail.ifBlank { o.title }
+                setBanner("驱动文件已装好，但硬件自检未通过（已自动切回系统原厂驱动保护）", false)
+                showResultDialog(false, "驱动已安装，但自检未通过", listOf(
+                    "安装结果：✓ 驱动包 ${installed.asset.variant} 已成功下载/解压安装到私有目录，SHA-256 校验通过（安装本身没有问题）。",
+                    "自检结果：✕ 在子进程中加载该驱动时未通过。",
+                    "自检详情：${o.title}。",
+                    "原因说明：$reason",
+                    "当前保护措施：已自动切回系统原厂驱动，阅读器的 PDF 显示、手写笔迹与翻页仍由原厂官方驱动正常 GPU 加速，不受任何影响。",
+                    "下一步建议：可换内置的其它变体（如 Banners-AIO 或 Standard）点击安装重试，或继续使用原厂驱动。"
+                ), negativeText = "重测其他变体提示", onNegative = {
+                    setBanner("提示：在下方「内置离线驱动」卡片中选择另一变体点「安装」即可自动测试", null)
+                })
+            }
         }
     }
 
     private fun runProbeFor(installed: InstalledDriver, enableIfOk: Boolean = false) {
+        if (probingKeys.contains(installed.key)) return
+        if (enableIfOk) {
+            enableAndProbeFlow(installed)
+            return
+        }
         probingKeys.add(installed.key)
+        setBanner("正在对 ${installed.asset.variant} 做独立子进程自检…", null)
         refreshAllLists()
         uiScope.launch {
+            var outcome: DriverProbeOutcome? = null
+            var err: String? = null
             try {
-                val outcome = withContext(Dispatchers.IO) {
-                    GpuDriverProbeRunner.probeIsolated(this@GpuAccelActivity, installed)
-                }
-                if (outcome.verified) {
-                    if (enableIfOk) GpuDriverStore.setActiveKey(this@GpuAccelActivity, installed.key)
-                    toast(outcome.title)
-                } else if (outcome.blockedByBreaker) {
-                    // 自检崩溃已触发熔断：若当前正激活该自定义驱动，自动回退原厂，保障安全
-                    if (GpuDriverStore.getActiveKey(this@GpuAccelActivity) == installed.key) {
-                        GpuDriverStore.setActiveKey(this@GpuAccelActivity, "")
+                outcome = withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(26_000L) {
+                        GpuDriverProbeRunner.probeIsolated(this@GpuAccelActivity, installed)
                     }
-                    toast("自检异常已熔断隔离，阅读器已自动使用原厂驱动")
-                } else {
-                    // 若真机自检返回不兼容，且当前激活的是该驱动，提示但允许用户选择是否保留
-                    toast(outcome.title)
                 }
-                AlertDialog.Builder(this@GpuAccelActivity)
-                    .setTitle(outcome.title)
-                    .setMessage(outcome.detail)
-                    .setPositiveButton("知道了", null)
-                    .show()
-            } finally {
-                probingKeys.remove(installed.key)
-                refreshAllLists()
+            } catch (t: Throwable) {
+                err = t.message ?: t.javaClass.simpleName
+            }
+            probingKeys.remove(installed.key)
+            refreshAllLists()
+            if (outcome != null) {
+                val o = outcome
+                if (o.blockedByBreaker && GpuDriverStore.getActiveKey(this@GpuAccelActivity) == installed.key) {
+                    GpuDriverStore.setActiveKey(this@GpuAccelActivity, "")
+                    refreshAllLists()
+                }
+                val hz = RenderAccelPrefs.currentRefreshRate(this@GpuAccelActivity)
+                if (o.verified) {
+                    setBanner("✓ ${installed.asset.variant} 自检通过：Vulkan 可用 · 当前刷新率 ${"%.1f".format(hz)} Hz", true)
+                    showResultDialog(true, "硬件自检通过", listOf(
+                        "驱动：${installed.asset.variant}",
+                        "自检结论：${o.title}",
+                        "详细信息：${o.detail}",
+                        "当前屏幕刷新率：${"%.1f".format(hz)} Hz"
+                    ))
+                } else {
+                    setBanner("自检未通过：${o.title}（已保护回退）", false)
+                    showResultDialog(false, "硬件自检未通过", listOf(
+                        "驱动：${installed.asset.variant}",
+                        "结论：${o.title}",
+                        "详情：${o.detail}",
+                        "保护措施：已自动隔离或切回原厂驱动，阅读器可继续正常使用。"
+                    ))
+                }
+            } else {
+                val msg = err ?: "自检超过 26 秒未返回结果"
+                setBanner("自检失败/超时：$msg", false)
+                showResultDialog(false, "硬件自检未完成", listOf("驱动：${installed.asset.variant}", "原因：$msg", "未影响阅读器主进程。"))
             }
         }
     }
@@ -640,11 +882,15 @@ class GpuAccelActivity : Activity() {
     /* ==================== 顶部「一键极速推荐配置」 ==================== */
 
     private fun runOneTapRecommend() {
+        if (busyFlow) {
+            showResultDialog(false, "正在处理中", listOf("上一次安装或自检尚未结束，请稍候查看顶部状态条与弹窗。"))
+            return
+        }
         val p = profile ?: GpuDeviceProbe.probe(this)
-        RenderAccelPrefs.setOverlayGpuLayerEnabled(this, true)
+        // 开启对阅读器有实益且不引起超长页卡顿的加速项（不强开离屏 GPU 层）
         RenderAccelPrefs.setHighRefreshEnabled(this, true)
         RenderAccelPrefs.setPrefetchEnabled(this, true)
-        RenderAccelPrefs.applyRefreshRate(this)
+        val hz = RenderAccelPrefs.applyRefreshRate(this)
         renderSwitchCard()
 
         val recVariant = p.recommendedVariant.ifEmpty { "A8xx" }
@@ -654,17 +900,12 @@ class GpuAccelActivity : Activity() {
             ?: bundled.firstOrNull()
 
         if (target == null) {
-            toast("已开启全部阅读器加速开关（内置驱动包未找到）")
+            setBanner("已开启高刷与预渲染加速（屏幕 ${"%.1f".format(hz)} Hz），未找到内置驱动包", true)
+            showResultDialog(true, "阅读器加速已开启", listOf("内置离线驱动包未找到，但以下加速已生效：", "屏幕当前刷新率：${"%.1f".format(hz)} Hz", "高刷跟手：已开启", "相邻页预渲染：已开启", "阅读器硬件加速（Android 原生 GPU 渲染）：已开启"))
             return
         }
-        // 若对应推荐内置驱动已安装，直接启用；否则离线秒装并自动启用自检
-        val existing = GpuDriverStore.listInstalled(this).firstOrNull { it.key == target.key }
-        if (existing != null) {
-            GpuDriverStore.resetBreakerForSha(this, existing.realSha256)
-            enableDriverInternal(existing, runProbeAfter = true)
-        } else {
-            startInstallAsset(target, autoEnableAfterInstall = true)
-        }
+        setBanner("正在为你配置推荐驱动 ${target.variant}（开启高刷 + 安装驱动 + 硬件自检）…", null)
+        startInstallAsset(target, autoEnableAfterInstall = true, fromOneTap = true, preAcceleratedHz = hz)
     }
 
     /* ==================== 在线目录与本地导入 ==================== */
@@ -722,10 +963,12 @@ class GpuAccelActivity : Activity() {
                         val item = GpuDriverStore.importLocalUri(this@GpuAccelActivity, uri, name, object : GpuDriverStore.ProgressListener {
                             override suspend fun onStage(stage: String, percent: Int) {}
                         })
-                        toast("本地驱动包导入成功（已安装为 ${item.asset.variant}）")
                         refreshAllLists()
+                        setBanner("✓ 本地驱动导入成功：${item.asset.variant}", true)
+                        showResultDialog(true, "本地驱动导入成功", listOf("已安装为：${item.asset.variant}", "SHA-256：${item.realSha256.take(16)}…", "可点「启用」按钮启用并做硬件自检。"))
                     } catch (e: Exception) {
-                        toast("导入失败：${e.message ?: "文件格式不兼容"}")
+                        setBanner("本地驱动导入失败：${e.message}", false)
+                        showResultDialog(false, "本地驱动导入失败", listOf("原因：${e.message ?: "文件格式不兼容"}", "请确认选择的是有效的 Turnip 驱动 .zip 包或 .so 文件。"))
                     }
                 }
             }

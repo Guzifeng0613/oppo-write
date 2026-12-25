@@ -56,34 +56,64 @@ class PageTextModel(
             val c = chars[i]
             if (c.right > c.left && c.bottom > c.top) boxes.add(floatArrayOf(c.left, c.top, c.right, c.bottom))
         }
-        return mergeLineBoxesPt(boxes)
+        return mergeLineBoxesPt(boxes, bridgeSelectedGaps = true)
     }
 
     companion object {
-        /** 纯数值行合并核心（便于 JVM 单测）：输入若干 [l, t, r, b]，输出按行合并后的 [l, t, r, b]。 */
-        fun mergeLineBoxesPt(boxes: List<FloatArray>): List<RectF> {
+        /**
+         * 纯数值行合并核心（便于 JVM 单测）：输入若干 [l, t, r, b]，输出按行合并后的 [l, t, r, b]。
+         * 排序使用严格全序（centerY -> left），严禁两两阈值条件比较（非传递会导致 TimSort 乱序或抛异常，进而跳过字母）。
+         * bridgeSelectedGaps=true 时，同一视觉行内被选中的字符之间桥接合并成整条高亮带（不挖洞跳过 a 等窄字）。
+         */
+        fun mergeLineBoxesPt(boxes: List<FloatArray>, bridgeSelectedGaps: Boolean = false): List<RectF> {
             if (boxes.isEmpty()) return emptyList()
-            val sorted = boxes.sortedWith { a, b ->
-                val lineThreshold = minOf(a[3] - a[1], b[3] - b[1]) * 0.5f
-                if (Math.abs(a[1] - b[1]) <= lineThreshold) a[0].compareTo(b[0]) else a[1].compareTo(b[1])
-            }
-            val out = ArrayList<FloatArray>()
-            for (b in sorted) {
-                val cur = out.lastOrNull()
-                if (cur != null) {
-                    val hOverlap = minOf(cur[3], b[3]) - maxOf(cur[1], b[1])
-                    val minH = minOf(cur[3] - cur[1], b[3] - b[1]).coerceAtLeast(0.5f)
-                    val gap = b[0] - cur[2]
-                    val avgH = (minH + maxOf(cur[3] - cur[1], b[3] - b[1])) * 0.5f
-                    if (hOverlap >= minH * 0.5f && gap <= avgH * 0.9f && gap > -minH * 1.5f) {
-                        cur[0] = minOf(cur[0], b[0])
-                        cur[1] = minOf(cur[1], b[1])
-                        cur[2] = maxOf(cur[2], b[2])
-                        cur[3] = maxOf(cur[3], b[3])
-                        continue
-                    }
+            val byY = boxes.sortedWith(compareBy({ (it[1] + it[3]) * 0.5f }, { it[0] }))
+            val rows = ArrayList<MutableList<FloatArray>>()
+            val rowMeanY = ArrayList<Float>()
+            val rowAvgH = ArrayList<Float>()
+            for (b in byY) {
+                val cy = (b[1] + b[3]) * 0.5f
+                val h = (b[3] - b[1]).coerceAtLeast(1f)
+                var target = -1
+                for (rIdx in rows.indices.reversed()) {
+                    val tol = maxOf(rowAvgH[rIdx] * 0.6f, h * 0.6f, 3f)
+                    if (Math.abs(cy - rowMeanY[rIdx]) <= tol) { target = rIdx; break }
+                    if (cy - rowMeanY[rIdx] > tol + 12f) break
                 }
-                out.add(b.copyOf())
+                if (target >= 0) {
+                    val list = rows[target]
+                    list.add(b)
+                    val n = list.size
+                    rowMeanY[target] = (rowMeanY[target] * (n - 1) + cy) / n
+                    rowAvgH[target] = (rowAvgH[target] * (n - 1) + h) / n
+                } else {
+                    rows.add(arrayListOf(b))
+                    rowMeanY.add(cy)
+                    rowAvgH.add(h)
+                }
+            }
+
+            val out = ArrayList<FloatArray>()
+            for (rIdx in rows.indices.sortedBy { rowMeanY[it] }) {
+                val row = rows[rIdx].sortedWith(compareBy({ it[0] }, { it[1] }))
+                val avgH = rowAvgH[rIdx].coerceAtLeast(1f)
+                val maxGap = if (bridgeSelectedGaps) avgH * 3.5f else avgH * 0.9f
+                for (b in row) {
+                    val cur = out.lastOrNull()
+                    if (cur != null) {
+                        val hOverlap = minOf(cur[3], b[3]) - maxOf(cur[1], b[1])
+                        val minH = minOf(cur[3] - cur[1], b[3] - b[1]).coerceAtLeast(0.5f)
+                        val gap = b[0] - cur[2]
+                        if (hOverlap >= minH * 0.35f && gap <= maxGap && gap > -avgH * 2f) {
+                            cur[0] = minOf(cur[0], b[0])
+                            cur[1] = minOf(cur[1], b[1])
+                            cur[2] = maxOf(cur[2], b[2])
+                            cur[3] = maxOf(cur[3], b[3])
+                            continue
+                        }
+                    }
+                    out.add(b.copyOf())
+                }
             }
             return out.map { RectF(it[0], it[1], it[2], it[3]) }
         }

@@ -130,9 +130,16 @@ class PdfPageView @JvmOverloads constructor(
     private var flashPhase: Float = 0f
     private var flashAnimator: ValueAnimator? = null
 
-    // 小笔图标命中热区
+    /** 荧光高亮厚度倍率（相对字高，默认 1.3 倍，可在设置面板调节）。 */
+    var highlightWidthScale: Float = 1.3f
+        set(value) {
+            field = value.coerceIn(0.7f, 2.4f)
+            overlayView.invalidate()
+        }
+
+    // 小笔图标命中热区（视觉图标极小极淡，点击热区独立保持足够大方便点中）
     private val badgeHitCenters = ArrayList<Triple<String, Float, Float>>()
-    private val badgeRadiusPx: Float get() = 10.5f * resources.displayMetrics.density
+    private val badgeRadiusPx: Float get() = 6.5f * resources.displayMetrics.density
 
 
     /** 根据硬件加速设置开启/关闭荧光覆盖层的离屏纹理层；超大页面强制回退 LAYER_TYPE_NONE 防显存暴涨。 */
@@ -656,27 +663,10 @@ class PdfPageView @JvmOverloads constructor(
             strokeWidth = 1f
             alpha = 110
         }
-        private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // 极淡半透明的小笔角标画笔（无白底圆饼、无阴影、无外环，alpha 仅 76，像 Zotero 角标一样不抢正文）
+        private val subtlePenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.WHITE
-            setShadowLayer(3f, 0f, 1.5f, 0x33000000)
-        }
-        private val badgeRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val pencilBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.rgb(79, 70, 229) // 靛蓝笔身 #4F46E5
-        }
-        private val pencilWoodPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.rgb(245, 201, 155)
-        }
-        private val pencilTipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.rgb(31, 41, 55)
-        }
-        private val pencilEraserPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.rgb(244, 143, 177)
+            color = Color.argb(76, 71, 85, 105)
         }
 
         private var previewList: List<RectF> = emptyList()
@@ -684,6 +674,14 @@ class PdfPageView @JvmOverloads constructor(
         fun setPreviewRects(rects: List<RectF>) {
             previewList = rects
             invalidate()
+        }
+
+        /** 以矩形垂直中线为中心按 highlightWidthScale 上下对称扩展荧光厚度。 */
+        private fun withThickness(r: RectF): RectF {
+            val scale = highlightWidthScale
+            if (kotlin.math.abs(scale - 1f) < 0.01f) return r
+            val extra = (r.height() * (scale - 1f)) * 0.5f
+            return RectF(r.left, r.top - extra, r.right, r.bottom + extra)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -697,7 +695,7 @@ class PdfPageView @JvmOverloads constructor(
                 fillPaint.color = item.color
                 fillPaint.alpha = if (item.indexId == flashingIndexId) 150 else 96
                 for (q in item.quads) {
-                    val r = RectF(q.left * s, q.top * s, q.right * s, q.bottom * s)
+                    val r = withThickness(RectF(q.left * s, q.top * s, q.right * s, q.bottom * s))
                     if (r.width() > 0.5f && r.height() > 0.5f) {
                         canvas.drawRoundRect(r, 2.5f * density, 2.5f * density, fillPaint)
                     }
@@ -705,27 +703,27 @@ class PdfPageView @JvmOverloads constructor(
             }
 
             // 2. 划过过程中的淡灰色预览块（提示正在标记，松手后才变默认黄）
-            for (r in previewList) {
+            for (raw in previewList) {
+                val r = withThickness(raw)
                 if (r.width() > 0.5f) {
                     canvas.drawRoundRect(r, 2f * density, 2f * density, previewPaint)
                     canvas.drawRoundRect(r, 2f * density, 2f * density, previewStrokePaint)
                 }
             }
 
-            // 3. 小笔图标（铁律：只有写过笔记 hasAnyNote() == true 的高亮才显示小笔图标！）
+            // 3. 小笔图标（铁律：只有写过笔记 hasAnyNote() == true 的高亮才显示小笔图标！极小极淡贴在高亮右上角外侧）
             for (item in highlights) {
                 if (!item.hasAnyNote() || item.quads.isEmpty()) continue
                 val first = item.quads.first()
-                // 第一行荧光右端外侧偏移 13dp；若超出页面右边缘则贴齐右边界内侧
-                var cx = first.right * s + 13f * density
-                val cy = ((first.top + first.bottom) * 0.5f) * s
-                val maxX = width - badgeRadiusPx - 2f * density
-                val minX = badgeRadiusPx + 2f * density
-                if (cx > maxX) cx = maxOf(minX, first.right * s - 4f * density)
+                val maxX = width - 4f * density
+                val minX = 4f * density
+                var cx = first.right * s + 4.5f * density
+                if (cx > maxX) cx = maxOf(minX, first.right * s - 1f * density)
                 cx = cx.coerceIn(minX, maxX.coerceAtLeast(minX))
-                val cyClamped = cy.coerceIn(minYBound(), maxYBound())
-                drawPenBadge(canvas, cx, cyClamped, item.color)
-                badgeHitCenters.add(Triple(item.indexId, cx, cyClamped))
+                // 放在第一行顶边略上方的行间空隙，避免压住后面的正文汉字
+                val cy = (first.top * s - 0.5f * density).coerceIn(4f * density, (height - 4f * density).coerceAtLeast(4f * density))
+                drawPenBadge(canvas, cx, cy)
+                badgeHitCenters.add(Triple(item.indexId, cx, cy))
             }
 
             // 4. 回溯闪烁高亮外框（索引列表点击回溯时闪动提示位置）
@@ -739,7 +737,7 @@ class PdfPageView @JvmOverloads constructor(
                     strokePaint.alpha = alpha
                     strokePaint.strokeWidth = (2.5f + 2.5f * wave) * density
                     for (q in target.quads) {
-                        val r = RectF(q.left * s, q.top * s, q.right * s, q.bottom * s)
+                        val r = withThickness(RectF(q.left * s, q.top * s, q.right * s, q.bottom * s))
                         r.inset(-2.5f * density, -2.5f * density)
                         canvas.drawRoundRect(r, 4f * density, 4f * density, strokePaint)
                     }
@@ -749,49 +747,23 @@ class PdfPageView @JvmOverloads constructor(
             }
         }
 
-        private fun minYBound(): Float = badgeRadiusPx + 2f * resources.displayMetrics.density
-        private fun maxYBound(): Float = (height - badgeRadiusPx - 2f * resources.displayMetrics.density).coerceAtLeast(minYBound())
-
-        private fun drawPenBadge(canvas: Canvas, cx: Float, cy: Float, hlColor: Int) {
+        private fun drawPenBadge(canvas: Canvas, cx: Float, cy: Float) {
             val density = resources.displayMetrics.density
-            val r = badgeRadiusPx
-            // 圆形小徽章底
-            canvas.drawCircle(cx, cy, r, badgeBgPaint)
-            badgeRingPaint.color = hlColor
-            badgeRingPaint.strokeWidth = 2f * density
-            canvas.drawCircle(cx, cy, r - badgeRingPaint.strokeWidth * 0.5f, badgeRingPaint)
-
-            // 矢量小铅笔（旋转 -45°，中心在 cx, cy）
+            // 极简单色小铅笔剪影：整体长约 6.5dp、宽 1.7dp，约为旧图标体积的 1/5，alpha 仅 76
             canvas.save()
             canvas.translate(cx, cy)
-            canvas.rotate(-45f)
-
-            val bodyW = 4.4f * density
-            val bodyH = 10f * density
+            canvas.rotate(42f)
+            val bodyW = 1.8f * density
             val left = -bodyW / 2f
-            val top = -6f * density
-
-            // 笔尾橡皮
-            canvas.drawRoundRect(RectF(left, top - 2.4f * density, left + bodyW, top), 1f * density, 1f * density, pencilEraserPaint)
-            // 笔杆
-            canvas.drawRect(left, top, left + bodyW, top + bodyH, pencilBodyPaint)
-            // 木质笔头三角
-            val woodPath = Path().apply {
-                moveTo(left, top + bodyH)
-                lineTo(left + bodyW, top + bodyH)
-                lineTo(0f, top + bodyH + 4.4f * density)
+            val top = -3.2f * density
+            canvas.drawRoundRect(RectF(left, top, left + bodyW, top + 5.2f * density), 0.6f * density, 0.6f * density, subtlePenPaint)
+            val tip = Path().apply {
+                moveTo(left, top + 5.2f * density)
+                lineTo(left + bodyW, top + 5.2f * density)
+                lineTo(0f, top + 7.2f * density)
                 close()
             }
-            canvas.drawPath(woodPath, pencilWoodPaint)
-            // 笔尖黑点
-            val tipPath = Path().apply {
-                moveTo(left + bodyW * 0.25f, top + bodyH + 2.8f * density)
-                lineTo(left + bodyW * 0.75f, top + bodyH + 2.8f * density)
-                lineTo(0f, top + bodyH + 4.4f * density)
-                close()
-            }
-            canvas.drawPath(tipPath, pencilTipPaint)
-
+            canvas.drawPath(tip, subtlePenPaint)
             canvas.restore()
         }
     }

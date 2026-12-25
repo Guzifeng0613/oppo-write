@@ -1117,6 +1117,7 @@ class MainActivity : Activity() {
         pv.penWidthPt = currentPenWidthPt
         pv.fingerDrawingEnabled = fingerDrawingEnabled
         pv.shapeHoldEnabled = shapeHoldEnabled
+        pv.highlightWidthScale = RenderAccelPrefs.getHighlightWidthScale(this@MainActivity)
         pv.callbacks = pageCallbacks
         pageTextCache[p]?.let { pv.setPageText(it) }
         pv.applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
@@ -1366,167 +1367,162 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20f), dp(14f), dp(20f), dp(8f))
+            setPadding(dp(18f), dp(8f), dp(18f), dp(6f))
             setBackgroundColor(Color.WHITE)
         }
         scroll.addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        fun sectionTitle(text: String) {
-            root.addView(TextView(this).apply {
-                this.text = text
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(COLOR_PRIMARY)
-                setTypeface(typeface, Typeface.BOLD)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(12f)
-                bottomMargin = dp(6f)
-            })
+        fun makeLabel(text: String): TextView = TextView(this).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(COLOR_INK)
+            setPadding(0, 0, dp(12f), 0)
         }
 
-        fun rowOf(vararg views: View): LinearLayout {
+        fun labelRow(label: String, buildRight: (LinearLayout) -> Unit) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            views.forEach { v ->
-                val lp = (v.layoutParams as? LinearLayout.LayoutParams)
-                    ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f))
-                if (lp.height == ViewGroup.LayoutParams.WRAP_CONTENT) lp.height = dp(38f)
-                lp.marginEnd = dp(8f)
-                row.addView(v, lp)
+            val lpLabel = LinearLayout.LayoutParams(dp(74f), ViewGroup.LayoutParams.WRAP_CONTENT)
+            row.addView(makeLabel(label), lpLabel)
+            val rightBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
             }
+            buildRight(rightBox)
+            row.addView(rightBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(4f)
+                topMargin = dp(5f)
+                bottomMargin = dp(5f)
             })
-            return row
         }
 
-        // —— 页面缩放 ——
-        sectionTitle("页面缩放")
-        zoomLabelView = TextView(this).apply {
-            text = if (userZoomFactor == null) "适应宽" else "${(userZoomFactor!! * 100f).toInt()}%"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.rgb(248, 250, 252), 8f, COLOR_BORDER, 1f)
-            setPadding(dp(10f), 0, dp(10f), 0)
-            setOnClickListener { resetFitWidth() }
+        fun stepBtn(text: String, onClick: () -> Unit): TextView {
+            return compactTextBtn(text) { onClick() }.apply {
+                background = roundedBg(Color.rgb(241, 245, 249), 8f)
+                textSize = 14f
+            }
         }
-        rowOf(
-            compactTextBtn("缩小") { adjustZoom(0.85f) },
-            zoomLabelView!!,
-            compactTextBtn("放大") { adjustZoom(1.18f) },
-            compactTextBtn("适应宽度") { resetFitWidth() }
-        )
 
-        // —— 翻页导航 ——
-        sectionTitle("页面导航")
-        pageIndicatorView = TextView(this).apply {
-            text = "${currentPageVisible + 1} / ${(currentDocInfo?.pageCount ?: 1).coerceAtLeast(1)}"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        fun valueText(init: String): TextView = TextView(this).apply {
+            text = init
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTextColor(COLOR_INK)
             gravity = Gravity.CENTER
-            setPadding(dp(10f), 0, dp(10f), 0)
+            setPadding(dp(6f), 0, dp(6f), 0)
         }
-        rowOf(
-            compactTextBtn("‹ 上一页") { goToPage((currentPageVisible - 1).coerceAtLeast(0)) },
-            pageIndicatorView!!,
-            compactTextBtn("下一页 ›") { goToPage(currentPageVisible + 1) }
-        )
 
-        // —— 笔迹粗细 ——
-        sectionTitle("笔迹粗细")
-        penWidthLabel = TextView(this).apply {
-            text = "${"%.1f".format(currentPenWidthPt)}pt"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            setPadding(dp(8f), 0, dp(8f), 0)
+        // 缩放：− / 适应宽 / ＋
+        labelRow("缩放") { box ->
+            box.addView(stepBtn("−") { adjustZoom(0.85f) })
+            zoomLabelView = valueText(if (userZoomFactor == null) "适应宽" else "${(userZoomFactor!! * 100f).toInt()}%").apply {
+                setOnClickListener { resetFitWidth() }
+            }
+            box.addView(zoomLabelView, LinearLayout.LayoutParams(0, dp(36f), 1f))
+            box.addView(stepBtn("＋") { adjustZoom(1.18f) })
         }
-        rowOf(
-            compactTextBtn("− 细一点") {
+
+        // 翻页：‹ / 1 / N / ›
+        labelRow("翻页") { box ->
+            box.addView(stepBtn("‹") { goToPage((currentPageVisible - 1).coerceAtLeast(0)) })
+            pageIndicatorView = valueText("${currentPageVisible + 1} / ${(currentDocInfo?.pageCount ?: 1).coerceAtLeast(1)}")
+            box.addView(pageIndicatorView, LinearLayout.LayoutParams(0, dp(36f), 1f))
+            box.addView(stepBtn("›") { goToPage(currentPageVisible + 1) })
+        }
+
+        // 笔宽
+        labelRow("笔宽") { box ->
+            box.addView(stepBtn("−") {
                 currentPenWidthPt = (currentPenWidthPt - 0.4f).coerceIn(1.0f, 8f)
                 applyPenWidth()
-            },
-            penWidthLabel!!,
-            compactTextBtn("＋ 粗一点") {
+            })
+            penWidthLabel = valueText("${"%.1f".format(currentPenWidthPt)}pt")
+            box.addView(penWidthLabel, LinearLayout.LayoutParams(0, dp(36f), 1f))
+            box.addView(stepBtn("＋") {
                 currentPenWidthPt = (currentPenWidthPt + 0.4f).coerceIn(1.0f, 8f)
                 applyPenWidth()
-            }
-        )
-
-        // —— 防误触与书写习惯 ——
-        sectionTitle("手写与防误触")
-        val fingerSwitch = Switch(this).apply {
-            text = "允许手指直接书写（关闭时：笔写字、手指滑动翻页）"
-            textSize = 12.5f
-            setTextColor(COLOR_INK)
-            isChecked = fingerDrawingEnabled
-            setOnCheckedChangeListener { _, isChecked ->
-                fingerDrawingEnabled = isChecked
-                pageViews.values.forEach { it.fingerDrawingEnabled = isChecked }
-                getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
-                    .putBoolean("finger_drawing_enabled", isChecked).apply()
-                showLightToast(if (isChecked) "已开启手指书写" else "已开启手写笔专属书写（手指翻页防误触）")
-            }
+            })
         }
-        root.addView(fingerSwitch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val shapeSwitch = Switch(this).apply {
-            text = "画直线/曲线停顿时自动成形"
-            textSize = 12.5f
-            setTextColor(COLOR_INK)
-            isChecked = shapeHoldEnabled
-            setOnCheckedChangeListener { _, isChecked ->
-                shapeHoldEnabled = isChecked
-                pageViews.values.forEach { it.shapeHoldEnabled = isChecked }
-                getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
-                    .putBoolean("shape_hold_enabled", isChecked).apply()
-            }
+        // 荧光宽度
+        var hlScale = RenderAccelPrefs.getHighlightWidthScale(this)
+        labelRow("荧光宽") { box ->
+            val hlLabel = valueText(String.format(java.util.Locale.US, "%.1fx", hlScale))
+            box.addView(stepBtn("−") {
+                hlScale = ((hlScale - 0.1f) * 10f).toInt() / 10f
+                hlScale = hlScale.coerceIn(0.8f, 2.2f)
+                hlLabel.text = String.format(java.util.Locale.US, "%.1fx", hlScale)
+                RenderAccelPrefs.setHighlightWidthScale(this, hlScale)
+                pageViews.values.forEach { it.highlightWidthScale = hlScale }
+            })
+            box.addView(hlLabel, LinearLayout.LayoutParams(0, dp(36f), 1f))
+            box.addView(stepBtn("＋") {
+                hlScale = ((hlScale + 0.1f) * 10f).toInt() / 10f
+                hlScale = hlScale.coerceIn(0.8f, 2.2f)
+                hlLabel.text = String.format(java.util.Locale.US, "%.1fx", hlScale)
+                RenderAccelPrefs.setHighlightWidthScale(this, hlScale)
+                pageViews.values.forEach { it.highlightWidthScale = hlScale }
+            })
         }
-        root.addView(shapeSwitch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // —— 翻译设置 ——
-        sectionTitle("翻译与 API")
-        val modeLabel = if (ApiSettings.getMode(this) == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
-        translateModeToggleView = toolButton(modeLabel, primary = false) {
-            val cur = ApiSettings.getMode(this)
-            val next = if (cur == TranslateMode.LOCAL) TranslateMode.API else TranslateMode.LOCAL
-            ApiSettings.setMode(this, next)
-            translateModeToggleView?.text = if (next == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
-            showLightToast("翻译通道已切换为：${next.label}")
+        // 手指书写开关（无冗长说明）
+        labelRow("手指书写") { box ->
+            box.addView(Switch(this).apply {
+                isChecked = fingerDrawingEnabled
+                setOnCheckedChangeListener { _, isChecked ->
+                    fingerDrawingEnabled = isChecked
+                    pageViews.values.forEach { it.fingerDrawingEnabled = isChecked }
+                    getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
+                        .putBoolean("finger_drawing_enabled", isChecked).apply()
+                }
+            })
         }
-        rowOf(
-            translateModeToggleView!!,
-            compactTextBtn("API 密钥与模型设置") { showApiSettingsDialog() }
-        )
 
-        // —— 文献工具与硬件加速 ——
-        sectionTitle("文献与加速工具")
-        indexToggleView = toolButton(if (rightIndexPanel.visibility == View.VISIBLE) "索引 ◂" else "索引 ▸", primary = true) { toggleIndexPanel() }
-        val exportBtn = toolButton("导出 PDF", primary = false) { exportPdfWithAnnotations() }
-        val accelBtn = toolButton("⚡ 硬件加速与驱动", primary = false) {
-            startActivity(Intent(this, GpuAccelActivity::class.java))
+        // 停顿成形开关
+        labelRow("停顿成形") { box ->
+            box.addView(Switch(this).apply {
+                isChecked = shapeHoldEnabled
+                setOnCheckedChangeListener { _, isChecked ->
+                    shapeHoldEnabled = isChecked
+                    pageViews.values.forEach { it.shapeHoldEnabled = isChecked }
+                    getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
+                        .putBoolean("shape_hold_enabled", isChecked).apply()
+                }
+            })
         }
-        rowOf(indexToggleView!!, exportBtn, accelBtn)
 
-        val crashCount = try { CrashLogger.listCrashLogs(this).size } catch (_: Throwable) { 0 }
-        val crashBtn = TextView(this).apply {
-            text = if (crashCount > 0) "异常日志（有 $crashCount 条记录，点此反馈）" else "异常日志（未记录到崩溃）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        // 翻译方式
+        labelRow("翻译") { box ->
+            val modeLabel = if (ApiSettings.getMode(this) == TranslateMode.LOCAL) "本地翻译" else "API 翻译"
+            translateModeToggleView = compactTextBtn(modeLabel) {
+                val cur = ApiSettings.getMode(this)
+                val next = if (cur == TranslateMode.LOCAL) TranslateMode.API else TranslateMode.LOCAL
+                ApiSettings.setMode(this, next)
+                translateModeToggleView?.text = if (next == TranslateMode.LOCAL) "本地翻译" else "API 翻译"
+            }.apply { background = roundedBg(Color.rgb(238, 242, 255), 8f); setTextColor(COLOR_PRIMARY) }
+            box.addView(translateModeToggleView)
+            box.addView(compactTextBtn("API") { showApiSettingsDialog() }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) })
+        }
+
+        // 底部 4 个短工具按钮：索引 / 导出 / 加速 / 日志
+        val toolRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setTextColor(if (crashCount > 0) Color.rgb(220, 38, 38) else COLOR_MUTED)
-            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-            setOnClickListener { showCrashLogDialog() }
+            setPadding(0, dp(8f), 0, dp(2f))
         }
-        root.addView(crashBtn)
-
-        root.addView(TextView(this).apply {
-            text = "提示：调整后点击「完成」关闭设置面板即可看到页面变化。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(COLOR_MUTED)
-            setPadding(0, dp(6f), 0, dp(4f))
-        })
+        indexToggleView = compactTextBtn("索引") { toggleIndexPanel() }.apply { background = roundedBg(COLOR_PRIMARY, 8f); setTextColor(Color.WHITE) }
+        val exportBtn = compactTextBtn("导出") { exportPdfWithAnnotations() }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) }
+        val accelBtn = compactTextBtn("加速") { startActivity(Intent(this, GpuAccelActivity::class.java)) }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) }
+        val crashCount = try { CrashLogger.listCrashLogs(this).size } catch (_: Throwable) { 0 }
+        val crashBtn = compactTextBtn("日志") { showCrashLogDialog() }.apply {
+            background = roundedBg(Color.rgb(241, 245, 249), 8f)
+            if (crashCount > 0) setTextColor(Color.rgb(220, 38, 38))
+        }
+        for (b in listOf(indexToggleView!!, exportBtn, accelBtn, crashBtn)) {
+            toolRow.addView(b, LinearLayout.LayoutParams(0, dp(36f), 1f).apply { marginEnd = dp(8f) })
+        }
+        root.addView(toolRow)
 
         AlertDialog.Builder(this)
             .setTitle("设置")
