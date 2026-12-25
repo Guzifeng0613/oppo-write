@@ -91,6 +91,11 @@ object PdfEngine {
     @Volatile
     private var appContext: Context? = null
 
+    /** 关闭文档句柄及其底层 PdfRenderer / PdfBox 会话 */
+    fun closeDoc(doc: PdfDoc) {
+        doc.session.close()
+    }
+
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx

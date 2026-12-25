@@ -445,3 +445,100 @@ object LocalLexiconEngine {
     private fun segCn(ch: Char): Boolean = isCjk(ch)
 
 }
+
+class LocalOfflineTranslator(private val context: Context) : TranslatorEngine {
+    override val name: String = "本地离线词典"
+    override suspend fun translate(text: String): String {
+        if (text.isBlank()) return "（无文本可翻译）"
+        return "[本地离线词对词参考] " + LocalLexiconEngine.translateText(text)
+    }
+}
+
+class ApiTranslator(private val context: Context) : TranslatorEngine {
+    override val name: String = "API 大模型"
+
+    override suspend fun translate(text: String): String = withContext(Dispatchers.IO) {
+        val baseUrl = ApiSettings.getBaseUrl(context).trim().removeSuffix("/")
+        val apiKey = ApiSettings.getApiKey(context).trim()
+        val model = ApiSettings.getModel(context).trim().ifEmpty { "gpt-4o-mini" }
+        if (apiKey.isEmpty()) {
+            throw IllegalStateException("尚未填写 API Key：请在顶部「API 设置」中填写接口密钥，或切换到本地离线词典翻译。")
+        }
+        if (baseUrl.isEmpty()) {
+            throw IllegalStateException("尚未配置 API 地址：请在「API 设置」中填写 OpenAI 兼容接口地址，或切换到本地离线词典。")
+        }
+        val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
+
+        val messages = JSONArray()
+        messages.put(JSONObject().apply {
+            put("role", "system")
+            put("content", "你是专业学术论文翻译引擎，把用户给出的英文论文片段准确流畅地翻译成中文，保留专业术语，只输出译文不要解释。")
+        })
+        messages.put(JSONObject().apply {
+            put("role", "user")
+            put("content", text)
+        })
+        val body = JSONObject().apply {
+            put("model", model)
+            put("messages", messages)
+        }
+
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 40000
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Content-Type", "application/json")
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errSummary = conn.errorStream?.bufferedReader()?.use { it.readText() }?.take(300).orEmpty()
+                throw IOException("API 请求失败（HTTP $code）：${errSummary.ifEmpty { "无详细错误信息" }}")
+            }
+            val respText = conn.inputStream.bufferedReader().use { it.readText() }
+            val resp = JSONObject(respText)
+            val content = resp.getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+            content.trim().ifEmpty { "（API 返回空译文）" }
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+/** 双通道翻译管理：SQLite 缓存优先，命中直接返回；未命中调对应引擎并写缓存。 */
+object TranslationManager {
+    suspend fun translate(context: Context, text: String, mode: TranslateMode = ApiSettings.getMode(context)): Pair<String, String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ("本地离线词典" to "（无文本可翻译）")
+
+        val engine: TranslatorEngine = when (mode) {
+            TranslateMode.LOCAL -> LocalOfflineTranslator(context)
+            TranslateMode.API -> ApiTranslator(context)
+        }
+        val cacheKey = "v1:${mode.name}:$trimmed"
+        try {
+            IndexDatabase.get(context).getCachedTranslation(cacheKey)?.let { cached ->
+                return engine.name to cached
+            }
+        } catch (_: Throwable) {
+            // 缓存读取异常不阻断主流程
+        }
+
+        val result = engine.translate(trimmed)
+
+        try {
+            IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, engine.name)
+        } catch (_: Throwable) {
+            // 缓存写入异常忽略
+        }
+        return engine.name to result
+    }
+}

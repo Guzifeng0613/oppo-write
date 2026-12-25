@@ -274,7 +274,7 @@ class PdfPageView @JvmOverloads constructor(
     private fun isObviousPalm(ev: MotionEvent): Boolean {
         val idx = ev.actionIndex.coerceIn(0, max(0, ev.pointerCount - 1))
         val toolType = try { ev.getToolType(idx) } catch (_: Exception) { MotionEvent.TOOL_TYPE_UNKNOWN }
-        if (toolType == MotionEvent.TOOL_TYPE_PALM) return true
+        if (toolType == 5) return true
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) return false
         // 触点物理宽 >= 10mm 视为手掌
         val densityDpi = resources.displayMetrics.densityDpi.coerceAtLeast(120)

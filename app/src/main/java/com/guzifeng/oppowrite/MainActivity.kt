@@ -193,7 +193,7 @@ class MainActivity : Activity() {
         colorBarPopup?.dismiss()
         activeNotePopup?.dismiss()
         activeTranslatePopup?.dismiss()
-        try { pdfDoc?.let { PdfEngine.close(it) } } catch (_: Exception) {}
+        try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -721,11 +721,11 @@ class MainActivity : Activity() {
                     Triple(doc, hash, file.name)
                 }
                 if (generation != docLoadGeneration) {
-                    try { PdfEngine.close(pair.first) } catch (_: Exception) {}
+                    try { pair.first.session.close() } catch (_: Exception) {}
                     return@launch
                 }
                 val (doc, hash, filename) = pair
-                try { pdfDoc?.let { PdfEngine.close(it) } } catch (_: Exception) {}
+                try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
                 pdfDoc = doc
                 pageTextCache.clear()
                 pageStrokeCache.clear()
@@ -851,8 +851,9 @@ class MainActivity : Activity() {
             }
 
             // 为所有页发起后台位图渲染（带缓存，默认适应宽下页面尺寸适中）
+            val docForSize = pdfDoc ?: return@launch
             for (p in 0 until info.pageCount) {
-                renderPageBitmapInto(p, (pdfDoc.let { d -> withContext(Dispatchers.IO) { PdfEngine.pageSizePt(d, p).first } } * scale).toInt().coerceAtLeast(64), info.docHash)
+                renderPageBitmapInto(p, (withContext(Dispatchers.IO) { PdfEngine.pageSizePt(docForSize, p).first } * scale).toInt().coerceAtLeast(64), info.docHash)
             }
         }
     }
@@ -958,7 +959,8 @@ class MainActivity : Activity() {
         uiScope.launch {
             for (p in listOf(centerPage, centerPage - 1, centerPage + 1)) {
                 if (p !in 0 until info.pageCount) continue
-                val sizePt = withContext(Dispatchers.IO) { PdfEngine.pageSizePt(pdfDoc ?: return@launch, p) }
+                val curDoc = pdfDoc ?: continue
+                val sizePt = withContext(Dispatchers.IO) { PdfEngine.pageSizePt(curDoc, p) }
                 renderPageBitmapInto(p, (sizePt.first * currentPxPerPt).toInt().coerceAtLeast(64), info.docHash)
             }
         }
@@ -1018,8 +1020,8 @@ class MainActivity : Activity() {
             if (existingSame != null) {
                 target = existingSame
             } else {
-                draft.seqNo = withContext(Dispatchers.IO) { db.nextSeqNo(info.docHash) }
-                target = draft
+                val newSeq = withContext(Dispatchers.IO) { db.nextSeqNo(info.docHash) }
+                target = draft.copy(seqNo = newSeq)
                 highlightById[target.indexId] = target
                 withContext(Dispatchers.IO) { db.upsertIndex(target) }
             }
@@ -1314,8 +1316,8 @@ class MainActivity : Activity() {
         } else {
             val svLoc = IntArray(2).also { pdfScrollView.getLocationOnScreen(it) }
             val pvLoc = IntArray(2).also { pv.getLocationOnScreen(it) }
-            val offsetY = (svLoc[1] + dp(90f) - pvLoc[1]).coerceIn(40f, (pv.height - dp(200f)).coerceAtLeast(60f).toFloat())
-            RectF(pv.width * 0.15f, offsetY, pv.width * 0.85f, offsetY + dp(40f))
+            val offsetY = (svLoc[1] + dp(90f) - pvLoc[1]).coerceIn(dp(40f), (pv.height - dp(200f)).coerceAtLeast(dp(60f)))
+            RectF(pv.width * 0.15f, offsetY.toFloat(), pv.width * 0.85f, (offsetY + dp(40f)).toFloat())
         }
         startTranslateInPage(text, pv, anchorRect)
     }
@@ -1469,7 +1471,7 @@ class MainActivity : Activity() {
                 // 若同一内容文献已存在，直接复用（索引与文件内容绑定！）
                 val existing = withContext(Dispatchers.IO) { db.getDoc(hash) }
                 if (existing != null && File(existing.filePath).exists()) {
-                    try { PdfEngine.close(doc) } catch (_: Exception) {}
+                    try { doc.session.close() } catch (_: Exception) {}
                     showLightToast("这篇论文已在书架中，已恢复其原有全部批注索引")
                     openExistingDoc(existing)
                     return@launch
@@ -1481,7 +1483,7 @@ class MainActivity : Activity() {
                     pageCount = doc.pageCount.coerceAtLeast(1)
                 )
                 withContext(Dispatchers.IO) { db.upsertDoc(info) }
-                try { PdfEngine.close(doc) } catch (_: Exception) {}
+                try { doc.session.close() } catch (_: Exception) {}
                 openExistingDoc(info)
             } catch (t: Throwable) {
                 t.printStackTrace()

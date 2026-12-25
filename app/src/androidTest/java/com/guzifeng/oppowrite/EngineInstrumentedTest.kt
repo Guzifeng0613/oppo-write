@@ -87,7 +87,7 @@ class EngineInstrumentedTest {
         Log.i(TAG, "RECOGNIZED_BLOCK from=${block.fromIndex} to=${block.toIndexExclusive} text='${block.quotedText}' quads=${block.rectsPt.size}")
         assertTrue(block.quotedText.length >= 5)
         assertTrue(block.rectsPt.isNotEmpty())
-        PdfEngine.close(doc)
+        PdfEngine.closeDoc(doc)
 
         // 5. SQLite 持久化与多格式批注独立存储（重启重读验证一一对应）
         val db = IndexDatabase.get(context)
