@@ -453,11 +453,11 @@ class ReaderTopBarView(context: Context) : LinearLayout(context) {
         val dotsRow = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val dotViews = ArrayList<View>()
         ReaderTheme.PEN_COLORS.forEach { c ->
-            val dot = PenColorDot(context, c) { c == curPenColor }
+            val dot = PenColorDot(context, c, c == curPenColor)
             dot.setOnClickListener {
                 curPenColor = c
                 callback?.onPenColorChanged(c)
-                dotViews.forEachIndexed { i, dv -> (dv as? PenColorDot)?.selected = ReaderTheme.PEN_COLORS[i] == c }
+                dotViews.forEachIndexed { i, dv -> (dv as? PenColorDot)?.dotActive = ReaderTheme.PEN_COLORS[i] == c }
                 setToolState(ToolMode.PEN, c, curPenWidth, curHlScale, curHlColor)
             }
             dotViews.add(dot)
@@ -514,13 +514,13 @@ class ReaderTopBarView(context: Context) : LinearLayout(context) {
         pop.showAsDropDown(anchor, -dp(30f), dp(6f))
     }
 
-    private class PenColorDot(context: Context, private val color: Int, var selected: Boolean) : View(context) {
+    private class PenColorDot(context: Context, private val color: Int, var dotActive: Boolean) : View(context) {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            if (selected) {
+            if (dotActive) {
                 p.style = Paint.Style.STROKE
                 p.color = ReaderTheme.ACCENT
                 p.strokeWidth = 3f * resources.displayMetrics.density * 0.6f

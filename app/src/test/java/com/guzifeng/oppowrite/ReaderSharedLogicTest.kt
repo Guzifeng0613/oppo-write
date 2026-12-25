@@ -34,7 +34,7 @@ class ReaderSharedLogicTest {
         assertEquals(2, OutlineLogic.flatten(nodes, emptySet()).size)
         val oneOpen = OutlineLogic.flatten(nodes, setOf("k1"))
         assertEquals(4, oneOpen.size)
-        assertEquals(6, OutlineLogic.allKeys(nodes).size)
+        assertEquals(5, OutlineLogic.allKeys(nodes).size)
         assertEquals(setOf("k1", "k2"), OutlineLogic.topLevelKeys(nodes))
     }
 

@@ -23,6 +23,7 @@ object OutlineParser {
     fun headingLevelOf(rawLine: String): Int? {
         val s = rawLine.trim().replace(Regex("\\s+"), " ")
         if (s.length !in 2..34) return null
+        if (s.all { it.isDigit() || it == '.' || it == '．' }) return null
         if (s.endsWith("。") || s.endsWith(".") || s.endsWith("，") || s.endsWith("；")) return null
         if (Regex("^\\d+\\.\\d+\\.\\d+[、.．\\s]+\\S.*").matches(s)) return 2
         if (secRegex.matches(s)) {

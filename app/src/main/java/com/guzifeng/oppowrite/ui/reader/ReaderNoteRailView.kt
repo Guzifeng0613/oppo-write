@@ -37,7 +37,7 @@ import com.guzifeng.oppowrite.data.NoteTag
  *   手写：钢笔/橡皮/分隔线/5 色圆点/撤销 + 笔粗滑条 + 横线纸手写板 + 页码与标签下拉 + 全宽蓝色「保存」；
  *   富文本：B/I/U/H/列表工具条 + 富文本编辑框 + 标签下拉 + 全宽蓝色「保存」；
  * - 预览：一级筛选「全部 | 手写 | 富文本」+ 二级「页面 ▾」「标签 ▾」+ 统计行「共 X 条 / 点击条目定位原文」
- *   + 卡片流（手写卡带手写预览图、富文本卡带富文本预览图，编辑与删除小图标）。绝不出现「清空」二字。
+ *   + 卡片流（手写卡带手写预览图、富文本卡带富文本预览图，编辑与删除小图标）。不提供批量删除类按钮。
  */
 class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context) {
 
@@ -255,11 +255,9 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             background = ReaderTheme.bg(ReaderTheme.WHITE, 10f, ReaderTheme.HAIRLINE_STRONG, 1f, context)
             addView(padView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        handwritePanel.addView(padWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-            minimumHeight = dp(140f)
+        handwritePanel.addView(padWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(164f)).apply {
             topMargin = dp(4f); bottomMargin = dp(8f)
         })
-        padWrap.minimumHeight = dp(150f)
 
         pageLabelInk = TextView(context).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f); setTextColor(ReaderTheme.INK_3) }
         tagBtnInk = makeTagDropdownBtn { writeTagId = it; refreshTagButtons() }
@@ -357,7 +355,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
         countTv = TextView(context).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(ReaderTheme.INK_3) }
         statRow.addView(countTv, LinearLayout.LayoutParams(0, dp(30f), 1f))
         val tipTv = TextView(context).apply {
-            text = "点击条目定位原文"
+            text = "点击条目定位原文页"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(ReaderTheme.INK_4)
             gravity = Gravity.END
@@ -404,7 +402,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     resizerBar.setBackgroundColor(Color.TRANSPARENT)
-                    val curW = this.layoutParams?.width?.takeIf { it > 0 } ?: this.width
+                    val curW = if (this.width > 0) this.width else (startW + (downRawX - ev.rawX).toInt()).coerceIn(dp(256f), dp(640f))
                     callback?.onWidthDrag(curW, false)
                     parent?.requestDisallowInterceptTouchEvent(false)
                     true
@@ -426,12 +424,12 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
 
     private fun dp(v: Float): Int = ReaderTheme.dp(context, v)
 
-    private class ColorDotView(context: android.content.Context, val dotColor: Int, var selected: Boolean) : View(context) {
+    private class ColorDotView(context: android.content.Context, val dotColor: Int, var dotActive: Boolean) : View(context) {
         private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(canvas: android.graphics.Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f; val cy = height / 2f
-            if (selected) {
+            if (dotActive) {
                 p.style = android.graphics.Paint.Style.STROKE
                 p.color = ReaderTheme.ACCENT
                 p.strokeWidth = 1.8f * resources.displayMetrics.density
@@ -464,7 +462,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
     }
 
     private fun refreshColorDots() {
-        colorDots.forEach { it.selected = it.dotColor == selectedPenColor; it.invalidate() }
+        colorDots.forEach { it.dotActive = it.dotColor == selectedPenColor; it.invalidate() }
         setEraserMode(isEraserMode)
     }
 
@@ -537,7 +535,8 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             return
         }
         val editable = richEdit.text ?: return
-        editable.removeSpan(spanFactory)
+        val existing = editable.getSpans(start, end, spanFactory.javaClass)
+        for (sp in existing) editable.removeSpan(sp)
         editable.setSpan(spanFactory, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         richEdit.text = SpannableStringBuilder(editable)
         richEdit.setSelection(start, end)
@@ -749,7 +748,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34f)))
         }
         val scroll = ScrollView(context).apply { addView(box) }
-        val pop = PopupWindow(scroll, dp(164f), minOf(dp(280f), dp(labels.size * 34 + 12)), true)
+        val pop = PopupWindow(scroll, dp(164f), minOf(dp(280f), dp((labels.size * 34 + 12).toFloat())), true)
         pop.isOutsideTouchable = true
         pop.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         pop.elevation = dp(10f).toFloat()

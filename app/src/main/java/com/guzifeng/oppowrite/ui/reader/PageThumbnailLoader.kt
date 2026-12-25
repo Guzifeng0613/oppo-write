@@ -39,7 +39,7 @@ class PageThumbnailLoader {
 
     private val worker: Thread = Thread({
         while (!closed) {
-            val task: Task? = synchronized(lock) {
+            val task: Task = synchronized(lock) {
                 while (queue.isEmpty() && !closed) {
                     try { (lock as java.lang.Object).wait() } catch (_: InterruptedException) {}
                 }
