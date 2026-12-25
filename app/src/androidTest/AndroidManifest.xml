@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 仅在测试 APK 中临时声明该权限定义，使模拟器（非 ColorOS，无 ipemanager 服务预定义此权限）
+         可以完成权限授予并走通真实系统 AMS 双击广播投递链路；正式 APK 不含此声明。 -->
+    <permission
+        android:name="com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK"
+        android:protectionLevel="dangerous" />
+    <uses-permission android:name="com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK" />
+</manifest>

@@ -1,5 +1,6 @@
 package com.guzifeng.oppowrite.ui
 
+import android.os.SystemClock
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
@@ -282,7 +283,7 @@ class PdfPageView @JvmOverloads constructor(
         if (widthMm >= 10f) return true
         // 笔尖正处于活动冷却期时，手指（非 stylus）落触不触发划词（防悬停跟手误触）
         if (toolMode == ToolMode.HIGHLIGHT && toolType != MotionEvent.TOOL_TYPE_STYLUS) {
-            val now = System.currentTimeMillis()
+            val now = SystemClock.uptimeMillis()
             if (now < inkPadView.palmGuard.stylusActiveUntilMs) return true
         }
         return false
