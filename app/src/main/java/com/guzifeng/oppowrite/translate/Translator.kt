@@ -3,6 +3,7 @@ package com.guzifeng.oppowrite.translate
 import android.content.Context
 import com.guzifeng.oppowrite.data.IndexDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -513,32 +514,70 @@ class ApiTranslator(private val context: Context) : TranslatorEngine {
     }
 }
 
-/** 双通道翻译管理：SQLite 缓存优先，命中直接返回；未命中调对应引擎并写缓存。 */
+/**
+ * 本地混元翻译管理（默认全部走腾讯混元 Hy-MT 本地离线模型）：
+ * - SQLite 缓存优先，命中秒开（缓存前缀 v2:hymt，与旧词典缓存隔离，并区分目标语言设置）。
+ * - 保留 ApiTranslator / ApiSettings / LocalOfflineTranslator 源码不删，供后续接入 API 时使用；当前 API 不启用、不暴露入口。
+ */
 object TranslationManager {
-    suspend fun translate(context: Context, text: String, mode: TranslateMode = ApiSettings.getMode(context)): Pair<String, String> {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return ("本地离线词典" to "（无文本可翻译）")
+    private const val ENGINE_LABEL = "混元本地"
 
-        val engine: TranslatorEngine = when (mode) {
-            TranslateMode.LOCAL -> LocalOfflineTranslator(context)
-            TranslateMode.API -> ApiTranslator(context)
-        }
-        val cacheKey = "v1:${mode.name}:$trimmed"
+    suspend fun translate(
+        context: Context,
+        text: String,
+        mode: TranslateMode = TranslateMode.LOCAL
+    ): Pair<String, String> = translateLocal(context, text)
+
+    /**
+     * 走腾讯混元本地模型的翻译接口。
+     * @param onStatus 后台阶段提示（如「正在加载本地模型…」），后台线程回调，UI 需 post 到主线程
+     * @param onPartial 流式部分译文，后台线程回调，UI 需 post 到主线程
+     */
+    suspend fun translateLocal(
+        context: Context,
+        text: String,
+        onStatus: ((String) -> Unit)? = null,
+        onPartial: ((String) -> Unit)? = null
+    ): Pair<String, String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return (ENGINE_LABEL to "（无文本可翻译）")
+        val langTag = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.targetLangCode() ?: "auto"
+        val cacheKey = "v2:hymt:$langTag:$trimmed"
+
         try {
             IndexDatabase.get(context).getCachedTranslation(cacheKey)?.let { cached ->
-                return engine.name to cached
+                if (cached.isNotBlank()) return ENGINE_LABEL to cached
             }
-        } catch (_: Throwable) {
-            // 缓存读取异常不阻断主流程
-        }
+        } catch (_: Throwable) {}
 
-        val result = engine.translate(trimmed)
+        // 订阅引擎阶段状态（LOADING/WARMING/TRANSLATING），同步转发给浮窗提示
+        val statusJob = onStatus?.let { cb ->
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+                try {
+                    com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.collect { st ->
+                        when (st.phase) {
+                            com.guzifeng.oppowrite.translate.hymt.HyMtPhase.SEARCHING,
+                            com.guzifeng.oppowrite.translate.hymt.HyMtPhase.LOADING,
+                            com.guzifeng.oppowrite.translate.hymt.HyMtPhase.WARMING,
+                            com.guzifeng.oppowrite.translate.hymt.HyMtPhase.IMPORTING,
+                            com.guzifeng.oppowrite.translate.hymt.HyMtPhase.DOWNLOADING -> cb(st.message)
+                            else -> Unit
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
 
         try {
-            IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, engine.name)
-        } catch (_: Throwable) {
-            // 缓存写入异常忽略
+            val result = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.translate(context, trimmed, onPartial).text
+            if (result.isNotBlank()) {
+                try {
+                    IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, ENGINE_LABEL)
+                } catch (_: Throwable) {}
+            }
+            return ENGINE_LABEL to result
+        } finally {
+            statusJob?.cancel()
         }
-        return engine.name to result
     }
 }

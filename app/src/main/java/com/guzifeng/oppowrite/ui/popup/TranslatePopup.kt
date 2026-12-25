@@ -42,6 +42,7 @@ class TranslatePopup(
     private var translatedView: TextView? = null
     private var errorView: TextView? = null
     private var loadingBox: LinearLayout? = null
+    private var loadingTextView: TextView? = null
     private var localModeBtn: TextView? = null
     private var apiModeBtn: TextView? = null
     private var contentRoot: LinearLayout? = null
@@ -98,7 +99,7 @@ class TranslatePopup(
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(context).apply {
-            text = "论文翻译"
+            text = "本地翻译"
             textSize = 15f
             setTextColor(Color.parseColor("#0F172A"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -129,8 +130,9 @@ class TranslatePopup(
         header.addView(title)
         header.addView(engineLabelView)
         header.addView(LinearLayout(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        header.addView(localModeBtn)
-        header.addView(apiModeBtn)
+        // API 功能暂不启用：隐藏「本地词典 / API 大模型」切换按钮，默认直接走腾讯混元本地模型
+        localModeBtn?.visibility = View.GONE
+        apiModeBtn?.visibility = View.GONE
         header.addView(close)
         root.addView(header)
 
@@ -165,12 +167,13 @@ class TranslatePopup(
             addView(ProgressBar(context).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f))
             })
-            addView(TextView(context).apply {
-                text = "翻译中…"
+            loadingTextView = TextView(context).apply {
+                text = "混元模型准备中…"
                 textSize = 14f
                 setTextColor(Color.parseColor("#475569"))
                 setPadding(dp(10f), 0, 0, 0)
-            })
+            }
+            addView(loadingTextView)
         }
         body.addView(loadingBox)
 
@@ -295,7 +298,32 @@ class TranslatePopup(
         showCommon(originalText, anchorInHost)
         loadingBox?.visibility = View.VISIBLE
         translatedView?.visibility = View.GONE
-        engineLabelView?.text = "翻译中"
+        loadingTextView?.text = "混元模型准备中…"
+        engineLabelView?.text = "混元本地"
+        positionPopup()
+    }
+
+    /** 更新加载/预热/导入期间的持续提示文字（主线程调用）。 */
+    fun updateLoadingMessage(message: String) {
+        if (loadingTextView != null) {
+            loadingBox?.visibility = View.VISIBLE
+            loadingTextView?.text = message
+            positionPopup()
+        }
+    }
+
+    /** 流式展示已生成的部分译文（主线程调用），不用干等整段翻完。 */
+    fun showStreaming(originalText: String, partial: String) {
+        val anchor = anchorInHost ?: RectF()
+        if (popup == null || !isShowing()) {
+            showCommon(originalText, anchor)
+        }
+        if (partial.isBlank()) return
+        lastTranslated = partial
+        loadingBox?.visibility = View.GONE
+        translatedView?.visibility = View.VISIBLE
+        translatedView?.text = partial
+        engineLabelView?.text = "混元本地 · 翻译中"
         positionPopup()
     }
 

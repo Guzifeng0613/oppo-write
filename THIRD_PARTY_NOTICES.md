@@ -35,3 +35,17 @@
 - 原始参考项目：https://github.com/qrzbing/oronix
 - 参考内容：驱动商店清单 JSON 数据格式、Adreno 型号与 SoC 型号到驱动变体的映射规则思想，以及「预加载 libhardware 桩库 + dlopen 自定义驱动 + 通过 HMI HAL 或 ICD GIPA 获取 Vulkan 入口」的技术原理。
 - 代码许可证说明：Oronix 主仓源代码采用 GPL-3.0-only / 商业双许可证。本项目**未复制、未修改、未链接 Oronix 的任何源代码文件**，本模块所有 Kotlin 与 C 代码（含 `gpuprobe_core.c`、`hwstub.c`、ELF 校验、SHA-256 校验与独立子进程隔离协调器）均为基于公开 Vulkan 规范、ELF 规范与 Android 平台 ABI 的独立实现，不会将本项目许可证传染为 GPL-3.0。
+
+
+## 7. 腾讯混元翻译模型 Hy-MT1.5-1.8B-1.25bit（本地推理权重） — Tencent HY Community License Agreement
+- 上游项目：https://github.com/Tencent-Hunyuan/Hy-MT （权重仓库 https://modelscope.cn/models/AngelSlim/Hy-MT1.5-1.8B-1.25bit-GGUF）
+- 模型权重版权与商标：Copyright © 2025 Tencent. All Rights Reserved.
+- 许可证全文随包内置于 `app/src/main/assets/licenses/Tencent_HY_License.txt`。
+- 依照协议第 3.a / 3.c / 3.d 条附带 Notice 原文：
+  "Tencent HY is licensed under the Tencent HY Community License Agreement, Copyright © 2025 Tencent. All Rights Reserved. The trademark rights of “Tencent HY” are owned by Tencent or its affiliate."
+- 使用方式：应用内本地离线推理调用该模型权重（模型权重由用户在设置中主动下载或选择本机已有文件加载）。
+
+## 8. llama.cpp 推理引擎内核（libllama.so / libggml.so 等） — MIT License
+- 上游项目：https://github.com/ggml-org/llama.cpp （预编译 STQ 内核二进制取自 AngelSlim 官方 Demo 附带的运行时）
+- License: MIT License（Copyright (c) 2023-2024 The ggml authors）
+- 随附 llama.cpp 自定义 C++ 桥接源码见 `native/hymt_bridge.cpp`。

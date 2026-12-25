@@ -31,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -82,6 +83,8 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_PICK_PDF = 4101
         private const val REQ_PICK_NOTE_IMAGE = 4102
+        private const val REQ_PICK_MODEL_FILE = 4103
+        private const val REQ_PICK_MODEL_DIR = 4104
 
         private val COLOR_PRIMARY = Color.rgb(79, 70, 229)      // #4F46E5
         private val COLOR_INK = Color.rgb(15, 23, 42)            // #0F172A
@@ -151,6 +154,15 @@ class MainActivity : Activity() {
     private val modeButtons = mutableMapOf<ToolMode, View>()
     private val penColorDots = mutableListOf<View>()
     private var translateModeToggleView: TextView? = null
+    private var translateJob: Job? = null
+    /** 因缺权重弹出下载/选择后，权重就绪需要自动续翻的原文 */
+    private var pendingTranslateAfterModel: String? = null
+    private var localModelDialog: AlertDialog? = null
+    private var modelStatusSubscribed = false
+    private var modelDialogUiJob: Job? = null
+    private var modelDialogStatusTv: TextView? = null
+    private var modelDialogSubTv: TextView? = null
+    private var modelDialogProgress: ProgressBar? = null
     private var indexToggleView: TextView? = null
     private var penWidthLabel: TextView? = null
     private var zoomLabelView: TextView? = null
@@ -232,6 +244,37 @@ class MainActivity : Activity() {
 
         // 初始打开演示论文或上次文献
         openInitialDocument()
+
+        subscribeHyMtStatusLabel()
+        // 进入软件后后台自动查找本机权重并预加载/预热混元模型（延迟 1.2s 避开首帧与 PDF 打开高峰，不阻塞主线程）
+        uiScope.launch {
+            kotlinx.coroutines.delay(1200L)
+            try {
+                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.preloadOnStartup(applicationContext)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun subscribeHyMtStatusLabel() {
+        if (modelStatusSubscribed) return
+        modelStatusSubscribed = true
+        com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.init(applicationContext)
+        uiScope.launch {
+            com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.collect { st ->
+                if (!isFinishing && !isDestroyed) {
+                    translateModeToggleView?.text = when (st.phase) {
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.READY,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.TRANSLATING -> "混元本地"
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.LOADING,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.WARMING,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.SEARCHING,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.IMPORTING -> "加载中"
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.DOWNLOADING -> "下载中"
+                        else -> "未安装"
+                    }
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -253,7 +296,11 @@ class MainActivity : Activity() {
         uiScope.cancel()
         try { doubleClickReceiver?.unregister(this) } catch (_: Exception) {}
         colorBarPopup?.dismiss()
+        translateJob?.cancel()
+        com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
         activeTranslatePopup?.dismiss()
+        try { localModelDialog?.dismiss() } catch (_: Throwable) {}
+        localModelDialog = null
         try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -1492,17 +1539,16 @@ class MainActivity : Activity() {
             })
         }
 
-        // 翻译方式
+        // 翻译（统一走腾讯混元本地离线模型；API 暂不启用、不暴露入口）
         labelRow("翻译") { box ->
-            val modeLabel = if (ApiSettings.getMode(this) == TranslateMode.LOCAL) "本地翻译" else "API 翻译"
-            translateModeToggleView = compactTextBtn(modeLabel) {
-                val cur = ApiSettings.getMode(this)
-                val next = if (cur == TranslateMode.LOCAL) TranslateMode.API else TranslateMode.LOCAL
-                ApiSettings.setMode(this, next)
-                translateModeToggleView?.text = if (next == TranslateMode.LOCAL) "本地翻译" else "API 翻译"
-            }.apply { background = roundedBg(Color.rgb(238, 242, 255), 8f); setTextColor(COLOR_PRIMARY) }
+            translateModeToggleView = compactTextBtn("混元本地") { showLocalModelDialog() }.apply {
+                background = roundedBg(Color.rgb(238, 242, 255), 8f)
+                setTextColor(COLOR_PRIMARY)
+            }
             box.addView(translateModeToggleView)
-            box.addView(compactTextBtn("API") { showApiSettingsDialog() }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) })
+            box.addView(compactTextBtn("权重") { showLocalModelDialog() }.apply {
+                background = roundedBg(Color.rgb(241, 245, 249), 8f)
+            })
         }
 
         // 底部 4 个短工具按钮：索引 / 导出 / 加速 / 日志
@@ -2029,11 +2075,13 @@ class MainActivity : Activity() {
     private fun buildTranslateCallbacks(): TranslatePopup.Callbacks {
         return object : TranslatePopup.Callbacks {
             override fun onModeChanged(newMode: TranslateMode) {
-                ApiSettings.setMode(this@MainActivity, newMode)
-                translateModeToggleView?.text = if (newMode == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
-                launchTranslation(activeTranslateText)
+                // 模式切换按钮已隐藏（统一走本地混元），此回调保留仅为兼容接口签名
             }
-            override fun onDismissed() {}
+            override fun onDismissed() {
+                // 关闭翻译浮窗时中止当前后台推理（不阻塞主线程，原生原子标志毫秒级打断）
+                translateJob?.cancel()
+                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
+            }
         }
     }
 
@@ -2071,19 +2119,455 @@ class MainActivity : Activity() {
             activeTranslatePopup?.showError(text, "没有可翻译的文字")
             return
         }
-        uiScope.launch {
+        // 连续划词抢占：立即取消上一段未完成的推理，优先响应最新选中的文字，绝不排队积压
+        translateJob?.cancel()
+        com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
+
+        translateJob = uiScope.launch {
             try {
-                val (engineLabel, result) = withContext(Dispatchers.IO) {
-                    TranslationManager.translate(this@MainActivity, clean, ApiSettings.getMode(this@MainActivity))
-                }
-                if (activeTranslateText == text) {
+                val (engineLabel, result) = TranslationManager.translateLocal(
+                    context = this@MainActivity,
+                    text = clean,
+                    onStatus = { msg ->
+                        mainHandler.post {
+                            if (activeTranslateText == text && isActive) {
+                                activeTranslatePopup?.updateLoadingMessage(msg)
+                            }
+                        }
+                    },
+                    onPartial = { partial ->
+                        mainHandler.post {
+                            if (activeTranslateText == text && activeTranslatePopup?.isShowing() == true) {
+                                activeTranslatePopup?.showStreaming(text, partial)
+                            }
+                        }
+                    }
+                )
+                if (activeTranslateText == text && isActive) {
                     activeTranslatePopup?.showResult(text, result, engineLabel)
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                // 用户关闭弹窗或新划词抢占，属正常流程，不显示错误
             } catch (t: Throwable) {
+                if (!isActive) return@launch
                 if (activeTranslateText == text) {
-                    activeTranslatePopup?.showError(text, t.message ?: "翻译失败，请检查网络或切换本地翻译")
+                    val detail = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(t)
+                    when (t) {
+                        is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException,
+                        is com.guzifeng.oppowrite.translate.hymt.HyMtIncompatibleModelException -> {
+                            activeTranslatePopup?.showError(text, "需安装混元本地权重，请在弹出的窗口中下载或选择已有文件")
+                            pendingTranslateAfterModel = text
+                            showLocalModelDialog(autoOpen = true)
+                        }
+                        else -> activeTranslatePopup?.showError(text, detail)
+                    }
                 }
             }
+        }
+    }
+
+    // ==================== 腾讯混元本地权重管理（设置内极简短标签 + 进度可见 + 明确结果弹窗） ====================
+
+    private fun hyMtPhaseTag(phase: com.guzifeng.oppowrite.translate.hymt.HyMtPhase): String = when (phase) {
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.READY,
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.TRANSLATING -> "已就绪"
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.LOADING -> "加载中"
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.WARMING -> "预热中"
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.SEARCHING -> "查找中"
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.DOWNLOADING -> "下载中"
+        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.IMPORTING -> "导入中"
+        else -> "未安装"
+    }
+
+    private fun buildReadySummary(st: com.guzifeng.oppowrite.translate.hymt.HyMtStatus): String {
+        val sizeMb = com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.formatSize(
+            if (st.modelSizeBytes > 0) st.modelSizeBytes else com.guzifeng.oppowrite.translate.hymt.HyMtPrompt.MODEL_SIZE_BYTES
+        )
+        return buildString {
+            append("权重大小：").append(sizeMb).append('\n')
+            append("加载耗时：").append(st.loadMs).append(" ms\n")
+            append("预热耗时：").append(st.warmMs).append(" ms\n")
+            append("实测内存增量：+").append(st.modelPssDeltaMb).append(" MB\n")
+            append("当前进程总内存：").append(st.processPssMb).append(" MB\n")
+            if (!st.locationLabel.isNullOrBlank()) {
+                append("权重位置：").append(st.locationLabel).append('\n')
+            }
+            val dir = com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.defaultModelDir(this@MainActivity).absolutePath
+            append("固定存放目录：").append(dir)
+        }
+    }
+
+    /** 关闭结果弹窗时，若有等待权重就绪的翻译任务则自动续翻（全程无感知衔接） */
+    private fun consumePendingModelTranslation() {
+        val pending = pendingTranslateAfterModel ?: return
+        pendingTranslateAfterModel = null
+        if (pending.isNotBlank()) {
+            uiScope.launch {
+                kotlinx.coroutines.delay(150)
+                launchTranslation(pending)
+            }
+        }
+    }
+
+    private fun showModelResultAlert(title: String, message: String, positiveText: String = "完成") {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            // 保留底层模型管理弹窗不关闭（用户点完成后回到管理弹窗，也可再测；若无待续翻直接收起更清爽）
+            try {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(title)
+                    .setMessage(message)
+                    .setPositiveButton(positiveText) { _, _ -> consumePendingModelTranslation() }
+                    .setOnDismissListener { consumePendingModelTranslation() }
+                    .show()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun showLocalModelDialog(autoOpen: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        if (localModelDialog?.isShowing == true) return
+        com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.init(applicationContext)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(8f), dp(20f), dp(4f))
+        }
+
+        val statusTv = TextView(this).apply {
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(COLOR_INK)
+            text = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value.message
+        }
+        container.addView(statusTv)
+
+        val subTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(4f), 0, dp(6f))
+            val dir = com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.defaultModelDir(this@MainActivity).absolutePath
+            text = "固定目录：$dir"
+        }
+        container.addView(subTv)
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            visibility = View.GONE
+        }
+        container.addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6f)).apply {
+            topMargin = dp(4f); bottomMargin = dp(8f)
+        })
+
+        modelDialogStatusTv = statusTv
+        modelDialogSubTv = subTv
+        modelDialogProgress = progressBar
+
+        fun dialogBtn(label: String, accent: Boolean = false, onClick: () -> Unit): TextView {
+            return compactTextBtn(label, onClick).apply {
+                background = roundedBg(if (accent) COLOR_PRIMARY else Color.rgb(241, 245, 249), 8f)
+                if (accent) setTextColor(Color.WHITE)
+            }
+        }
+        fun addBtnRow(btns: List<TextView>) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(5f), 0, dp(5f))
+            }
+            btns.forEachIndexed { i, b ->
+                row.addView(b, LinearLayout.LayoutParams(0, dp(38f), 1f).apply {
+                    if (i < btns.lastIndex) marginEnd = dp(8f)
+                })
+            }
+            container.addView(row)
+        }
+
+        addBtnRow(
+            listOf(
+                dialogBtn("自动查找") { onModelAutoSearchClicked() },
+                dialogBtn("选择文件") { launchModelFilePicker() },
+                dialogBtn("固定目录") { launchModelDirPicker() }
+            )
+        )
+        addBtnRow(
+            listOf(
+                dialogBtn("下载权重", accent = true) { onModelDownloadClicked() },
+                dialogBtn("重新预热") { onModelWarmUpClicked() },
+                dialogBtn("测试翻译") { onModelTestClicked() }
+            )
+        )
+
+        // 目标语言一行（默认「自动」：英文译中、中文译英；点按循环切换）
+        val langRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6f), 0, dp(4f))
+        }
+        langRow.addView(TextView(this).apply {
+            text = "目标语言"
+            textSize = 13.5f
+            setTextColor(COLOR_INK)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val langOrder = listOf("auto", "zh", "en", "ja")
+        fun langLabel(code: String): String = when (code) {
+            "zh" -> "中文"; "en" -> "英语"; "ja" -> "日语"; else -> "自动"
+        }
+        val curCode = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.targetLangCode() ?: "auto"
+        lateinit var langBtn: TextView
+        langBtn = dialogBtn(langLabel(curCode)) {
+            // 在 onClick 内部按当前持久化值计算下一项，永远准确
+            val now = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.targetLangCode() ?: "auto"
+            val next = langOrder[(langOrder.indexOf(now).coerceAtLeast(0) + 1) % langOrder.size]
+            com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.setTargetLangCode(if (next == "auto") null else next)
+            langBtn.text = langLabel(next)
+        }
+        langRow.addView(langBtn, LinearLayout.LayoutParams(dp(96f), dp(34f)))
+        container.addView(langRow)
+
+        container.addView(TextView(this).apply {
+            text = "Powered by Tencent HY"
+            textSize = 10f
+            setTextColor(Color.rgb(148, 163, 184))
+            setPadding(0, dp(6f), 0, dp(2f))
+        })
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("本地混元")
+            .setView(container)
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("取消下载") { _, _ ->
+                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.cancelDownload()
+            }
+            .create()
+
+        dlg.setOnDismissListener {
+            modelDialogUiJob?.cancel()
+            modelDialogUiJob = null
+            modelDialogStatusTv = null
+            modelDialogSubTv = null
+            modelDialogProgress = null
+            localModelDialog = null
+        }
+        localModelDialog = dlg
+        dlg.show()
+
+        // 订阅引擎状态流与下载流：弹窗内持续可见的状态文字与进度条实时更新
+        modelDialogUiJob = uiScope.launch {
+            launch {
+                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.collect { st ->
+                    modelDialogStatusTv?.text = st.message
+                    val subParts = mutableListOf<String>()
+                    st.locationLabel?.let { subParts.add(it) }
+                    if (st.phase == com.guzifeng.oppowrite.translate.hymt.HyMtPhase.READY && st.processPssMb > 0) {
+                        subParts.add("内存 +${st.modelPssDeltaMb} MB / 总 ${st.processPssMb} MB")
+                    }
+                    com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.getSavedTreeDisplay(applicationContext)?.let {
+                        subParts.add("固定授权目录：$it")
+                    }
+                    modelDialogSubTv?.text = subParts.joinToString(" · ").ifBlank {
+                        "固定目录：${com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.defaultModelDir(applicationContext).absolutePath}"
+                    }
+                    when (st.phase) {
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.LOADING -> {
+                            modelDialogProgress?.visibility = View.VISIBLE
+                            modelDialogProgress?.isIndeterminate = true
+                        }
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.WARMING,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.IMPORTING,
+                        com.guzifeng.oppowrite.translate.hymt.HyMtPhase.SEARCHING -> {
+                            if (com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.download.value.active) return@collect
+                            modelDialogProgress?.visibility = View.VISIBLE
+                            modelDialogProgress?.isIndeterminate = true
+                        }
+                        else -> {
+                            if (!com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.download.value.active) {
+                                modelDialogProgress?.visibility = View.GONE
+                            }
+                        }
+                    }
+                }
+            }
+            launch {
+                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.download.collect { d ->
+                    if (d.active) {
+                        modelDialogProgress?.visibility = View.VISIBLE
+                        modelDialogProgress?.isIndeterminate = false
+                        modelDialogProgress?.progress = (d.percent * 10).coerceIn(0, 1000)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onModelAutoSearchClicked() {
+        modelDialogStatusTv?.text = "正在自动查找本机权重…"
+        modelDialogProgress?.visibility = View.VISIBLE
+        modelDialogProgress?.isIndeterminate = true
+        uiScope.launch {
+            val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.reloadModel(this@MainActivity, null, forceReload = false)
+            res.fold(
+                onSuccess = { st ->
+                    showModelResultAlert("已找到权重并预热成功", buildReadySummary(st))
+                },
+                onFailure = { e ->
+                    val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                    val dir = com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.defaultModelDir(applicationContext).absolutePath
+                    showModelResultAlert(
+                        if (e is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException) "未找到本机权重" else "加载失败",
+                        "$reason\n\n固定存放目录：\n$dir\n\n你可以点击「下载权重」在线获取（约 440.5 MB），或点击「选择文件」直接指定手机里的 .gguf 文件。"
+                    )
+                }
+            )
+        }
+    }
+
+    private fun onModelDownloadClicked() {
+        modelDialogStatusTv?.text = "正在检查本机是否已有权重（有则直接复用，不重复下载）…"
+        modelDialogProgress?.visibility = View.VISIBLE
+        modelDialogProgress?.isIndeterminate = true
+        uiScope.launch {
+            val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.ensureDownloadedAndLoad(this@MainActivity)
+            res.fold(
+                onSuccess = { (st, newlyDownloaded) ->
+                    val title = if (newlyDownloaded) "权重下载并预热成功" else "已找到现有权重（未重复下载）"
+                    val prefix = if (newlyDownloaded) {
+                        "已下载至固定目录并通过完整性校验。\n\n"
+                    } else {
+                        "手机中已存在兼容权重，已直接为你加载使用。\n\n"
+                    }
+                    showModelResultAlert(title, prefix + buildReadySummary(st))
+                },
+                onFailure = { e ->
+                    if (e is kotlinx.coroutines.CancellationException && e.message?.contains("取消") == false) {
+                        // 协程框架取消（如弹窗/Activity 销毁）不弹窗
+                    } else {
+                        val msg = e.message ?: ""
+                        if (msg.contains("取消")) {
+                            showModelResultAlert("已取消下载", "已下载的部分已保留在固定目录中，下次点击「下载权重」会自动断点续传，无需重头下载。")
+                        } else {
+                            val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                            showModelResultAlert("下载未完成", reason + "\n\n可再次点击「下载权重」继续断点续传，或点「选择文件」使用本机已有权重。")
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private fun onModelWarmUpClicked() {
+        modelDialogStatusTv?.text = "正在重新加载并预热模型…"
+        modelDialogProgress?.visibility = View.VISIBLE
+        modelDialogProgress?.isIndeterminate = true
+        uiScope.launch {
+            val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.reloadModel(this@MainActivity, null, forceReload = true)
+            res.fold(
+                onSuccess = { st -> showModelResultAlert("重新预热成功", buildReadySummary(st)) },
+                onFailure = { e ->
+                    val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                    showModelResultAlert("预热未完成", reason + "\n\n若尚未下载权重，请点击「下载权重」或「选择文件」。")
+                }
+            )
+        }
+    }
+
+    private fun onModelTestClicked() {
+        modelDialogStatusTv?.text = "正在测试翻译（首次需先加载模型）…"
+        uiScope.launch {
+            val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.runTestTranslation(this@MainActivity)
+            res.fold(
+                onSuccess = { r ->
+                    val msg = buildString {
+                        append("【原文】\n").append(r.testSource).append("\n\n")
+                        append("【译文】\n").append(r.testOutput).append("\n\n")
+                        append("推理速度：").append(String.format(Locale.US, "%.1f", r.tokensPerSec)).append(" token/s\n")
+                        append("生成耗时：解码 ").append(r.decodeMs.toInt()).append(" ms（").append(r.generatedTokens).append(" token）· 输入处理 ").append(r.prefillMs.toInt()).append(" ms\n")
+                        append("加载 / 预热：").append(r.loadMs).append(" ms / ").append(r.warmMs).append(" ms\n")
+                        append("权重大小：").append(r.modelSizeMbText).append('\n')
+                        append("实测内存增量：+").append(r.modelPssDeltaMb).append(" MB\n")
+                        append("当前进程总内存：").append(r.processPssMb).append(" MB")
+                    }
+                    showModelResultAlert("测试翻译成功 · 模型运行正常", msg)
+                },
+                onFailure = { e ->
+                    val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                    showModelResultAlert("测试失败", reason + "\n\n可先点「下载权重」获取官方配套权重后再测试。")
+                }
+            )
+        }
+    }
+
+    private fun launchModelFilePicker() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*" // 兼容文件管理器将 .gguf 标为 octet-stream 的情况
+            }
+            startActivityForResult(intent, REQ_PICK_MODEL_FILE)
+        } catch (t: Throwable) {
+            showModelResultAlert("无法打开文件选择器", t.message ?: "请改用「下载权重」")
+        }
+    }
+
+    private fun launchModelDirPicker() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            startActivityForResult(intent, REQ_PICK_MODEL_DIR)
+        } catch (t: Throwable) {
+            showModelResultAlert("无法打开目录选择器", t.message ?: "请改用「选择文件」或「下载权重」")
+        }
+    }
+
+    private fun handleModelFilePicked(uri: Uri) {
+        modelDialogStatusTv?.text = "正在读取所选权重信息…"
+        modelDialogProgress?.visibility = View.VISIBLE
+        modelDialogProgress?.isIndeterminate = true
+        uiScope.launch {
+            try {
+                val (name, size) = withContext(Dispatchers.IO) {
+                    com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.queryUriMeta(applicationContext, uri)
+                }
+                com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.saveFileUri(applicationContext, uri, name)
+                val ref = com.guzifeng.oppowrite.translate.hymt.LocalModelRef(name, size, uri = uri)
+                val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.reloadModel(applicationContext, explicitRef = ref, forceReload = true)
+                res.fold(
+                    onSuccess = { st ->
+                        showModelResultAlert("已选择权重并预热成功", "已记住所选文件，下次打开自动加载。\n\n" + buildReadySummary(st))
+                    },
+                    onFailure = { e ->
+                        val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                        showModelResultAlert("权重加载失败", "$name\n\n$reason")
+                    }
+                )
+            } catch (e: Throwable) {
+                showModelResultAlert("读取文件失败", e.message ?: "无法读取所选文件")
+            }
+        }
+    }
+
+    private fun handleModelDirPicked(uri: Uri) {
+        com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.saveTreeUri(applicationContext, uri)
+        modelDialogStatusTv?.text = "正在从已记住目录查找权重…"
+        uiScope.launch {
+            val res = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.reloadModel(applicationContext, null, forceReload = false)
+            val treeLabel = com.guzifeng.oppowrite.translate.hymt.HyMtModelStore.getSavedTreeDisplay(applicationContext) ?: "所选目录"
+            res.fold(
+                onSuccess = { st ->
+                    showModelResultAlert("固定目录已设置并加载成功", "已持久记住目录：$treeLabel\n以后每次启动与自动查找都会优先扫描此目录，无需重复设置。\n\n" + buildReadySummary(st))
+                },
+                onFailure = { e ->
+                    if (e is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException) {
+                        showModelResultAlert(
+                            "目录已记住，暂未找到权重",
+                            "已持久记住目录：$treeLabel\n\n该目录下暂未找到 Hy-MT1.5-1.8B-1.25bit.gguf（约 440.5 MB）。\n\n你可以把权重文件放进该目录后点「自动查找」，或直接点「下载权重」。"
+                        )
+                    } else {
+                        val reason = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(e)
+                        showModelResultAlert("目录权重加载失败", "目录：$treeLabel\n\n$reason")
+                    }
+                }
+            )
         }
     }
 
@@ -2175,6 +2659,13 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_MODEL_FILE || requestCode == REQ_PICK_MODEL_DIR) {
+            if (resultCode == RESULT_OK && data?.data != null) {
+                val uri = data.data!!
+                if (requestCode == REQ_PICK_MODEL_FILE) handleModelFilePicked(uri) else handleModelDirPicked(uri)
+            }
+            return
+        }
         if (resultCode != RESULT_OK || data == null) return
         val uri: Uri = data.data ?: return
         if (requestCode == REQ_PICK_PDF) {
