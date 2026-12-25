@@ -87,6 +87,18 @@ class PdfPageView @JvmOverloads constructor(
             inkPadView.penWidthPt = value
         }
 
+    var fingerDrawingEnabled: Boolean = false
+        set(value) {
+            field = value
+            inkPadView.fingerDrawingEnabled = value
+        }
+
+    var shapeHoldEnabled: Boolean = true
+        set(value) {
+            field = value
+            inkPadView.shapeHoldEnabled = value
+        }
+
     private val pageImageView: ImageView = ImageView(context).apply {
         scaleType = ImageView.ScaleType.FIT_XY
         setBackgroundColor(Color.WHITE)
@@ -108,6 +120,7 @@ class PdfPageView @JvmOverloads constructor(
     private var downY = 0f
     private var lastY = 0f
     private var pendingClickIndex: InkIndex? = null
+    private var fingerTouchOnly: Boolean = false
     private var palmBlocked = false
     private var suppressPalmNoticeUntil = 0L
 
@@ -266,7 +279,17 @@ class PdfPageView @JvmOverloads constructor(
     // ==================== 触摸处理 ====================
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        // HIGHLIGHT / TRANSLATE 模式下优先在 dispatch 前拦截手掌误触（PEN/ERASER 由 InkPadView 自身防误触处理并负责撤回笔迹）
+        // PEN / ERASER 模式下若来自手写笔（或开启了手指书写），提前锁定父容器防止外层 ScrollView 拦截书写事件
+        if (toolMode == ToolMode.PEN || toolMode == ToolMode.ERASER) {
+            val idx = ev.actionIndex.coerceIn(0, max(0, ev.pointerCount - 1))
+            val tt = try { ev.getToolType(idx) } catch (_: Exception) { MotionEvent.TOOL_TYPE_UNKNOWN }
+            if (com.guzifeng.oppowrite.stylus.TouchRoutingPolicy.shouldLockParentForInk(tt, fingerDrawingEnabled)) {
+                if (ev.actionMasked != MotionEvent.ACTION_UP && ev.actionMasked != MotionEvent.ACTION_CANCEL) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+        }
+        // HIGHLIGHT / TRANSLATE 模式下优先在 dispatch 前拦截手掌误触
         if (toolMode == ToolMode.HIGHLIGHT || toolMode == ToolMode.TRANSLATE) {
             if (isObviousPalm(ev)) {
                 if (tracking) clearPreview()
@@ -290,7 +313,7 @@ class PdfPageView @JvmOverloads constructor(
         val widthMm = ev.getTouchMajor(idx) * 25.4f / densityDpi
         if (widthMm >= 10f) return true
         // 笔尖正处于活动冷却期时，手指（非 stylus）落触不触发划词（防悬停跟手误触）
-        if (toolMode == ToolMode.HIGHLIGHT && toolType != MotionEvent.TOOL_TYPE_STYLUS) {
+        if (toolMode == ToolMode.HIGHLIGHT && toolType != MotionEvent.TOOL_TYPE_STYLUS && toolType != MotionEvent.TOOL_TYPE_ERASER && toolType != MotionEvent.TOOL_TYPE_MOUSE) {
             val now = SystemClock.uptimeMillis()
             if (now < inkPadView.palmGuard.stylusActiveUntilMs) return true
         }
@@ -309,11 +332,20 @@ class PdfPageView @JvmOverloads constructor(
                 downY = event.y
                 lastY = event.y
                 tracking = true
-                scrollHandoff = false
                 palmBlocked = false
                 trackPointsPx.clear()
                 trackPointsPx.add(PointF(event.x, event.y))
                 pendingClickIndex = hitTestHighlightOrBadge(event.x, event.y)
+                val tt = event.getToolType(0)
+                val stylusLike = com.guzifeng.oppowrite.stylus.TouchRoutingPolicy.canTriggerHighlightOrTranslate(tt)
+                fingerTouchOnly = !stylusLike
+                if (fingerTouchOnly) {
+                    // 纯手指：滑动用于浏览论文（不触发荧光划词），轻点已有高亮仍可打开笔记浮窗
+                    scrollHandoff = true
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                scrollHandoff = false
                 parent?.requestDisallowInterceptTouchEvent(true)
                 return true
             }
@@ -350,9 +382,19 @@ class PdfPageView @JvmOverloads constructor(
                     findOuterScrollView()?.scrollBy(0, (-firstDelta).toInt())
                     return true
                 }
+                // 手写笔/鼠标划词：把系统合并的历史轨迹点也补齐，快速划动不断线、不抄近道漏字
+                val histCount = event.historySize
+                for (h in 0 until histCount) {
+                    val hx = event.getHistoricalX(h)
+                    val hy = event.getHistoricalY(h)
+                    val prevPt = trackPointsPx.lastOrNull()
+                    if (prevPt == null || hypot(hx - prevPt.x, hy - prevPt.y) > 1.8f * density) {
+                        trackPointsPx.add(PointF(hx, hy))
+                    }
+                }
                 lastY = y
                 val lastPt = trackPointsPx.lastOrNull()
-                if (lastPt == null || hypot(x - lastPt.x, y - lastPt.y) > 3.5f * density) {
+                if (lastPt == null || hypot(x - lastPt.x, y - lastPt.y) > 2.2f * density) {
                     trackPointsPx.add(PointF(x, y))
                 }
                 if (pendingClickIndex != null && hypot(dx, dy) > 10f * density) {
@@ -373,15 +415,15 @@ class PdfPageView @JvmOverloads constructor(
                 pendingClickIndex = null
                 previewRectsPx.clear()
                 overlayView.setPreviewRects(emptyList())
-                if (!wasTracking || wasScroll || event.actionMasked == MotionEvent.ACTION_CANCEL || palmBlocked) {
-                    return true
-                }
-
                 val totalDist = hypot(event.x - downX, event.y - downY)
-                if (clickCandidate != null && totalDist < 12f * density) {
+                // 轻点已有高亮（手写笔或手指）都直接打开笔记浮窗
+                if (clickCandidate != null && totalDist < 12f * density && event.actionMasked != MotionEvent.ACTION_CANCEL) {
                     val r = getHighlightRectInView(clickCandidate.indexId)
                         ?: RectF(downX, downY, downX + 40f, downY + 24f)
                     callbacks?.onHighlightClicked(clickCandidate, r)
+                    return true
+                }
+                if (!wasTracking || wasScroll || event.actionMasked == MotionEvent.ACTION_CANCEL || palmBlocked) {
                     return true
                 }
 

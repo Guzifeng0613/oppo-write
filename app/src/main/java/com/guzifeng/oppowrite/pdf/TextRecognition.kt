@@ -98,51 +98,93 @@ object StrokeTextCore {
 
         if (directHits.isEmpty()) return null
         directHits.sort()
-
-        // 合并下标簇（允许 <= maxBridgeGap 个未命中字符的小间隙，但不跨越垂直大跳行）
-        val clusters = ArrayList<IntRange>()
-        var start = directHits.first()
-        var prev = start
-        var hitInCluster = 1
         val directSet = directHits.toHashSet()
 
-        for (k in 1 until directHits.size) {
-            val cur = directHits[k]
-            val gap = cur - prev - 1
-            var canBridge = gap in 0..maxBridgeGap
-            if (canBridge && gap > 0) {
-                // 桥接的两个字不能垂直跨行太远
-                val lineDy = kotlin.math.abs(boxes[cur].centerY - boxes[prev].centerY)
-                if (lineDy > boxes[prev].height * 1.2f) canBridge = false
+        // —— 第一步：把字符按视觉行聚类（同一行内 Y 接近），方便做「行内横向跨度完整吸附」 ——
+        // 行内吸附的意义：手写荧光笔划横线时笔尖天然会有几毫米抖动，若只按“中心点离笔迹垂距”判定，
+        // 一行字会被切成好几个断簇、漏掉中间字。这里先按笔迹直接命中的字符确定每一行的横向覆盖范围 [minX, maxX]，
+        // 再把该行中横向落在覆盖范围内的字连续纳入，保证划过的一行完整不断字。
+        val rowBandIndices = ArrayList<MutableList<Int>>()
+        val sortedByPos = boxes.indices.sortedWith(compareBy({ boxes[it].centerY }, { boxes[it].left }))
+        for (idx in sortedByPos) {
+            val b = boxes[idx]
+            if (b.height <= 0.05f) continue
+            val band = rowBandIndices.lastOrNull()
+            if (band != null) {
+                val refY = band.map { boxes[it].centerY }.average().toFloat()
+                val refH = band.map { boxes[it].height }.average().toFloat()
+                if (kotlin.math.abs(b.centerY - refY) <= min(refH, b.height) * 0.65f) {
+                    band.add(idx)
+                    continue
+                }
             }
-            if (canBridge) {
-                prev = cur
-                hitInCluster++
+            rowBandIndices.add(mutableListOf(idx))
+        }
+
+        // 每个视觉行：收集该行内被笔迹直接命中的字符，并扩展为该行笔迹横向覆盖跨度内的连续字序列
+        data class RowSpan(val bandIdx: Int, val from: Int, val toExclusive: Int, val directCount: Int, val centerY: Float)
+
+        val rowSpans = ArrayList<RowSpan>()
+        for (bandIdx in rowBandIndices.indices) {
+            val bandChars = rowBandIndices[bandIdx]
+            val bandHits = bandChars.filter { directSet.contains(it) }
+            if (bandHits.isEmpty()) continue
+            val hitMinX = bandHits.minOf { boxes[it].centerX }
+            val hitMaxX = bandHits.maxOf { boxes[it].centerX }
+            val medianW = bandChars.map { (boxes[it].right - boxes[it].left).coerceAtLeast(1f) }.sorted().let { it[it.size / 2] }
+            val pad = medianW * 0.35f
+
+            // 在该行（按下标区间聚合后可能跨多个不连续段，但同一行内 spans 基本连续）内选择中心落在覆盖跨度内的字符
+            var rowFrom = -1
+            var rowTo = -1
+            for (ci in bandChars) {
+                val cx = boxes[ci].centerX
+                if (cx >= hitMinX - pad && cx <= hitMaxX + pad) {
+                    if (rowFrom < 0) rowFrom = ci
+                    rowTo = ci
+                }
+            }
+            if (rowFrom < 0 || rowTo < rowFrom) continue
+            rowSpans.add(
+                RowSpan(
+                    bandIdx = bandIdx,
+                    from = rowFrom,
+                    toExclusive = rowTo + 1,
+                    directCount = bandHits.size,
+                    centerY = boxes[rowFrom].centerY
+                )
+            )
+        }
+        if (rowSpans.isEmpty()) return null
+        rowSpans.sortBy { it.centerY }
+
+        // —— 第二步：合并「同一选区」的相邻行 ——
+        // 若上下两个命中行中心距 <= 2.4 倍平均行高（即相邻或最多隔 1 行，且笔迹纵向跨度覆盖过去），合并为同一选区组；
+        // 若用户在页面上很远处另起一笔（中间隔了大段空白没划到），各选区组保持独立，只返回得分最高的一组。
+        val groups = ArrayList<MutableList<RowSpan>>()
+        var curGroup = mutableListOf(rowSpans[0])
+        for (i in 1 until rowSpans.size) {
+            val prev = rowSpans[i - 1]
+            val cur = rowSpans[i]
+            val dy = cur.centerY - prev.centerY
+            val lineH = (boxes[prev.from].height + boxes[cur.from].height) * 0.5f
+            // 下标间隔太大说明两段文字在文本流里隔了很远（如双栏论文左右两栏），不强行跨栏拼接
+            val indexGap = cur.from - prev.toExclusive
+            val sameColumnFlow = indexGap <= 600
+            if (dy <= lineH * 2.6f && sameColumnFlow) {
+                curGroup.add(cur)
             } else {
-                clusters.add(start..prev)
-                start = cur
-                prev = cur
+                groups.add(curGroup)
+                curGroup = mutableListOf(cur)
             }
         }
-        clusters.add(start..prev)
+        groups.add(curGroup)
 
-        // 选择最佳簇：命中数最多；命中数相同时选笔画路径覆盖比例更高的
-        var bestCluster = clusters[0]
-        var bestScore = scoreCluster(bestCluster, boxes, directSet, strokePoints, halfBrush)
-        for (idx in 1 until clusters.size) {
-            val c = clusters[idx]
-            val s = scoreCluster(c, boxes, directSet, strokePoints, halfBrush)
-            if (s > bestScore) {
-                bestScore = s
-                bestCluster = c
-            }
-        }
+        val bestGroup = groups.maxWithOrNull(compareBy({ g -> g.sumOf { it.directCount } }, { g -> g.size })) ?: return null
+        val from = bestGroup.minOf { it.from }
+        val to = bestGroup.maxOf { it.toExclusive }
+        if (from < 0 || to <= from) return null
 
-        // 只取簇内被笔迹覆盖或位于簇首尾命中的字符（防止簇合并把中间没划到的远处空白带进来）
-        var from = bestCluster.first
-        var to = bestCluster.last + 1
-        while (from < to && boxes[from].let { b -> b.height <= 0f }) from++
-        // 去掉首尾纯空白字符（若 boxes 对应 text 的 char 由外部判断——此处保留非空白修剪交给外层 text 精确处理，这里先给出范围与行框）
         val lineRects = mergeLineRectsPt(boxes, from, to, strokePoints, halfBrush)
         return PureMatchResult(from, to, lineRects)
     }
@@ -280,12 +322,7 @@ object StrokeTextRecognizer {
         val quoted = pageText.textOfRange(s, e)
         if (quoted.isBlank()) return null
 
-        val rects: List<RectF> = if (core.lineRects.isNotEmpty()) {
-            // 如果 core 裁剪范围与 trim 后的字符区间一致直接用 core 行矩形，否则用 pageText 的标准行合并结果
-            pageText.quadsForRange(s, e)
-        } else {
-            pageText.quadsForRange(s, e)
-        }
+        val rects: List<RectF> = pageText.quadsForRange(s, e)
         val prefix = pageText.text.take(s).takeLast(24)
         val suffix = pageText.text.drop(e).take(24)
         return MatchBlock(

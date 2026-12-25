@@ -259,19 +259,23 @@ object PdfEngine {
             s.textCache[idx]?.let { return it }
         }
 
-        // 分支 1：Android 17（API 37+）原生 PdfRenderer 文本接口
-        var model: PageTextModel? = null
-        if (Build.VERSION.SDK_INT >= 37) {
+        // 首选 PdfBox 逐字符精确坐标（左上原点 pt，坐标与渲染像素严格一一对应）。
+        // 注意：Android 17 原生 getTextContents() 返回的是「整行/整段大矩形 bounds」而非逐字符框，
+        // 按行外接框估算单字位置在复杂排版、跨行断词、上下标场景下会发生坐标漂移，导致荧光划词命中错位，
+        // 因此统一把 PDFBox 精确字符流作为主路径，仅在 PDFBox 失败或返回空时回退到原生接口。
+        var model: PageTextModel? = try {
+            extractTextPdfBox(doc, idx)
+        } catch (t: Throwable) {
+            null
+        }
+
+        // 兜底：PDFBox 无法解析或扫描版无文本对象时，尝试 Android 17+ 原生文本接口
+        if ((model == null || model.chars.isEmpty()) && Build.VERSION.SDK_INT >= 37) {
             model = try {
                 extractTextNative37(doc, idx)
             } catch (t: Throwable) {
                 null
-            }
-        }
-
-        // 分支 2：API < 37（如 Android 14 模拟器）或原生接口返回空时使用 PdfBox 精确字符坐标
-        if (model == null || model.chars.isEmpty()) {
-            model = extractTextPdfBox(doc, idx) ?: model
+            } ?: model
         }
 
         val result = model ?: run {
@@ -288,7 +292,7 @@ object PdfEngine {
     @SuppressLint("NewApi")
     private fun extractTextNative37(doc: PdfDoc, pageIndex: Int): PageTextModel? {
         val (wPt, hPt) = pageSizePt(doc, pageIndex)
-        val contents: List<PdfPageTextContent>
+        val contents: List<PdfPageTextContent>?
         val s = doc.session
         s.lock.withLock {
             val page = s.renderer.openPage(pageIndex)
@@ -306,65 +310,119 @@ object PdfEngine {
         val allBounds = rectSequence
         if (allBounds.isEmpty()) return null
 
-        val safeBoundsList = allBounds.map { RectF(it.left, it.top, it.right, it.bottom) }
-
-        // 组装所有文本块的字符流，支持 bounds 分配
-        val rawChars = ArrayList<Triple<Char, FloatArray, Int>>()
-        // Triple<char, [l,t,r,b], lineGroupId>
-        var groupId = 0
-        for (content in contents) {
-            val text = content.text ?: continue
-            val bList = content.bounds?.map { RectF(it.left, it.top, it.right, it.bottom) } ?: emptyList()
-            if (bList.isEmpty()) continue
-
-            // 坐标上下翻转检测（针对该文本块）：若块内多个 bounds 的 top 递减，翻转为左上原点
-            var bottomOriginVotes = 0
-            var checked = 0
-            for (i in 1 until bList.size) {
-                if (abs(bList[i].top - bList[i - 1].top) > 2f) {
-                    checked++
-                    if (bList[i].top < bList[i - 1].top) bottomOriginVotes++
+        // 全局统一的 Y 轴方向判定（不能逐块各自判定：单行块 checked=0 会漏翻转，导致半页坐标上下颠倒）。
+        // 阅读顺序自上而下：若后一个文本块的首个 bounds.top 普遍小于前一个，则坐标原点在页面底部，需要整体翻转。
+        var bottomOriginVotes = 0
+        var checked = 0
+        val firstBoundsInOrder = ArrayList<Float>()
+        contents.forEach { c ->
+            val first = c.bounds?.firstOrNull()
+            if (first != null) firstBoundsInOrder.add(first.top)
+            val bl = c.bounds
+            if (bl != null) {
+                for (i in 1 until bl.size) {
+                    if (abs(bl[i].top - bl[i - 1].top) > 2f) {
+                        checked++
+                        if (bl[i].top < bl[i - 1].top) bottomOriginVotes++
+                    }
                 }
             }
-            val normalizedBounds = if (checked >= 1 && bottomOriginVotes * 2 > checked) {
-                bList.map { RectF(it.left, hPt - it.bottom, it.right, hPt - it.top) }
-            } else bList
+        }
+        for (i in 1 until firstBoundsInOrder.size) {
+            if (abs(firstBoundsInOrder[i] - firstBoundsInOrder[i - 1]) > 2f) {
+                checked++
+                if (firstBoundsInOrder[i] < firstBoundsInOrder[i - 1]) bottomOriginVotes++
+            }
+        }
+        val isBottomOrigin = checked > 0 && bottomOriginVotes * 2 > checked
 
-            // 规范化文本：把 \r\n 折叠为单个空格（保留分词边界），不保留空串
-            val cleanChars = text.replace(Regex("[\\r\\n\\t]+"), " ").toCharArray()
-            if (cleanChars.isEmpty()) continue
-            groupId++
-            val gid = groupId
+        fun toTopOrigin(r: RectF): RectF =
+            if (isBottomOrigin) RectF(r.left, hPt - r.bottom, r.right, hPt - r.top)
+            else RectF(r.left, r.top, r.right, r.bottom)
 
-            if (normalizedBounds.size == cleanChars.size) {
-                for (i in cleanChars.indices) {
-                    val r = normalizedBounds[i]
-                    rawChars.add(Triple(cleanChars[i], floatArrayOf(r.left, r.top, r.right, r.bottom), gid))
+        // 组装所有文本块的字符流：按逻辑行拆分文本与行 bounds 一一对应，避免跨行截断均分
+        val rawChars = ArrayList<Triple<Char, FloatArray, Int>>()
+        var groupId = 0
+        for (content in contents) {
+            val rawText = content.text ?: continue
+            val bList = content.bounds?.map { toTopOrigin(it) }?.filter { it.right > it.left && it.bottom > it.top } ?: emptyList()
+            if (bList.isEmpty()) continue
+
+            // 拆出非空行（保留阅读顺序）
+            val lines = rawText.split(Regex("\\r\\n|\\r|\\n"))
+                .map { it.replace('\t', ' ').trim() }
+                .filter { it.isNotEmpty() }
+
+            if (lines.size >= 2 && bList.size == lines.size) {
+                // 行数与 bounds 数一致：逐行精确对应
+                for (li in lines.indices) {
+                    appendLineInBounds(lines[li], bList[li], ++groupId, rawChars)
                 }
             } else {
-                // 按字符数比例分配到各 bounds，再在该 bounds 内均分宽度
-                // 构造 (boundsIndex -> list of char indices) 映射
-                val slots = HashMap<Int, MutableList<Int>>()
-                for (ci in cleanChars.indices) {
-                    val bi = ((ci.toLong() * normalizedBounds.size.toLong()) / cleanChars.size.toLong()).toInt().coerceIn(0, normalizedBounds.size - 1)
-                    slots.getOrPut(bi) { ArrayList<Int>() }.add(ci)
+                // 行数与 bounds 数不一致（例如 PDFium 单行块只有 1 个 bounds，或一段多行被合并给多个 bounds）：
+                // 若所有 bounds 在同一视觉行内，合并该行的整体外框放置整行字符；否则按行分配到按 top 排序后的行框。
+                val sortedByVisual = bList.sortedWith(compareBy({ it.top }, { it.left }))
+                val rowBands = ArrayList<MutableList<RectF>>()
+                for (r in sortedByVisual) {
+                    val band = rowBands.lastOrNull()
+                    if (band != null && abs(r.centerY() - band.last().centerY()) <= minOf(r.height(), band.last().height()).coerceAtLeast(4f) * 0.6f) {
+                        band.add(r)
+                    } else {
+                        rowBands.add(mutableListOf(r))
+                    }
                 }
-                for ((bi, charIdxs) in slots.toSortedMap()) {
-                    val r = normalizedBounds[bi]
-                    val k = charIdxs.size
-                    val totalW = (r.right - r.left).coerceAtLeast(1f)
-                    val subW = totalW / k
-                    for (j in charIdxs.indices) {
-                        val ci = charIdxs[j]
-                        val l = r.left + j * subW
-                        val rr = if (j == k - 1) r.right else l + subW
-                        rawChars.add(Triple(cleanChars[ci], floatArrayOf(l, r.top, rr, r.bottom), gid))
+                val unionRowBounds = rowBands.map { band ->
+                    RectF(
+                        band.minOf { it.left },
+                        band.minOf { it.top },
+                        band.maxOf { it.right },
+                        band.maxOf { it.bottom }
+                    )
+                }
+                val cleanText = lines.joinToString(" ")
+                if (cleanText.isNotEmpty()) {
+                    if (unionRowBounds.size == 1) {
+                        appendLineInBounds(cleanText, unionRowBounds[0], ++groupId, rawChars)
+                    } else {
+                        // 多个视觉行：按字符数比例把 cleanText 切分到对应的视觉行外接框，每个视觉行内独立均分（不再跨行混切）
+                        var cursor = 0
+                        var remainingRows = unionRowBounds.size
+                        val totalChars = cleanText.length
+                        for (ri in unionRowBounds.indices) {
+                            remainingRows = unionRowBounds.size - ri
+                            val rowsLeftAfter = remainingRows - 1
+                            val take = if (rowsLeftAfter == 0) {
+                                totalChars - cursor
+                            } else {
+                                ((totalChars - cursor).toFloat() / (rowsLeftAfter + 1)).toInt().coerceAtLeast(1)
+                            }.coerceAtMost(totalChars - cursor)
+                            val part = cleanText.substring(cursor, cursor + take)
+                            cursor += take
+                            appendLineInBounds(part, unionRowBounds[ri], ++groupId, rawChars)
+                        }
                     }
                 }
             }
         }
 
         return finalizeCharList(wPt, hPt, rawChars)
+    }
+
+    private fun appendLineInBounds(
+        lineText: String,
+        r: RectF,
+        gid: Int,
+        out: MutableList<Triple<Char, FloatArray, Int>>
+    ) {
+        if (lineText.isEmpty()) return
+        val clean = lineText.map { if (it == '\t') ' ' else it }.toCharArray()
+        val totalW = (r.right - r.left).coerceAtLeast(1f)
+        val subW = totalW / clean.size
+        for (i in clean.indices) {
+            val l = r.left + i * subW
+            val rr = if (i == clean.size - 1) r.right else l + subW
+            out.add(Triple(clean[i], floatArrayOf(l, r.top, rr, r.bottom), gid))
+        }
     }
 
     private fun extractTextPdfBox(doc: PdfDoc, pageIndex: Int): PageTextModel? {
@@ -374,18 +432,36 @@ object PdfEngine {
         return s.lock.withLock {
             val pdDoc = s.obtainPdfBoxDoc() ?: return@withLock null
             try {
-                val collector = CharCollectorStripper(pageIndex + 1)
-                collector.sortByPosition = true
-                collector.processPage(pdDoc.getPage(pageIndex))
-                val raw = collector.toRawTriples()
-                finalizeCharList(wPt, hPt, raw)
+                extractSinglePageTextWithPdfBox(pdDoc, pageIndex, wPt, hPt)
             } catch (t: Throwable) {
                 null
             }
         }
     }
 
-    private class CharCollectorStripper(private val targetPage: Int) : PDFTextStripper() {
+    /**
+     * 用 PDFBox 提取指定页（0-based）的精确逐字符文本模型。
+     * 关键修复：PDFTextStripper.processPage(page) 内部第一行判断 `currentPageNo < startPage` 则直接 return，
+     * 而 currentPageNo 初始为 0、startPage 默认 1，因此直接调用 processPage(page) 永远跳过解析返回空文本！
+     * 必须设置 setStartPage / setEndPage 后调用 getText(pdDoc)，由框架内部正确递增 currentPageNo 并只解析目标页内容流。
+     */
+    internal fun extractSinglePageTextWithPdfBox(
+        pdDoc: PDDocument,
+        pageIndex: Int,
+        wPt: Float,
+        hPt: Float
+    ): PageTextModel? {
+        val pageNum = (pageIndex + 1).coerceAtLeast(1)
+        val collector = CharCollectorStripper()
+        collector.setStartPage(pageNum)
+        collector.setEndPage(pageNum)
+        collector.sortByPosition = true
+        collector.getText(pdDoc)
+        val raw = collector.toRawTriples()
+        return finalizeCharList(wPt, hPt, raw)
+    }
+
+    internal class CharCollectorStripper : PDFTextStripper() {
         private val items = ArrayList<Triple<Char, FloatArray, Int>>()
         private var pendingBreak = false
         private var lastRight = 0f
@@ -438,7 +514,7 @@ object PdfEngine {
      * 把原始字符条目整理成 PageTextModel：
      * 统一收缩连续空格、清理首尾空白、去掉页外异常框，重排 index 保证 chars[i].index == i 且 text[i] == chars[i].ch。
      */
-    private fun finalizeCharList(pageW: Float, pageH: Float, raw: List<Triple<Char, FloatArray, Int>>): PageTextModel {
+    internal fun finalizeCharList(pageW: Float, pageH: Float, raw: List<Triple<Char, FloatArray, Int>>): PageTextModel {
         val valid = ArrayList<Triple<Char, FloatArray, Int>>()
         for (entry in raw) {
             val ch = entry.first

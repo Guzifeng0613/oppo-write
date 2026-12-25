@@ -18,6 +18,7 @@ import com.guzifeng.oppowrite.ink.SnapResult
 import com.guzifeng.oppowrite.ink.StrokeGeometry
 import com.guzifeng.oppowrite.stylus.PalmRejectionGuard
 import com.guzifeng.oppowrite.stylus.PenToolSwitcher
+import com.guzifeng.oppowrite.stylus.TouchRoutingPolicy
 
 /**
  * 透明手写层（覆盖在 PDF 页面上方，单页粒度）。
@@ -64,6 +65,10 @@ class InkPadView @JvmOverloads constructor(
     var penColor: Int = 0xFF222222.toInt()
     var penWidthPt: Float = 2.2f
     var eraserRadiusPt: Float = 14f
+
+    /** 是否允许纯手指直接书写（默认 false：手写笔负责写，手指滑动用于翻页浏览，天然防手掌误触）。 */
+    var fingerDrawingEnabled: Boolean = false
+
     var shapeHoldEnabled: Boolean = true
         set(value) {
             field = value
@@ -209,51 +214,81 @@ class InkPadView @JvmOverloads constructor(
         if (!inputEnabled) return false
 
         val action = event.actionMasked
+        val screenW = width.toFloat()
+        val screenH = height.toFloat()
+
         if (rejectingTouchSequence) {
+            parent?.requestDisallowInterceptTouchEvent(true)
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 rejectingTouchSequence = false
+                parent?.requestDisallowInterceptTouchEvent(false)
             }
             return true
         }
 
-        if (action == MotionEvent.ACTION_CANCEL || isFlagCanceled(event)) {
+        // 普通 ACTION_CANCEL（非系统 FLAG_CANCELED 的手掌取消）时保底提交已画笔画，绝不凭空抹掉用户笔迹；
+        // 只有明确的 FLAG_CANCELED 或正在进行的判定手掌取消才丢弃。
+        if (isFlagCanceled(event)) {
             cancelActiveStroke(notifyPalm = false)
             rejectingTouchSequence = false
+            parent?.requestDisallowInterceptTouchEvent(false)
             return true
         }
-
-        val screenW = width.toFloat()
-        val screenH = height.toFloat()
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (TouchRoutingPolicy.shouldCommitStrokeOnCancel(hasFlagCanceled = false, hasActiveStroke = activePointerId != INVALID_POINTER_ID)) {
+                finishStroke()
+            }
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+        }
 
         // 正在画线时落下真正的手掌（宽触点或 TOOL_TYPE_PALM）：撤回当前未提交笔迹并回调。
         if (palmGuard.shouldCancelActiveInkStroke(event, screenW, screenH)) {
             cancelActiveStroke(notifyPalm = true)
             if (event.pointerCount > 0) rejectingTouchSequence = true
+            parent?.requestDisallowInterceptTouchEvent(true)
             return true
         }
 
-        // 多指或非笔手指拦截判定（包括笔悬停冷却期内的手指跟触）。
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 val toolType = event.getToolType(0)
-                if (!isStylusLike(toolType) &&
-                    (palmGuard.shouldRejectTouch(event, 0, screenW, screenH) || isPalmTouch(event))
+                val stylus = isStylusLike(toolType)
+                val obviousPalm = isPalmTouch(event) || toolType == 7
+
+                // 纯手指且未开启「手指书写」：明确手掌则拦截防误触；正常手指直接放行给外层 ScrollView 滚动翻页。
+                if (!TouchRoutingPolicy.shouldConsumeInkDown(toolType, isPalmTouch(event), fingerDrawingEnabled)) {
+                    return false
+                }
+                if (!stylus && !fingerDrawingEnabled && obviousPalm) {
+                    rejectingTouchSequence = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    inkListener?.onPalmRejected()
+                    return true
+                }
+
+                // 进入书写：第一时间锁定父容器，防止外层 ScrollView 在 MOVE 阶段拦截并发出 ACTION_CANCEL 吞掉笔画！
+                parent?.requestDisallowInterceptTouchEvent(true)
+
+                if (!stylus &&
+                    (palmGuard.shouldRejectTouch(event, 0, screenW, screenH) || obviousPalm)
                 ) {
                     rejectingTouchSequence = true
-                    if (isPalmTouch(event)) inkListener?.onPalmRejected()
+                    if (obviousPalm) inkListener?.onPalmRejected()
                     return true
                 }
                 startStroke(event, 0)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
                 val changedIndex = event.actionIndex.coerceIn(0, event.pointerCount - 1)
                 val changedTool = event.getToolType(changedIndex)
                 if (!isStylusLike(changedTool) &&
                     palmGuard.shouldRejectTouch(event, changedIndex, screenW, screenH)
                 ) {
-                    // 若笔尖仍在画线，普通非掌细手指只拦截该手指，不打断当前笔迹；
-                    // 若没有活动笔迹则拦截整段多指序列直到抬起。
+                    // 笔尖正在画线时，普通手指落下只忽略该手指，绝不打断当前笔迹；
+                    // 若没有活动笔迹则拦截该非笔序列。
                     if (activePointerId == INVALID_POINTER_ID) {
                         rejectingTouchSequence = true
                         inkListener?.let { listener ->
@@ -268,23 +303,30 @@ class InkPadView @JvmOverloads constructor(
                 if (activePointerId == INVALID_POINTER_ID) return true
                 val idx = event.findPointerIndex(activePointerId)
                 if (idx < 0) return true
+                // 只跟随活动笔尖（手写笔）指针移动，其他手指乱动不影响笔迹
                 continueStroke(event, idx)
                 return true
             }
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_POINTER_UP -> {
                 if (activePointerId == INVALID_POINTER_ID) {
-                    if (action == MotionEvent.ACTION_UP) rejectingTouchSequence = false
+                    if (action == MotionEvent.ACTION_UP) {
+                        rejectingTouchSequence = false
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
                     return true
                 }
                 val upIndex = if (action == MotionEvent.ACTION_POINTER_UP) {
                     event.actionIndex.coerceIn(0, event.pointerCount - 1)
-                } else 0
-                if (event.getPointerId(upIndex) == activePointerId) {
+                } else event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                if (upIndex in 0 until event.pointerCount && event.getPointerId(upIndex) == activePointerId) {
                     continueStroke(event, upIndex, addPoint = false)
                     finishStroke()
                 }
-                if (action == MotionEvent.ACTION_UP) rejectingTouchSequence = false
+                if (action == MotionEvent.ACTION_UP || event.findPointerIndex(activePointerId) < 0) {
+                    rejectingTouchSequence = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
                 return true
             }
         }

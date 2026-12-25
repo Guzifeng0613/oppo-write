@@ -30,6 +30,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -51,6 +52,7 @@ import com.guzifeng.oppowrite.translate.TranslateMode
 import com.guzifeng.oppowrite.translate.TranslationManager
 import com.guzifeng.oppowrite.ui.InkPadView
 import com.guzifeng.oppowrite.ui.PdfPageView
+import com.guzifeng.oppowrite.ui.ToolIconView
 import com.guzifeng.oppowrite.ui.popup.ColorBarPopup
 import com.guzifeng.oppowrite.ui.popup.NotePopup
 import com.guzifeng.oppowrite.ui.popup.TranslatePopup
@@ -110,8 +112,7 @@ class MainActivity : Activity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var centerColumn: LinearLayout
     private lateinit var docTitleView: TextView
-    private lateinit var pageIndicatorView: TextView
-    private lateinit var toolbarScroll: HorizontalScrollView
+    private var pageIndicatorView: TextView? = null
     private lateinit var pdfScrollView: ScrollView
     private lateinit var pdfPagesColumn: LinearLayout
     private lateinit var rightIndexPanel: LinearLayout
@@ -120,12 +121,16 @@ class MainActivity : Activity() {
     private lateinit var leftShelfOverlay: FrameLayout
     private lateinit var leftShelfList: LinearLayout
 
-    private val modeButtons = mutableMapOf<ToolMode, TextView>()
+    private val modeButtons = mutableMapOf<ToolMode, View>()
     private val penColorDots = mutableListOf<View>()
     private var translateModeToggleView: TextView? = null
     private var indexToggleView: TextView? = null
     private var penWidthLabel: TextView? = null
     private var zoomLabelView: TextView? = null
+
+    // 书写与防误触设置（持久化）
+    private var fingerDrawingEnabled: Boolean = false
+    private var shapeHoldEnabled: Boolean = true
 
     // 当前工具状态
     private var toolMode: ToolMode = ToolMode.HIGHLIGHT
@@ -167,6 +172,10 @@ class MainActivity : Activity() {
         try {
             PdfEngine.init(applicationContext)
         } catch (_: Exception) {}
+
+        val prefs = getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
+        fingerDrawingEnabled = prefs.getBoolean("finger_drawing_enabled", false)
+        shapeHoldEnabled = prefs.getBoolean("shape_hold_enabled", true)
 
         rootContainer = FrameLayout(this)
         setContentView(rootContainer)
@@ -241,122 +250,55 @@ class MainActivity : Activity() {
         }
         rootContainer.addView(mainVertical, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // 1. 顶部主工具栏（横向可滑，按钮不会被挤掉）
-        toolbarScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setBackgroundColor(Color.WHITE)
-        }
+        // 1. 顶部极简工具栏：文献 | 荧光笔图标 | 钢笔图标 (三色点) | 橡皮图标 | 翻译 | …… | 设置
         val toolbarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10f), dp(6f), dp(12f), dp(6f))
+            setPadding(dp(12f), dp(6f), dp(14f), dp(6f))
+            setBackgroundColor(Color.WHITE)
         }
-        toolbarScroll.addView(toolbarRow)
-        mainVertical.addView(toolbarScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58f)))
+        mainVertical.addView(toolbarRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54f)))
         mainVertical.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)))
 
         toolbarRow.addView(toolButton("☰ 文献", primary = false) {
             if (leftShelfOverlay.visibility == View.VISIBLE) hideLeftShelf() else showLeftShelf()
-        })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)).apply { marginEnd = dp(10f) })
 
-        toolbarRow.addView(makeDivider())
+        // 荧光笔、钢笔（圆珠笔）：仅圆形矢量图标 + 圆圈选中标注，不带文字
+        addCircleToolButton(toolbarRow, ToolMode.HIGHLIGHT, ToolIconView.KIND_HIGHLIGHTER)
+        addCircleToolButton(toolbarRow, ToolMode.PEN, ToolIconView.KIND_PEN_NIB)
 
-        // 工具模式：荧光笔 / 圆珠笔（带三色快选） / 橡皮 / 翻译
-        addModeButton(toolbarRow, ToolMode.HIGHLIGHT, "🖍 荧光笔")
-        addModeButton(toolbarRow, ToolMode.PEN, "✒ 圆珠笔")
-
-        // 圆珠笔三色快选（紧挨圆珠笔，3 色圆点一键切换）
+        // 圆珠笔三色快选小圆点（紧挨钢笔图标）
         val dotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2f), 0, dp(4f), 0)
+            setPadding(dp(3f), 0, dp(3f), 0)
         }
         penColorDots.clear()
         PEN_QUICK_COLORS.forEachIndexed { idx, color ->
             val dot = View(this)
-            val lp = LinearLayout.LayoutParams(dp(24f), dp(24f)).apply { setMargins(dp(3f), 0, dp(3f), 0) }
+            val lp = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { setMargins(dp(3f), 0, dp(3f), 0) }
             dotsRow.addView(dot, lp)
             dot.setOnClickListener {
                 currentPenColor = color
                 pageViews.values.forEach { it.penColor = color }
                 refreshModeButtonStyles()
                 if (toolMode != ToolMode.PEN) toolMode = ToolMode.PEN
-                val names = listOf("墨色", "朱红", "靛蓝")
-                showLightToast("圆珠笔颜色：${names.getOrElse(idx) { "自定义" }}")
             }
             penColorDots.add(dot)
         }
-        toolbarRow.addView(dotsRow)
+        toolbarRow.addView(dotsRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)).apply { marginEnd = dp(8f) })
 
-        addModeButton(toolbarRow, ToolMode.ERASER, "⌫ 橡皮")
-        addModeButton(toolbarRow, ToolMode.TRANSLATE, "🌐 划词翻译")
+        // 橡皮：仅橡皮造型圆圈图标，不带文字
+        addCircleToolButton(toolbarRow, ToolMode.ERASER, ToolIconView.KIND_ERASER)
 
-        toolbarRow.addView(makeDivider())
+        // 划词翻译：仅「翻译」两个字，不带图标
+        addModeButton(toolbarRow, ToolMode.TRANSLATE, "翻译")
 
-        // 笔宽调节
-        toolbarRow.addView(compactTextBtn("−") {
-            currentPenWidthPt = (currentPenWidthPt - 0.4f).coerceIn(1.0f, 8f)
-            applyPenWidth()
-        })
-        penWidthLabel = TextView(this).apply {
-            text = "${"%.1f".format(currentPenWidthPt)}pt"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(4f), 0, dp(4f), 0)
-        }
-        toolbarRow.addView(penWidthLabel)
-        toolbarRow.addView(compactTextBtn("＋") {
-            currentPenWidthPt = (currentPenWidthPt + 0.4f).coerceIn(1.0f, 8f)
-            applyPenWidth()
-        })
+        // 弹性留白，把「设置」推到最右侧
+        toolbarRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
-        toolbarRow.addView(makeDivider())
-
-        // 缩放控制
-        toolbarRow.addView(compactTextBtn("缩小") { adjustZoom(0.85f) })
-        zoomLabelView = TextView(this).apply {
-            text = "适应宽"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            setPadding(dp(6f), 0, dp(6f), 0)
-            setOnClickListener { resetFitWidth() }
-        }
-        toolbarRow.addView(zoomLabelView)
-        toolbarRow.addView(compactTextBtn("放大") { adjustZoom(1.18f) })
-
-        toolbarRow.addView(makeDivider())
-
-        // 页码导航
-        toolbarRow.addView(compactTextBtn("‹ 上页") { goToPage((currentPageVisible - 1).coerceAtLeast(0)) })
-        pageIndicatorView = TextView(this).apply {
-            text = "1 / 1"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            setPadding(dp(6f), 0, dp(6f), 0)
-        }
-        toolbarRow.addView(pageIndicatorView)
-        toolbarRow.addView(compactTextBtn("下页 ›") { goToPage(currentPageVisible + 1) })
-
-        toolbarRow.addView(makeDivider())
-
-        // 翻译通道切换 + API 设置 + 导出 PDF + 索引开关
-        val modeLabel = if (ApiSettings.getMode(this) == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
-        translateModeToggleView = toolButton(modeLabel, primary = false) {
-            val cur = ApiSettings.getMode(this)
-            val next = if (cur == TranslateMode.LOCAL) TranslateMode.API else TranslateMode.LOCAL
-            ApiSettings.setMode(this, next)
-            translateModeToggleView?.text = if (next == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
-            showLightToast("翻译通道已切换为：${next.label}")
-        }
-        toolbarRow.addView(translateModeToggleView)
-
-        toolbarRow.addView(toolButton("⚡ 加速", primary = false) { startActivity(Intent(this, GpuAccelActivity::class.java)) })
-        toolbarRow.addView(toolButton("API 设置", primary = false) { showApiSettingsDialog() })
-        toolbarRow.addView(toolButton("导出 PDF", primary = false) { exportPdfWithAnnotations() })
-        indexToggleView = toolButton("索引 ▸", primary = true) { toggleIndexPanel() }
-        toolbarRow.addView(indexToggleView)
+        toolbarRow.addView(toolButton("设置", primary = false) { showSettingsDialog() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)))
 
         // 2. 中部工作区：左侧文档标题+页流 + 右侧常驻索引栏
         val workArea = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -603,8 +545,24 @@ class MainActivity : Activity() {
     private fun addModeButton(parent: LinearLayout, mode: ToolMode, label: String) {
         val tv = toolButton(label, primary = false) { toolMode = mode }
         modeButtons[mode] = tv
-        parent.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)).apply {
-            marginEnd = dp(4f)
+        parent.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)).apply {
+            marginEnd = dp(6f)
+        })
+    }
+
+    /** 圆形图标工具按钮：圆圈内绘制矢量图标，选中时圆圈主题色描边高亮，不显示文字。 */
+    private fun addCircleToolButton(parent: LinearLayout, mode: ToolMode, iconKind: Int) {
+        val iconView = ToolIconView(this, iconKind).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(29f), dp(29f), Gravity.CENTER)
+        }
+        val container = FrameLayout(this).apply {
+            tag = iconView
+            addView(iconView)
+            setOnClickListener { toolMode = mode }
+        }
+        modeButtons[mode] = container
+        parent.addView(container, LinearLayout.LayoutParams(dp(42f), dp(42f)).apply {
+            marginEnd = dp(8f)
         })
     }
 
@@ -644,10 +602,23 @@ class MainActivity : Activity() {
     }
 
     private fun refreshModeButtonStyles() {
-        modeButtons.forEach { (mode, tv) -> applyBtnStyle(tv, mode == toolMode) }
+        modeButtons.forEach { (mode, view) ->
+            val active = mode == toolMode
+            if (view is TextView) {
+                applyBtnStyle(view, active)
+            } else {
+                val bg = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (active) Color.rgb(238, 242, 255) else Color.WHITE)
+                    setStroke(dp(if (active) 2.2f else 1.2f), if (active) COLOR_PRIMARY else Color.rgb(203, 213, 225))
+                }
+                view.background = bg
+                (view.tag as? ToolIconView)?.active = active
+            }
+        }
         penColorDots.forEachIndexed { idx, view ->
             val selected = PEN_QUICK_COLORS[idx] == currentPenColor
-            val strokeW = if (selected) dp(3f) else dp(1f)
+            val strokeW = if (selected) dp(2.5f) else dp(1f)
             view.background = roundedBg(PEN_QUICK_COLORS[idx], 20f, if (selected) COLOR_PRIMARY else Color.WHITE, (strokeW / density))
         }
     }
@@ -746,6 +717,7 @@ class MainActivity : Activity() {
                     lastScale = existing?.lastScale ?: 1f
                 )
                 currentDocInfo = info
+                updatePageIndicator()
                 withContext(Dispatchers.IO) { db.upsertDoc(info) }
 
                 docTitleView.text = info.title
@@ -773,6 +745,8 @@ class MainActivity : Activity() {
                         toolMode = this@MainActivity.toolMode
                         penColor = currentPenColor
                         penWidthPt = currentPenWidthPt
+                        fingerDrawingEnabled = this@MainActivity.fingerDrawingEnabled
+                        shapeHoldEnabled = this@MainActivity.shapeHoldEnabled
                         callbacks = pageCallbacks
                         applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
                     }
@@ -956,7 +930,171 @@ class MainActivity : Activity() {
 
     private fun updatePageIndicator() {
         val count = currentDocInfo?.pageCount ?: 1
-        pageIndicatorView.text = "${currentPageVisible + 1} / ${count.coerceAtLeast(1)}"
+        pageIndicatorView?.text = "${currentPageVisible + 1} / ${count.coerceAtLeast(1)}"
+    }
+
+    // ==================== 设置面板（收纳缩放、翻页、笔宽、防误触、翻译、导出与加速） ====================
+
+    private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(14f), dp(20f), dp(8f))
+            setBackgroundColor(Color.WHITE)
+        }
+        scroll.addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        fun sectionTitle(text: String) {
+            root.addView(TextView(this).apply {
+                this.text = text
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(COLOR_PRIMARY)
+                setTypeface(typeface, Typeface.BOLD)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12f)
+                bottomMargin = dp(6f)
+            })
+        }
+
+        fun rowOf(vararg views: View): LinearLayout {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            views.forEach { v ->
+                val lp = (v.layoutParams as? LinearLayout.LayoutParams)
+                    ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f))
+                if (lp.height == ViewGroup.LayoutParams.WRAP_CONTENT) lp.height = dp(38f)
+                lp.marginEnd = dp(8f)
+                row.addView(v, lp)
+            }
+            root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4f)
+            })
+            return row
+        }
+
+        // —— 页面缩放 ——
+        sectionTitle("页面缩放")
+        zoomLabelView = TextView(this).apply {
+            text = if (userZoomFactor == null) "适应宽" else "${(userZoomFactor!! * 100f).toInt()}%"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(COLOR_INK)
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.rgb(248, 250, 252), 8f, COLOR_BORDER, 1f)
+            setPadding(dp(10f), 0, dp(10f), 0)
+            setOnClickListener { resetFitWidth() }
+        }
+        rowOf(
+            compactTextBtn("缩小") { adjustZoom(0.85f) },
+            zoomLabelView!!,
+            compactTextBtn("放大") { adjustZoom(1.18f) },
+            compactTextBtn("适应宽度") { resetFitWidth() }
+        )
+
+        // —— 翻页导航 ——
+        sectionTitle("页面导航")
+        pageIndicatorView = TextView(this).apply {
+            text = "${currentPageVisible + 1} / ${(currentDocInfo?.pageCount ?: 1).coerceAtLeast(1)}"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_INK)
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), 0, dp(10f), 0)
+        }
+        rowOf(
+            compactTextBtn("‹ 上一页") { goToPage((currentPageVisible - 1).coerceAtLeast(0)) },
+            pageIndicatorView!!,
+            compactTextBtn("下一页 ›") { goToPage(currentPageVisible + 1) }
+        )
+
+        // —— 笔迹粗细 ——
+        sectionTitle("笔迹粗细")
+        penWidthLabel = TextView(this).apply {
+            text = "${"%.1f".format(currentPenWidthPt)}pt"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_INK)
+            gravity = Gravity.CENTER
+            setPadding(dp(8f), 0, dp(8f), 0)
+        }
+        rowOf(
+            compactTextBtn("− 细一点") {
+                currentPenWidthPt = (currentPenWidthPt - 0.4f).coerceIn(1.0f, 8f)
+                applyPenWidth()
+            },
+            penWidthLabel!!,
+            compactTextBtn("＋ 粗一点") {
+                currentPenWidthPt = (currentPenWidthPt + 0.4f).coerceIn(1.0f, 8f)
+                applyPenWidth()
+            }
+        )
+
+        // —— 防误触与书写习惯 ——
+        sectionTitle("手写与防误触")
+        val fingerSwitch = Switch(this).apply {
+            text = "允许手指直接书写（关闭时：笔写字、手指滑动翻页）"
+            textSize = 12.5f
+            setTextColor(COLOR_INK)
+            isChecked = fingerDrawingEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                fingerDrawingEnabled = isChecked
+                pageViews.values.forEach { it.fingerDrawingEnabled = isChecked }
+                getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
+                    .putBoolean("finger_drawing_enabled", isChecked).apply()
+                showLightToast(if (isChecked) "已开启手指书写" else "已开启手写笔专属书写（手指翻页防误触）")
+            }
+        }
+        root.addView(fingerSwitch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val shapeSwitch = Switch(this).apply {
+            text = "画直线/曲线停顿时自动成形"
+            textSize = 12.5f
+            setTextColor(COLOR_INK)
+            isChecked = shapeHoldEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                shapeHoldEnabled = isChecked
+                pageViews.values.forEach { it.shapeHoldEnabled = isChecked }
+                getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
+                    .putBoolean("shape_hold_enabled", isChecked).apply()
+            }
+        }
+        root.addView(shapeSwitch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // —— 翻译设置 ——
+        sectionTitle("翻译与 API")
+        val modeLabel = if (ApiSettings.getMode(this) == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
+        translateModeToggleView = toolButton(modeLabel, primary = false) {
+            val cur = ApiSettings.getMode(this)
+            val next = if (cur == TranslateMode.LOCAL) TranslateMode.API else TranslateMode.LOCAL
+            ApiSettings.setMode(this, next)
+            translateModeToggleView?.text = if (next == TranslateMode.LOCAL) "翻译: 本地" else "翻译: API"
+            showLightToast("翻译通道已切换为：${next.label}")
+        }
+        rowOf(
+            translateModeToggleView!!,
+            compactTextBtn("API 密钥与模型设置") { showApiSettingsDialog() }
+        )
+
+        // —— 文献工具与硬件加速 ——
+        sectionTitle("文献与加速工具")
+        indexToggleView = toolButton(if (rightIndexPanel.visibility == View.VISIBLE) "索引 ◂" else "索引 ▸", primary = true) { toggleIndexPanel() }
+        val exportBtn = toolButton("导出 PDF", primary = false) { exportPdfWithAnnotations() }
+        val accelBtn = toolButton("⚡ 硬件加速与驱动", primary = false) {
+            startActivity(Intent(this, GpuAccelActivity::class.java))
+        }
+        rowOf(indexToggleView!!, exportBtn, accelBtn)
+
+        root.addView(TextView(this).apply {
+            text = "提示：调整后点击「完成」关闭设置面板即可看到页面变化。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(6f), 0, dp(4f))
+        })
+
+        AlertDialog.Builder(this)
+            .setTitle("设置")
+            .setView(scroll)
+            .setPositiveButton("完成", null)
+            .show()
     }
 
     private fun renderNearPages(centerPage: Int) {
