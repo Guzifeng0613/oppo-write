@@ -255,11 +255,9 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             background = ReaderTheme.bg(ReaderTheme.WHITE, 10f, ReaderTheme.HAIRLINE_STRONG, 1f, context)
             addView(padView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        handwritePanel.addView(padWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-            minimumHeight = dp(140f)
+        handwritePanel.addView(padWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(164f)).apply {
             topMargin = dp(4f); bottomMargin = dp(8f)
         })
-        padWrap.minimumHeight = dp(150f)
 
         pageLabelInk = TextView(context).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f); setTextColor(ReaderTheme.INK_3) }
         tagBtnInk = makeTagDropdownBtn { writeTagId = it; refreshTagButtons() }
@@ -357,7 +355,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
         countTv = TextView(context).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(ReaderTheme.INK_3) }
         statRow.addView(countTv, LinearLayout.LayoutParams(0, dp(30f), 1f))
         val tipTv = TextView(context).apply {
-            text = "点击条目定位原文"
+            text = "点击条目定位原文页"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(ReaderTheme.INK_4)
             gravity = Gravity.END
@@ -404,7 +402,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     resizerBar.setBackgroundColor(Color.TRANSPARENT)
-                    val curW = this.layoutParams?.width?.takeIf { it > 0 } ?: this.width
+                    val curW = if (this.width > 0) this.width else (startW + (downRawX - ev.rawX).toInt()).coerceIn(dp(256f), dp(640f))
                     callback?.onWidthDrag(curW, false)
                     parent?.requestDisallowInterceptTouchEvent(false)
                     true
@@ -537,7 +535,8 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             return
         }
         val editable = richEdit.text ?: return
-        editable.removeSpan(spanFactory)
+        val existing = editable.getSpans(start, end, spanFactory.javaClass)
+        for (sp in existing) editable.removeSpan(sp)
         editable.setSpan(spanFactory, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         richEdit.text = SpannableStringBuilder(editable)
         richEdit.setSelection(start, end)
@@ -749,7 +748,7 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34f)))
         }
         val scroll = ScrollView(context).apply { addView(box) }
-        val pop = PopupWindow(scroll, dp(164f), minOf(dp(280f), dp(labels.size * 34 + 12)), true)
+        val pop = PopupWindow(scroll, dp(164f), minOf(dp(280f), dp((labels.size * 34 + 12).toFloat())), true)
         pop.isOutsideTouchable = true
         pop.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         pop.elevation = dp(10f).toFloat()
