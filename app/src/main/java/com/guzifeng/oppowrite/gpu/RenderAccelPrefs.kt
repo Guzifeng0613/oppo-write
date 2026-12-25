@@ -15,7 +15,9 @@ object RenderAccelPrefs {
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
-    fun isOverlayGpuLayerEnabled(context: Context): Boolean = sp(context).getBoolean(K_OVERLAY_GPU, true)
+    // 默认关闭整页离屏 LAYER_TYPE_HARDWARE 纹理层：直接走 Android 硬件加速 Canvas 绘制路径最快，
+    // 避免长页面或高分辨率下分配整页离屏纹理显存造成展开/切换笔刷卡顿。
+    fun isOverlayGpuLayerEnabled(context: Context): Boolean = sp(context).getBoolean(K_OVERLAY_GPU, false)
     fun setOverlayGpuLayerEnabled(context: Context, v: Boolean) { sp(context).edit().putBoolean(K_OVERLAY_GPU, v).apply() }
 
     fun isHighRefreshEnabled(context: Context): Boolean = sp(context).getBoolean(K_HIGH_REFRESH, true)

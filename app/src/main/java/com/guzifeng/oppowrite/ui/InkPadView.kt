@@ -144,7 +144,8 @@ class InkPadView @JvmOverloads constructor(
 
     init {
         toolSwitcher.penColors = penColors.copyOf()
-        setLayerType(LAYER_TYPE_HARDWARE, null)
+        // 直接使用硬件加速 Canvas 绘制笔画 Path，不强制分配整页离屏硬件纹理，防止长页面占用超大显存与切换卡顿
+        setLayerType(LAYER_TYPE_NONE, null)
     }
 
     /** 供 PdfPageView 在 HIGHLIGHT / TRANSLATE 模式下查询是否为物理手掌接触。 */

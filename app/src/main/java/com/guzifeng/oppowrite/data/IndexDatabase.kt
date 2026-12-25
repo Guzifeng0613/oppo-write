@@ -79,6 +79,12 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
         }
     }
 
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        // 开启 WAL 预写日志：后台线程写索引/笔画时不阻塞其它后台查询，彻底避免 SQLite 锁竞争拖慢页面
+        try { db.enableWriteAheadLogging() } catch (_: Throwable) {}
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE documents (

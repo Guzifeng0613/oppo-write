@@ -69,6 +69,7 @@ class PdfPageView @JvmOverloads constructor(
 
     var toolMode: ToolMode = ToolMode.HIGHLIGHT
         set(value) {
+            if (field == value) return
             field = value
             inkPadView.mode = value
             if (value != ToolMode.HIGHLIGHT) clearPreview()
@@ -134,17 +135,30 @@ class PdfPageView @JvmOverloads constructor(
     private val badgeRadiusPx: Float get() = 10.5f * resources.displayMetrics.density
 
 
-    /** 根据硬件加速设置开启/关闭荧光覆盖层与手写笔迹层的 GPU 硬件加速纹理层。 */
+    /** 根据硬件加速设置开启/关闭荧光覆盖层的离屏纹理层；超大页面强制回退 LAYER_TYPE_NONE 防显存暴涨。 */
     fun applyHardwareLayerAcceleration(enabled: Boolean) {
-        val type = if (enabled) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
-        if (overlayView.layerType != type) overlayView.setLayerType(type, null)
-        if (inkPadView.layerType != type) inkPadView.setLayerType(type, null)
+        val estimatedPxH = pageHeightPt * currentScalePxPerPt
+        val safeToUseHardware = enabled && estimatedPxH <= 4096f
+        val overlayType = if (safeToUseHardware) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (overlayView.layerType != overlayType) overlayView.setLayerType(overlayType, null)
+        // 手写层始终用直接硬件 Canvas 画笔画，避免整页离屏重绘
+        if (inkPadView.layerType != View.LAYER_TYPE_NONE) inkPadView.setLayerType(View.LAYER_TYPE_NONE, null)
+    }
+
+    /** 页面卸载回收时释放引用与动画，防止泄漏和后台无效重绘。 */
+    fun releaseResources() {
+        flashAnimator?.cancel()
+        flashAnimator = null
+        clearPreview()
+        renderedBitmap = null
+        pageImageView.setImageBitmap(null)
+        clearPreview()
     }
 
     init {
         isClickable = true
         setBackgroundColor(Color.WHITE)
-        elevation = 6f * resources.displayMetrics.density
+        elevation = 0f
         addView(pageImageView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         inkPadView.inkListener = object : InkPadView.InkListener {
@@ -220,6 +234,13 @@ class PdfPageView @JvmOverloads constructor(
         pageText = model
         // 若文本层后加载完成，重绘可能存在的微调用层
         invalidateOverlay()
+    }
+
+    /** 当文本层尚未就绪而用户已完成划词时回调宿主异步提取，完成后由宿主调用 [retrySelectionNow] 自动重试。 */
+    var onMissingPageText: ((pageView: PdfPageView, pointsPt: List<PointF>) -> Unit)? = null
+
+    fun retrySelectionNow(pointsPt: List<PointF>) {
+        handleCompletedSelection(pointsPt)
     }
 
     fun hasPageText(): Boolean = pageText != null
@@ -518,6 +539,11 @@ class PdfPageView @JvmOverloads constructor(
 
     private fun handleCompletedSelection(pointsPt: List<PointF>) {
         if (pointsPt.size < 2) return
+        if (pageText == null) {
+            val cb = onMissingPageText
+            if (cb != null) cb(this, pointsPt)
+            return
+        }
         val block = try {
             StrokeTextRecognizer.recognizeBlock(pageText ?: return, pointsPt, strokeWidthPt = 14f)
         } catch (_: Exception) {

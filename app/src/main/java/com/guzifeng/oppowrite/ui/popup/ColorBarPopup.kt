@@ -121,7 +121,16 @@ class ColorBarPopup(private val anchorView: View) {
         if (y < margin) y = anchorScreenRect.bottom + margin
         y = y.coerceIn(margin, (pm.heightPixels - popupH - margin).coerceAtLeast(margin))
 
-        popup.showAtLocation(anchorView, Gravity.TOP or Gravity.START, x, y)
+        try {
+            val decor = (anchorView.context as? android.app.Activity)?.window?.decorView
+            val parent = if (decor != null && decor.isAttachedToWindow) decor else anchorView
+            if (parent.isAttachedToWindow || parent.windowToken != null) {
+                popup.showAtLocation(parent, Gravity.TOP or Gravity.START, x, y)
+            }
+        } catch (_: Throwable) {
+            try { popup.dismiss() } catch (_: Throwable) {}
+            this.popup = null
+        }
     }
 
     fun dismiss() {
