@@ -30,6 +30,14 @@
                 <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".gpu.GpuAccelActivity"
+            android:exported="false"
+            android:label="硬件加速与驱动" />
+        <service
+            android:name=".gpu.GpuProbeService"
+            android:exported="false"
+            android:process=":gpuprobe" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

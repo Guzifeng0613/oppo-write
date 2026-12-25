@@ -42,6 +42,8 @@ import com.guzifeng.oppowrite.data.ToolMode
 import com.guzifeng.oppowrite.pdf.DemoPdfGenerator
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
+import com.guzifeng.oppowrite.gpu.GpuAccelActivity
+import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
 import com.guzifeng.oppowrite.stylus.OppoDoubleClickReceiver
 import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
 import com.guzifeng.oppowrite.translate.ApiSettings
@@ -171,6 +173,7 @@ class MainActivity : Activity() {
 
         buildMainLayout()
         buildLeftShelfOverlay()
+        applyRenderAccelSettings()
 
         // 注册 OPPO Pencil 双击广播（无震动、无 AUTH_CODE）
         val receiver = OppoDoubleClickReceiver {
@@ -349,6 +352,7 @@ class MainActivity : Activity() {
         }
         toolbarRow.addView(translateModeToggleView)
 
+        toolbarRow.addView(toolButton("⚡ 加速", primary = false) { startActivity(Intent(this, GpuAccelActivity::class.java)) })
         toolbarRow.addView(toolButton("API 设置", primary = false) { showApiSettingsDialog() })
         toolbarRow.addView(toolButton("导出 PDF", primary = false) { exportPdfWithAnnotations() })
         indexToggleView = toolButton("索引 ▸", primary = true) { toggleIndexPanel() }
@@ -770,6 +774,7 @@ class MainActivity : Activity() {
                         penColor = currentPenColor
                         penWidthPt = currentPenWidthPt
                         callbacks = pageCallbacks
+                        applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
                     }
                     val container = FrameLayout(this@MainActivity).apply {
                         addView(pageView, FrameLayout.LayoutParams(
@@ -957,7 +962,10 @@ class MainActivity : Activity() {
     private fun renderNearPages(centerPage: Int) {
         val info = currentDocInfo ?: return
         uiScope.launch {
-            for (p in listOf(centerPage, centerPage - 1, centerPage + 1)) {
+            val candidates = if (RenderAccelPrefs.isPrefetchEnabled(this@MainActivity)) {
+                listOf(centerPage, centerPage - 1, centerPage + 1)
+            } else listOf(centerPage)
+            for (p in candidates) {
                 if (p !in 0 until info.pageCount) continue
                 val curDoc = pdfDoc ?: continue
                 val sizePt = withContext(Dispatchers.IO) { PdfEngine.pageSizePt(curDoc, p) }
@@ -1544,5 +1552,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         updatePageIndicator()
+        applyRenderAccelSettings()
+    }
+
+    private fun applyRenderAccelSettings() {
+        RenderAccelPrefs.applyRefreshRate(this)
+        val gpuLayer = RenderAccelPrefs.isOverlayGpuLayerEnabled(this)
+        pageViews.values.forEach { it.applyHardwareLayerAcceleration(gpuLayer) }
     }
 }

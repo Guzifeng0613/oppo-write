@@ -120,6 +120,14 @@ class PdfPageView @JvmOverloads constructor(
     private val badgeHitCenters = ArrayList<Triple<String, Float, Float>>()
     private val badgeRadiusPx: Float get() = 10.5f * resources.displayMetrics.density
 
+
+    /** 根据硬件加速设置开启/关闭荧光覆盖层与手写笔迹层的 GPU 硬件加速纹理层。 */
+    fun applyHardwareLayerAcceleration(enabled: Boolean) {
+        val type = if (enabled) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (overlayView.layerType != type) overlayView.setLayerType(type, null)
+        if (inkPadView.layerType != type) inkPadView.setLayerType(type, null)
+    }
+
     init {
         isClickable = true
         setBackgroundColor(Color.WHITE)

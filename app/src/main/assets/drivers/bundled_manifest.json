@@ -1,0 +1,36 @@
+{
+  "source": "https://github.com/qrzbing/oronix-packages (upstream: The412Banner/Banners-Turnip)",
+  "upstreamLicenseNote": "Mesa Turnip is licensed under MIT; packaged by The412Banner/Banners-Turnip and indexed by qrzbing/oronix-packages.",
+  "bundled": [
+    {
+      "variant": "A8xx",
+      "tag": "v27.0.0-20261225-r2",
+      "date": "2026-12-25",
+      "name": "Turnip-v27.0.0-20261225-r2-A8xx.zip",
+      "fileName": "Turnip-v27.0.0-20261225-r2-A8xx.zip",
+      "size": 2699915,
+      "sha256": "9c303ab0a13790acda716798148a3589f92abfbe6ccd1c3d198d0aa2ab0df510",
+      "description": "Adreno 8xx（骁龙 8 Elite 等，实验性）"
+    },
+    {
+      "variant": "Banners-AIO",
+      "tag": "v27.0.0-20261225-r2",
+      "date": "2026-12-25",
+      "name": "Turnip-v27.0.0-20261225-r2-Banners-AIO.zip",
+      "fileName": "Turnip-v27.0.0-20261225-r2-Banners-AIO.zip",
+      "size": 2713881,
+      "sha256": "32510165a4b58bddf1bb692b38575f02edf2702c47a6949515dca0a425ba1e4a",
+      "description": "全系 Adreno 合并版"
+    },
+    {
+      "variant": "Standard",
+      "tag": "v27.0.0-20261225-r2",
+      "date": "2026-12-25",
+      "name": "Turnip-v27.0.0-20261225-r2.zip",
+      "fileName": "Turnip-v27.0.0-20261225-r2.zip",
+      "size": 2642293,
+      "sha256": "d63f737dc8a0d5fd83d755be8556cf00b9a8ba1738d62c9f818bee44b75d76de",
+      "description": "Adreno 6xx / 7xx（骁龙 8 Gen 3 及更早）"
+    }
+  ]
+}

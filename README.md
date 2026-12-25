@@ -67,3 +67,11 @@
 
 ## 开源许可与致谢
 本项目代码以 MIT License 开源。手写笔适配、防误触与 PDF 批注思路参考了多个优秀开源项目（OTactNote / Xnotes、PenPad 等，MIT 许可证）。详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+## 硬件加速与驱动中心（v1.1.0 新增）
+- 工具栏点击 **「⚡ 加速」** 进入驱动管理页（`com.guzifeng.oppowrite.gpu.GpuAccelActivity`）。
+- **内置离线包一键安装**：已内置 `A8xx`（适配 OPPO Pad 5 Pro 的 Adreno 840）、`Banners-AIO`、`Standard` 三个官方构建包，无需联网点一下即可安装，强制官方 SHA-256 与 ELF 16KB 页对齐校验。
+- **在线商店与本地导入**：支持拉取最新/历史 Turnip 构建目录（多镜像故障转移 + SHA-256 校验），以及 SAF 本地导入 `.zip` / `.so`。
+- **安全隔离自检**：在一次性 `:gpuprobe` 独立子进程内加载驱动（自动兼容 `vk_icdGetInstanceProcAddr` 与 `HMI` hwvulkan HAL 两种入口），真实执行 `vkCreateInstance` / `vkEnumeratePhysicalDevices` / `vkCreateDevice`，超时或崩溃自动杀子进程、触发 SHA-256 熔断隔离并回退原厂驱动。
+- **阅读器即时加速开关**：笔迹与荧光 GPU 硬件层（`LAYER_TYPE_HARDWARE`）、最高 144Hz 高刷新率跟手、相邻页预渲染缓存。
+- 详细说明与许可证边界见 [docs/GPU_ACCEL_GUIDE.md](docs/GPU_ACCEL_GUIDE.md) 与 `THIRD_PARTY_NOTICES.md`。

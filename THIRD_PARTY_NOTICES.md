@@ -23,3 +23,15 @@
 
 ## 4. 已调研但未引入源码的开源项目（避免 GPLv3 传染）
 - MJ PDF Reader（https://gitlab.com/mudlej_android/mj_pdf_reader）：整体 GPLv3 许可证，本项目仅借鉴「高亮与笔记按 groupKey 分组」的产品交互概念，**未复制其 GPLv3 源代码**。
+
+## 5. Mesa Turnip 开源 Adreno Vulkan 驱动（随包内置的二进制） — MIT License
+- 上游项目：https://gitlab.freedesktop.org/mesa/mesa
+- 构建发布仓库：https://github.com/The412Banner/Banners-Turnip
+- 许可证：MIT License
+- 使用方式：应用内 `app/src/main/assets/drivers/` 内置了 `A8xx`、`Banners-AIO`、`Standard` 三款社区预构建安装包（含 `A8xx` 专属适配 Adreno 840），并支持在线拉取最新版本或用户本地导入。驱动二进制版权归 Mesa 项目与对应构建者所有，包内 `meta.json` 保留其原始元数据。
+
+## 6. Oronix 与 oronix-packages（驱动目录索引与技术原理参考） — 代码未复制声明
+- 驱动索引目录：https://github.com/qrzbing/oronix-packages（`drivers.json`）
+- 原始参考项目：https://github.com/qrzbing/oronix
+- 参考内容：驱动商店清单 JSON 数据格式、Adreno 型号与 SoC 型号到驱动变体的映射规则思想，以及「预加载 libhardware 桩库 + dlopen 自定义驱动 + 通过 HMI HAL 或 ICD GIPA 获取 Vulkan 入口」的技术原理。
+- 代码许可证说明：Oronix 主仓源代码采用 GPL-3.0-only / 商业双许可证。本项目**未复制、未修改、未链接 Oronix 的任何源代码文件**，本模块所有 Kotlin 与 C 代码（含 `gpuprobe_core.c`、`hwstub.c`、ELF 校验、SHA-256 校验与独立子进程隔离协调器）均为基于公开 Vulkan 规范、ELF 规范与 Android 平台 ABI 的独立实现，不会将本项目许可证传染为 GPL-3.0。
