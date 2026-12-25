@@ -453,7 +453,7 @@ class ReaderTopBarView(context: Context) : LinearLayout(context) {
         val dotsRow = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val dotViews = ArrayList<View>()
         ReaderTheme.PEN_COLORS.forEach { c ->
-            val dot = PenColorDot(context, c) { c == curPenColor }
+            val dot = PenColorDot(context, c, c == curPenColor)
             dot.setOnClickListener {
                 curPenColor = c
                 callback?.onPenColorChanged(c)
