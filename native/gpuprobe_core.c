@@ -232,9 +232,8 @@ int gpuprobe_system_vulkan(char *out_json, size_t out_cap) {
     }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(vklib, "vkGetInstanceProcAddr");
     PFN_vkCreateInstance ci = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
-    int ret = create_inst_and_probe(gipa, ci, out_json, out_cap, "system", "system_loader");
-    dlclose(vklib);
-    return ret;
+    /* 独立自检子进程结束前不 dlclose Vulkan 库，避免驱动析构期段错误丢失结果；进程退出由内核统一回收 */
+    return create_inst_and_probe(gipa, ci, out_json, out_cap, "system", "system_loader");
 }
 
 int gpuprobe_custom_driver(const char *so_path, const char *native_lib_dir, char *out_json, size_t out_cap) {
@@ -242,11 +241,17 @@ int gpuprobe_custom_driver(const char *so_path, const char *native_lib_dir, char
         snprintf(out_json, out_cap, "{\"ok\":false,\"stage\":\"param\",\"error\":\"驱动路径为空\"}");
         return -1;
     }
-    void *hwlib = dlopen("libhardware.so", RTLD_NOW | RTLD_LOCAL);
-    if (!hwlib && native_lib_dir && native_lib_dir[0]) {
+    void *hwlib = NULL;
+    /* 预加载 App 自带 libhardware.so 桩库：优先 nativeLibraryDir 绝对路径 + RTLD_GLOBAL，
+     * 确保随后 dlopen Turnip 时 DT_NEEDED("libhardware.so") 绑定到本桩库而非系统私有库，
+     * 且桩库导出的 hw_get_module 对 Turnip 可见。 */
+    if (native_lib_dir && native_lib_dir[0]) {
         char hwpath[1024];
         snprintf(hwpath, sizeof(hwpath), "%s/libhardware.so", native_lib_dir);
-        hwlib = dlopen(hwpath, RTLD_NOW | RTLD_LOCAL);
+        hwlib = dlopen(hwpath, RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!hwlib) {
+        hwlib = dlopen("libhardware.so", RTLD_NOW | RTLD_GLOBAL);
     }
 
     void *lib = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
@@ -283,18 +288,10 @@ int gpuprobe_custom_driver(const char *so_path, const char *native_lib_dir, char
         PFN_vkCreateInstance ci = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
         if (!ci) ci = hdev->CreateInstance;
         entryType = "hwvulkan_hmi";
-        int ret = create_inst_and_probe(gipa, ci, out_json, out_cap, "turnip_hal", entryType);
-        /* 释放 HAL 设备句柄 */
-        if (hdevOpaque) {
-            struct ink_hw_device_t *common = (struct ink_hw_device_t *)hdevOpaque;
-            if (common->close) common->close(common);
-        }
-        dlclose(lib);
-        return ret;
+        /* 不在子进程内 dlclose 或 close HAL 句柄：独立进程结束即由内核完整回收，规避 Mesa 析构崩溃 */
+        return create_inst_and_probe(gipa, ci, out_json, out_cap, "turnip_hal", entryType);
     }
 
     PFN_vkCreateInstance ci = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    int ret = create_inst_and_probe(gipa, ci, out_json, out_cap, "turnip_icd", entryType);
-    dlclose(lib);
-    return ret;
+    return create_inst_and_probe(gipa, ci, out_json, out_cap, "turnip_icd", entryType);
 }

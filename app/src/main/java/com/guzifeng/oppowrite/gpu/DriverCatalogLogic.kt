@@ -305,7 +305,7 @@ object DriverCatalogLogic {
                                 (r.maxAdreno < 0 || adrenoNum <= r.maxAdreno)
                         if (match && r.variant.isNotEmpty()) {
                             val archNote = if (!isArm64) "（提示：当前测试设备非 arm64 原生环境，仅作安装存档）" else ""
-                            return r.variant to "已识别 GPU：$gpu（Adreno $adrenoNum 系列 → 匹配 $r.variant 驱动分支）$archNote"
+                            return r.variant to "Adreno $adrenoNum → ${r.variant} 驱动分支$archNote"
                         }
                     }
                     return "" to "识别到 $gpu，但当前规则未给出对应变体，请选择 Banners-AIO 通用合并版"
@@ -322,7 +322,7 @@ object DriverCatalogLogic {
                 if (r.requireSamsung && !isSamsung) continue
                 if (r.requireOneUi && !isOneUi) continue
                 if (socMatches(r.prefixes, socModel)) {
-                    return r.variant to "通过 SoC 型号 $socModel 匹配推荐变体 $r.variant"
+                    return r.variant to "SoC $socModel → ${r.variant} 分支"
                 }
             }
         }

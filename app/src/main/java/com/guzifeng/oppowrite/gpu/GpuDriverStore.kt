@@ -164,7 +164,11 @@ object GpuDriverStore {
         context: Context,
         asset: DriverAsset,
         progress: ProgressListener
-    ): InstalledDriver = installOnlineWithProgress(context, asset, progress)
+    ): InstalledDriver = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        if (asset.isBundled) installBundledInternal(app, asset, progress)
+        else installOnlineInternal(app, asset, progress)
+    }
 
     /** 带分块回调的下载（内部回调同步调用挂起阶段更新，保证 UI 实时进度）。 */
     private suspend fun downloadUrlToFileSuspend(
@@ -209,6 +213,108 @@ object GpuDriverStore {
         }
     }
 
+    /**
+     * 内置离线包私有安装实现（终端节点，绝不调用任何公开安装入口，杜绝互相递归）。
+     * 流程：复制 assets zip 到临时文件 -> 大小与 SHA-256 校验 -> 解压提交落盘。
+     */
+    private suspend fun installBundledInternal(
+        app: Context,
+        asset: DriverAsset,
+        progress: ProgressListener
+    ): InstalledDriver {
+        val relPath = asset.bundledAssetPath.trim()
+        if (relPath.isEmpty() || !relPath.startsWith("drivers/") || relPath.contains("..")) {
+            throw IOException("内置驱动包路径无效：$relPath")
+        }
+        val tmpZip = File(app.cacheDir, "gpu_asset_${DriverCatalogLogic.sanitizeKey(asset.key)}_${System.nanoTime()}.zip.part")
+        try {
+            progress.onStage("正在读取内置驱动包（无需网络）…", 6)
+            val totalExpected = asset.size
+            app.assets.open(relPath).use { ins ->
+                FileOutputStream(tmpZip).use { fos ->
+                    val buf = ByteArray(65536)
+                    var done = 0L
+                    var lastPct = 6
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        done += n
+                        if (done > DriverCatalogLogic.MAX_ZIP_BYTES) throw IOException("内置驱动包大小异常")
+                        fos.write(buf, 0, n)
+                        val pct = if (totalExpected > 0) (6 + (done * 44L / totalExpected).toInt()).coerceIn(6, 50) else 30
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            progress.onStage("正在读取内置驱动包 ${DriverCatalogLogic.formatSize(done)}…", pct)
+                        }
+                    }
+                    fos.fd.sync()
+                    if (totalExpected > 0 && done != totalExpected) {
+                        throw IOException("内置驱动包不完整（期望 $totalExpected 字节，实读 $done 字节）")
+                    }
+                }
+            }
+            progress.onStage("正在校验 SHA-256 完整性…", 60)
+            val expectedSha = DriverCatalogLogic.normalizeSha(asset.sha256)
+            if (expectedSha.length == 64) {
+                val actualSha = DriverCatalogLogic.sha256File(tmpZip)
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    throw IOException("内置驱动包 SHA-256 不匹配，安装已中止以保护设备")
+                }
+            }
+            progress.onStage("正在解压驱动库…", 75)
+            return commitZipToStore(app, tmpZip, asset, progress)
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
+    /** 在线包私有下载安装实现（终端分支，绝不回调公开入口）。 */
+    private suspend fun installOnlineInternal(
+        app: Context,
+        asset: DriverAsset,
+        progress: ProgressListener
+    ): InstalledDriver {
+        val expectedSha = DriverCatalogLogic.normalizeSha(asset.sha256)
+        require(expectedSha.length == 64) { "驱动资产缺少官方 SHA-256，拒绝安装" }
+        val tmpZip = File(app.cacheDir, "gpu_dl_${asset.key}_${System.nanoTime()}.zip.part")
+        try {
+            val cands = assetCandidateUrls(asset.url)
+            var lastErr: Exception? = null
+            var ok = false
+            for ((idx, u) in cands.withIndex()) {
+                tmpZip.delete()
+                try {
+                    progress.onStage("连接下载源 ${idx + 1}/${cands.size}…", 3)
+                    downloadUrlToFileSuspend(u, tmpZip, asset.size, progress)
+                    if (!isZipHeader(tmpZip)) throw IOException("下载结果不是有效 ZIP 压缩包")
+                    progress.onStage("正在执行 SHA-256 强校验…", 85)
+                    val actual = DriverCatalogLogic.sha256File(tmpZip)
+                    if (actual != expectedSha) throw IOException("SHA-256 不匹配（实际 ${actual.take(12)}…），已丢弃并切换下载源")
+                    ok = true
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    tmpZip.delete()
+                }
+            }
+            if (!ok) throw (lastErr ?: IOException("所有下载源均失败，请检查网络或稍后再试"))
+            return commitZipToStore(app, tmpZip, asset, progress)
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
+    /** 统一公开入口：根据是否内置分发到各自私有终端实现（严禁与 installFromAsset 互调）。 */
+    suspend fun installOnlineWithProgress(
+        context: Context,
+        asset: DriverAsset,
+        progress: ProgressListener
+    ): InstalledDriver = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        if (asset.isBundled) installBundledInternal(app, asset, progress)
+        else installOnlineInternal(app, asset, progress)
+    }
+
     private suspend fun commitZipToStore(
         app: Context,
         zipFile: File,
@@ -216,8 +322,25 @@ object GpuDriverStore {
         progress: ProgressListener
     ): InstalledDriver {
         progress.onStage("正在解压并读取 meta.json 与驱动库…", 88)
-        val metaInfo: DriverCatalogLogic.ZipMetaInfo
-        val soBytes: ByteArray
+        val (metaInfo, soBytes) = unpackZipSo(zipFile)
+        val profile = GpuDeviceProbe.probe(app)
+        return installSoBytesCore(
+            soBytes = soBytes,
+            asset = asset.copy(
+                description = if (metaInfo.name.isNotEmpty()) asset.description else metaInfo.name
+            ),
+            labelName = metaInfo.name.ifEmpty { "${asset.variant} (${asset.tag})" },
+            driverVersionLabel = metaInfo.driverVersion,
+            rootDir = rootDir(app),
+            hostPageSize = GpuDeviceProbe.hostPageSize(),
+            isArm64 = profile.isArm64,
+            onStage = { st, pct -> progress.onStage(st, pct) },
+            onResetBreaker = { sha -> resetBreakerForSha(app, sha) }
+        )
+    }
+
+    /** 纯 Kotlin + java.io 解压核心（无 Context 依赖，可在 JVM 单测中端到端运行）。 */
+    fun unpackZipSo(zipFile: File): Pair<DriverCatalogLogic.ZipMetaInfo, ByteArray> {
         try {
             ZipFile(zipFile).use { zf ->
                 val entries = ArrayList<String>()
@@ -251,26 +374,15 @@ object GpuDriverStore {
                         metaInfoTmp = DriverCatalogLogic.parseZipMetaJson(txt)
                     }
                 }
-                metaInfo = metaInfoTmp
-                val chosen = DriverCatalogLogic.chooseZipSoEntry(entries, metaInfo.libraryName)
+                val chosen = DriverCatalogLogic.chooseZipSoEntry(entries, metaInfoTmp.libraryName)
                     ?: throw IOException("驱动压缩包内未找到可识别的 Vulkan 驱动 .so 文件")
                 val ze = zf.getEntry(chosen) ?: throw IOException("ZIP 条目不存在：$chosen")
-                soBytes = zf.getInputStream(ze).use { readAllBounded(it, DriverCatalogLogic.MAX_ZIP_BYTES) }
+                val soBytes = zf.getInputStream(ze).use { readAllBounded(it, DriverCatalogLogic.MAX_ZIP_BYTES) }
+                return Pair(metaInfoTmp, soBytes)
             }
         } catch (ze: ZipException) {
             throw IOException("驱动 ZIP 包损坏或解压失败：${ze.message}", ze)
         }
-
-        return installSoBytesInternal(
-            app = app,
-            soBytes = soBytes,
-            asset = asset.copy(
-                description = if (metaInfo.name.isNotEmpty()) asset.description else metaInfo.name
-            ),
-            labelName = metaInfo.name.ifEmpty { "${asset.variant} (${asset.tag})" },
-            driverVersionLabel = metaInfo.driverVersion,
-            progress = progress
-        )
     }
 
     private suspend fun installSoBytesInternal(
@@ -282,20 +394,47 @@ object GpuDriverStore {
         progress: ProgressListener
     ): InstalledDriver {
         val profile = GpuDeviceProbe.probe(app)
-        progress.onStage("正在校验 ARM64 ELF 架构、16KB/4KB 页对齐与 Vulkan 入口…", 93)
+        return installSoBytesCore(
+            soBytes = soBytes,
+            asset = asset,
+            labelName = labelName,
+            driverVersionLabel = driverVersionLabel,
+            rootDir = rootDir(app),
+            hostPageSize = GpuDeviceProbe.hostPageSize(),
+            isArm64 = profile.isArm64,
+            onStage = { st, pct -> progress.onStage(st, pct) },
+            onResetBreaker = { sha -> resetBreakerForSha(app, sha) }
+        )
+    }
+
+    /**
+     * 纯文件与 ELF 校验提交核心（无 Android Context 依赖，可在 JVM 单测中直接验证安装与覆盖安装全流程）。
+     */
+    suspend fun installSoBytesCore(
+        soBytes: ByteArray,
+        asset: DriverAsset,
+        labelName: String,
+        driverVersionLabel: String,
+        rootDir: File,
+        hostPageSize: Long,
+        isArm64: Boolean,
+        onStage: suspend (String, Int) -> Unit,
+        onResetBreaker: (String) -> Unit
+    ): InstalledDriver {
+        onStage("正在校验 ARM64 ELF 架构与页对齐…", 93)
         val elfErr = DriverCatalogLogic.validateHostElf(
             bytes = soBytes,
-            hostPageSize = GpuDeviceProbe.hostPageSize(),
-            requireArm64 = profile.isArm64
+            hostPageSize = hostPageSize,
+            requireArm64 = isArm64
         )
         if (elfErr != null) throw IOException(elfErr)
 
         val realSha = DriverCatalogLogic.sha256Hex(soBytes)
         val safeKey = DriverCatalogLogic.sanitizeKey(asset.key.ifEmpty { "drv_$realSha" })
-        val root = rootDir(app)
-        val destDir = File(root, safeKey)
-        val stageDir = File(root, ".stage_${safeKey}_${SystemClock.elapsedRealtime()}")
-        val backupDir = File(root, ".bak_${safeKey}_${SystemClock.elapsedRealtime()}")
+        if (!rootDir.exists() && !rootDir.mkdirs()) throw IOException("无法创建驱动存储根目录")
+        val destDir = File(rootDir, safeKey)
+        val stageDir = File(rootDir, ".stage_${safeKey}_${System.nanoTime()}")
+        val backupDir = File(rootDir, ".bak_${safeKey}_${System.nanoTime()}")
         if (!stageDir.mkdirs()) throw IOException("无法创建安装暂存目录")
 
         var movedBackup = false
@@ -308,7 +447,6 @@ object GpuDriverStore {
             val finalSoPath = File(destDir, SO_FILE_NAME).absolutePath
             val stageIcd = File(stageDir, ICD_FILE_NAME)
             writeTextAtomic(stageIcd, buildIcdJson(finalSoPath))
-            // 附加记录加载入口说明（部分 Mesa Android 构建以 HMI HAL 导出而非直接导出 GIPA，ICD JSON 供 loader 参考，HMI 由应用内加载器直接调用）
             writeTextAtomic(File(stageDir, "ink_loader_manifest.json"), buildLoaderManifestJson(finalSoPath, soBytes))
 
             val finalMetaObj = asset.toMetaJson().apply {
@@ -324,7 +462,7 @@ object GpuDriverStore {
             }
             writeTextAtomic(File(stageDir, META_FILE_NAME), finalMetaObj.toString(2))
 
-            progress.onStage("正在原子提交到驱动目录…", 98)
+            onStage("正在原子提交到驱动目录…", 98)
             if (destDir.exists()) {
                 movedBackup = destDir.renameTo(backupDir)
             }
@@ -333,8 +471,8 @@ object GpuDriverStore {
                 throw IOException("驱动目录原子重命名失败")
             }
             if (movedBackup) backupDir.deleteRecursively()
-            resetBreakerForSha(app, realSha)
-            progress.onStage("安装完成！", 100)
+            onResetBreaker(realSha)
+            onStage("安装完成！", 100)
 
             return readInstalledFromDir(destDir) ?: throw IOException("安装后读取元数据失败")
         } finally {
@@ -350,7 +488,7 @@ object GpuDriverStore {
         progress: ProgressListener
     ): InstalledDriver = withContext(Dispatchers.IO) {
         val app = context.applicationContext
-        val tmpFile = File(app.cacheDir, "import_gpu_${SystemClock.elapsedRealtime()}.tmp")
+        val tmpFile = File(app.cacheDir, "import_gpu_${System.nanoTime()}.tmp")
         try {
             progress.onStage("正在读取本地驱动文件…", 10)
             val ins = app.contentResolver.openInputStream(uri) ?: throw IOException("无法打开所选文件")
@@ -608,7 +746,7 @@ object GpuDriverStore {
 
     private fun writeBytesAtomic(dst: File, data: ByteArray) {
         if (dst.parentFile?.exists() != true) dst.parentFile?.mkdirs()
-        val tmp = File(dst.parentFile, ".${dst.name}.${SystemClock.elapsedRealtime()}.part")
+        val tmp = File(dst.parentFile, ".${dst.name}.${System.nanoTime()}.part")
         try {
             FileOutputStream(tmp).use { fos ->
                 fos.write(data)
@@ -637,44 +775,5 @@ object GpuDriverStore {
     /**
      * 用于真正需要挂起更新 UI 进度的下载安装封装（公开给 UI 层调用，避免回调闭包非挂起限制）。
      */
-    suspend fun installOnlineWithProgress(
-        context: Context,
-        asset: DriverAsset,
-        progress: ProgressListener
-    ): InstalledDriver = withContext(Dispatchers.IO) {
-        val app = context.applicationContext
-        if (asset.isBundled) {
-            // 内置离线包直接调用 installFromAsset
-            return@withContext installFromAsset(app, asset, progress)
-        }
-        val expectedSha = DriverCatalogLogic.normalizeSha(asset.sha256)
-        require(expectedSha.length == 64) { "驱动资产缺少官方 SHA-256，拒绝安装" }
-        val cacheDir = app.cacheDir
-        val tmpZip = File(cacheDir, "gpu_dl_${asset.key}_${SystemClock.elapsedRealtime()}.zip.part")
-        try {
-            val cands = assetCandidateUrls(asset.url)
-            var lastErr: Exception? = null
-            var ok = false
-            for ((idx, u) in cands.withIndex()) {
-                tmpZip.delete()
-                try {
-                    progress.onStage("连接下载源 ${idx + 1}/${cands.size}…", 3)
-                    downloadUrlToFileSuspend(u, tmpZip, asset.size, progress)
-                    if (!isZipHeader(tmpZip)) throw IOException("下载结果不是有效 ZIP 压缩包")
-                    progress.onStage("正在执行 SHA-256 强校验…", 85)
-                    val actual = DriverCatalogLogic.sha256File(tmpZip)
-                    if (actual != expectedSha) throw IOException("SHA-256 不匹配（实际 ${actual.take(12)}…），已丢弃并切换下载源")
-                    ok = true
-                    break
-                } catch (e: Exception) {
-                    lastErr = e
-                    tmpZip.delete()
-                }
-            }
-            if (!ok) throw (lastErr ?: IOException("所有下载源均失败，请检查网络或稍后再试"))
-            commitZipToStore(app, tmpZip, asset, progress)
-        } finally {
-            tmpZip.delete()
-        }
-    }
+
 }

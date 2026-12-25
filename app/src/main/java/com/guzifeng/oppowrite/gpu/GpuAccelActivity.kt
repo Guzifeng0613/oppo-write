@@ -615,6 +615,22 @@ class GpuAccelActivity : Activity() {
         }
     }
 
+    /** 把底层异常翻译为清晰中文提示，绝不直接展示 stack size 等晦涩系统报错串。 */
+    private fun friendlyDriverError(t: Throwable): String {
+        if (t is StackOverflowError) return "安装组件内部异常（调用栈溢出），请升级到 v1.2.1 及以上版本。"
+        if (t is OutOfMemoryError) return "可用内存不足导致安装中断，请清理后台应用后重试。"
+        val raw = t.message.orEmpty()
+        return when {
+            raw.contains("stack size", ignoreCase = true) -> "安装线程栈异常，请重启应用后重试。"
+            raw.contains("Unable to resolve host", ignoreCase = true) || raw.contains("UnknownHostException", ignoreCase = true) ->
+                "网络域名解析失败（当前网络无法连接下载服务器），请切换网络后重试。"
+            raw.contains("timeout", ignoreCase = true) || raw.contains("timed out", ignoreCase = true) ->
+                "网络连接超时，请检查网络后重试，或直接安装上方内置离线包。"
+            raw.isNotBlank() -> raw
+            else -> t.javaClass.simpleName
+        }
+    }
+
     private fun startInstallAsset(asset: DriverAsset, autoEnableAfterInstall: Boolean = true, fromOneTap: Boolean = false, preAcceleratedHz: Float? = null) {
         if (!installingKeys.add(asset.key)) {
             showResultDialog(false, "正在安装中", listOf("驱动 ${asset.variant} 正在安装或自检，请勿重复点击，稍等片刻即可看到结果弹窗。"))
@@ -641,7 +657,8 @@ class GpuAccelActivity : Activity() {
                 updateProgressUi(asset.key, "文件安装完成", 100)
                 setBanner("✓ 驱动文件安装成功（SHA-256 校验通过），正在启用并自检…", true)
             } catch (t: Throwable) {
-                installError = t.message ?: t.javaClass.simpleName
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                installError = friendlyDriverError(t)
             }
 
             val newItem = installedItem
@@ -653,10 +670,14 @@ class GpuAccelActivity : Activity() {
                 refreshAllLists()
                 val msg = installError ?: "安装未返回结果"
                 setBanner("安装失败：$msg", false)
+                val netHint = if (asset.isBundled)
+                    "该包为内置离线包，安装过程不依赖网络，可直接重新点击安装。"
+                else
+                    "在线包未完成下载或校验，可检查网络后重试，或换用上方内置离线包。"
                 showResultDialog(false, "驱动安装失败", listOf(
                     "驱动：${asset.variant}（${asset.tag}）",
                     "失败原因：$msg",
-                    "内置包不依赖网络；若使用在线包请检查网络后重试。",
+                    netHint,
                     "你的阅读器与系统原厂驱动未受影响，可继续正常使用。"
                 ))
                 return@launch
@@ -725,6 +746,11 @@ class GpuAccelActivity : Activity() {
         if (runProbeAfter) runProbeFor(installed, enableIfOk = false)
     }
 
+    private fun p_sysVkText(): String {
+        val v = profile?.sysVulkanApiVersion.orEmpty()
+        return if (v.isNotBlank()) "Vulkan $v" else ""
+    }
+
     /** 启用驱动并执行子进程自检：全程顶部常驻横幅更新 + 完成必弹结果对话框（不依赖 Toast）。 */
     private fun enableAndProbeFlow(installed: InstalledDriver, preAcceleratedHz: Float? = null) {
         busyFlow = true
@@ -775,18 +801,19 @@ class GpuAccelActivity : Activity() {
                 renderDeviceCard()
                 val gpuName = latest.probeDeviceName.ifBlank { profile?.sysVulkanDeviceName ?: "Adreno GPU" }
                 val vkVer = latest.probeApiVersion.ifBlank { profile?.sysVulkanApiVersion ?: "" }
-                setBanner("✓ 安装与加速配置成功：${installed.asset.variant} · $gpuName · ${"%.1f".format(hz)} Hz", true)
-                showResultDialog(true, "加速配置成功（已安装并通过硬件自检）", listOf(
-                    "驱动变体：${installed.asset.variant}（${installed.asset.tag}）",
+                setBanner("✓ 驱动安装成功并通过自检：${installed.asset.variant} · $gpuName", true)
+                val sysVk = if (p_sysVkText().isNotBlank()) p_sysVkText() else "系统原厂"
+                showResultDialog(true, "驱动安装成功，已通过硬件自检", listOf(
                     "驱动版本：${installed.metaDriverVersion.ifBlank { installed.metaDriverName.ifBlank { "Mesa Turnip" } }}",
                     "GPU 设备：$gpuName",
-                    "Vulkan API：${if (vkVer.isNotBlank()) "Vulkan $vkVer" else "已就绪"}",
-                    "真机自检：Vulkan 实例与逻辑设备 VkDevice 创建成功 ✓",
-                    "当前生效加速状态：",
-                    "  • 屏幕刷新率：${"%.1f".format(hz)} Hz（高刷跟手开启）",
+                    "自定义 Vulkan API：${if (vkVer.isNotBlank()) "Vulkan $vkVer" else "已就绪"}",
+                    "系统原厂 Vulkan API：$sysVk",
+                    "真机自检：实例创建 + 物理设备识别 + VkDevice 创建成功 ✓",
+                    "当前加速状态：",
+                    "  • 屏幕刷新率：${"%.1f".format(hz)} Hz（高刷跟手：${if (RenderAccelPrefs.isHighRefreshEnabled(this@GpuAccelActivity)) "开" else "关"}）",
                     "  • 相邻页预渲染：${if (RenderAccelPrefs.isPrefetchEnabled(this@GpuAccelActivity)) "已开启" else "已关闭"}",
-                    "  • 当前自定义 Vulkan 驱动：已启用 ✓",
-                    "说明：阅读器界面与手写笔迹由系统 GPU 硬件渲染，上述加速项已实时生效；自定义 Vulkan 驱动已写入应用私有目录供 Vulkan 组件优先加载。"
+                    "  • 自定义 Vulkan 驱动：已安装并验证可用 ✓",
+                    "说明：自定义 Vulkan 驱动已就绪并启用；阅读界面与手写笔迹由系统 GPU 硬件渲染加速（Android 系统底层界面合成固定由原厂驱动完成）。"
                 ))
             } else {
                 // 自检未通过：自动回退系统原厂驱动，确保阅读与手写安全不卡顿
@@ -804,8 +831,8 @@ class GpuAccelActivity : Activity() {
                     "原因说明：$reason",
                     "当前保护措施：已自动切回系统原厂驱动，阅读器的 PDF 显示、手写笔迹与翻页仍由原厂官方驱动正常 GPU 加速，不受任何影响。",
                     "下一步建议：可换内置的其它变体（如 Banners-AIO 或 Standard）点击安装重试，或继续使用原厂驱动。"
-                ), negativeText = "重测其他变体提示", onNegative = {
-                    setBanner("提示：在下方「内置离线驱动」卡片中选择另一变体点「安装」即可自动测试", null)
+                ), negativeText = "立即重试", onNegative = {
+                    if (!busyFlow) enableAndProbeFlow(latest)
                 })
             }
         }
