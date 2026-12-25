@@ -357,168 +357,91 @@ object LocalLexiconEngine {
      * 纯规则词对词参考翻译：分词后短语最长优先匹配，未收录词保留英文原词。
      * 不针对任何具体句子硬编码整句译文。
      */
+    private val tokenRegex = Regex("[A-Za-z0-9][A-Za-z0-9'\\-]*|[^A-Za-z0-9\\s]+")
+    private val cjkPunctMap = mapOf('.' to '。', ',' to '，', ';' to '；', ':' to '：', '?' to '？', '!' to '！')
+
+    private fun translateWordToken(w: String): String {
+        phrases[w.lowercase()]?.let { return it }
+        lookupWord(w.lowercase())?.let { return it }
+        return w
+    }
+
+    private fun isAsciiWordChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '-' || ch == '\''
+
     fun translateText(text: String): String {
         if (text.isBlank()) return "（无文本可翻译）"
-        val tokens = wordToken.findAll(text).toList()
+        // 只收集非空白 token（单词或标点串），杜绝空格混入短语下标导致多词短语错位
+        val tokens = tokenRegex.findAll(text).map { it.value }.toList()
         if (tokens.isEmpty()) return text.trim()
 
-        // 先按顺序拆成 token 流：(isWord, value)
-        val stream = ArrayList<Pair<Boolean, String>>()
-        var cursor = 0
-        for (m in tokens) {
-            if (m.range.first > cursor) stream.add(false to text.substring(cursor, m.range.first))
-            stream.add(true to m.value)
-            cursor = m.range.last + 1
-        }
-        if (cursor < text.length) stream.add(false to text.substring(cursor))
+        fun isWordTok(t: String): Boolean = t.firstOrNull()?.let { it.isLetterOrDigit() } == true
 
-        val segments = mutableListOf<String>()
+        val outSegments = ArrayList<Pair<Boolean, String>>() // first: isTranslatedChineseOrWordSegment, second: 文本
         var i = 0
-        while (i < stream.size) {
-            val (isWord, value) = stream[i]
-            if (!isWord) {
-                segments.add(value)
+        while (i < tokens.size) {
+            val tok = tokens[i]
+            if (!isWordTok(tok)) {
+                // 标点符号块：若是英文句内标点则映射为中文标点紧贴前文，其他保留
+                val mapped = buildString {
+                    for (c in tok) append(cjkPunctMap[c] ?: c)
+                }
+                outSegments.add(false to mapped)
                 i++
                 continue
             }
-            // 短语最长优先：向后最多拼 3 个连续单词
+
+            // 短语最长优先匹配：只在连续的“单词 token”之间拼接，不跨标点，不把空格算入
             var matchedPhrase: String? = null
             var phraseLen = 0
-            val maxPhrase = minOf(3, stream.size - i)
+            val maxPhrase = minOf(3, tokens.size - i)
             outer@ for (len in maxPhrase downTo 2) {
-                val parts = (0 until len).map { k -> stream[i + k].second.lowercase() }
-                val key = parts.joinToString(" ")
-                phrases[key]?.let {
-                    matchedPhrase = it
+                for (k in 0 until len) {
+                    if (!isWordTok(tokens[i + k])) continue@outer
+                }
+                val key = (0 until len).joinToString(" ") { tokens[i + it].lowercase() }
+                val hit = phrases[key]
+                if (hit != null) {
+                    matchedPhrase = hit
                     phraseLen = len
                     break@outer
                 }
             }
+
             if (matchedPhrase != null) {
-                segments.add(matchedPhrase!!)
+                outSegments.add(true to matchedPhrase!!)
                 i += phraseLen
-                continue
+            } else {
+                val translated = lookupWord(tok.lowercase()) ?: tok
+                outSegments.add(true to translated)
+                i++
             }
-            phrases[value.lowercase()]?.let {
-                segments.add(it); i++; continue
-            }
-            val cn = lookupWord(value.lowercase())
-            segments.add(cn ?: value)
-            i++
         }
 
-        // 组装：中文相邻片段不插空格，英文与中文之间保留轻空格，标点紧贴
         val sb = StringBuilder()
-        for (seg in segments) {
+        for ((isSeg, seg) in outSegments) {
             if (seg.isEmpty()) continue
             val prev = sb.lastOrNull()
-            if (prev == null) { sb.append(seg); continue }
-            if (seg.first().isWhitespace()) { sb.append(seg); continue }
-            val prevCn = isCjk(prev)
-            val segCn = isCjk(seg.first())
+            if (prev == null) {
+                sb.append(seg)
+                continue
+            }
+            val prevPunct = cjkPunctMap.values.contains(prev) || "，。；：？！.、)".contains(prev)
+            val curIsPunct = seg.length == 1 && (cjkPunctMap.values.contains(seg[0]) || "，。；：？！.、)".contains(seg[0]))
             when {
-                prev.isWhitespace() -> sb.append(seg)
-                prevCn && segCn -> sb.append(seg)
-                else -> sb.append(" ").append(seg)
+                prevPunct && prev == '(' -> sb.append(seg)
+                seg.first() == '(' || seg.first() == '（' -> sb.append(seg)
+                curIsPunct || seg.first().let { cjkPunctMap.values.contains(it) } -> sb.append(seg)
+                prevCn(prev) && segCn(seg.first()) -> sb.append(seg)
+                isAsciiWordChar(prev) && isAsciiWordChar(seg.first()) -> sb.append(' ').append(seg)
+                prevCn(prev) || segCn(seg.first()) -> sb.append(' ').append(seg)
+                else -> sb.append(' ').append(seg)
             }
         }
-        return sb.toString().replace(Regex("\\s+"), " ").trim()
+        val prefix = "[本地离线词对词参考] "
+        return (prefix + sb.toString().replace(Regex("\\s+"), " ").trim()).trim()
     }
-}
 
-class LocalOfflineTranslator(private val context: Context) : TranslatorEngine {
-    override val name: String = "本地离线词典"
-    override suspend fun translate(text: String): String {
-        if (text.isBlank()) return "（无文本可翻译）"
-        return "[本地离线词对词参考] " + LocalLexiconEngine.translateText(text)
-    }
-}
+    private fun prevCn(ch: Char): Boolean = isCjk(ch)
+    private fun segCn(ch: Char): Boolean = isCjk(ch)
 
-class ApiTranslator(private val context: Context) : TranslatorEngine {
-    override val name: String = "API 大模型"
-
-    override suspend fun translate(text: String): String = withContext(Dispatchers.IO) {
-        val baseUrl = ApiSettings.getBaseUrl(context).trim().removeSuffix("/")
-        val apiKey = ApiSettings.getApiKey(context).trim()
-        val model = ApiSettings.getModel(context).trim().ifEmpty { "gpt-4o-mini" }
-        if (apiKey.isEmpty()) {
-            throw IllegalStateException("尚未填写 API Key：请在顶部「API 设置」中填写接口密钥，或切换到本地离线词典翻译。")
-        }
-        if (baseUrl.isEmpty()) {
-            throw IllegalStateException("尚未配置 API 地址：请在「API 设置」中填写 OpenAI 兼容接口地址，或切换到本地离线词典。")
-        }
-        val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
-
-        val messages = JSONArray()
-        messages.put(JSONObject().apply {
-            put("role", "system")
-            put("content", "你是专业学术论文翻译引擎，把用户给出的英文论文片段准确流畅地翻译成中文，保留专业术语，只输出译文不要解释。")
-        })
-        messages.put(JSONObject().apply {
-            put("role", "user")
-            put("content", text)
-        })
-        val body = JSONObject().apply {
-            put("model", model)
-            put("messages", messages)
-        }
-
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 40000
-            requestMethod = "POST"
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "application/json")
-        }
-        try {
-            conn.outputStream.use { out ->
-                out.write(body.toString().toByteArray(Charsets.UTF_8))
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val errSummary = conn.errorStream?.bufferedReader()?.use { it.readText() }?.take(300).orEmpty()
-                throw IOException("API 请求失败（HTTP $code）：${errSummary.ifEmpty { "无详细错误信息" }}")
-            }
-            val respText = conn.inputStream.bufferedReader().use { it.readText() }
-            val resp = JSONObject(respText)
-            val content = resp.getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-            content.trim().ifEmpty { "（API 返回空译文）" }
-        } finally {
-            conn.disconnect()
-        }
-    }
-}
-
-/** 双通道翻译管理：SQLite 缓存优先，命中直接返回；未命中调对应引擎并写缓存。 */
-object TranslationManager {
-    suspend fun translate(context: Context, text: String, mode: TranslateMode = ApiSettings.getMode(context)): Pair<String, String> {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return ("本地离线词典" to "（无文本可翻译）")
-
-        val engine: TranslatorEngine = when (mode) {
-            TranslateMode.LOCAL -> LocalOfflineTranslator(context)
-            TranslateMode.API -> ApiTranslator(context)
-        }
-        val cacheKey = "v1:${mode.name}:$trimmed"
-        try {
-            IndexDatabase.get(context).getCachedTranslation(cacheKey)?.let { cached ->
-                return engine.name to cached
-            }
-        } catch (_: Throwable) {
-            // 缓存读取异常不阻断主流程
-        }
-
-        val result = engine.translate(trimmed)
-
-        try {
-            IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, engine.name)
-        } catch (_: Throwable) {
-            // 缓存写入异常忽略
-        }
-        return engine.name to result
-    }
 }
