@@ -40,7 +40,8 @@ class ZoteroInstrumentedTest {
                xmlns:l="http://purl.org/rss/1.0/modules/link/">
               <b:Article rdf:about="#$key"><z:itemType>journalArticle</z:itemType><d:title>$key</d:title>
                 <t:isReferencedBy><b:Memo><rdf:value><![CDATA[<h2>文献精读</h2>
-                  <p><span class="highlight" style="background-color:#a28ae5">Attention Is All You Need</span>
+                  <p><span class="highlight" style="background-color:#a28ae5"
+                    data-annotation='{"annotationKey":"paper-title","pageLabel":"365"}'>Attention Is All You Need</span>
                   <b>独立的批注</b></p>]]></rdf:value></b:Memo></t:isReferencedBy>
                 <l:link><z:Attachment><l:type>application/pdf</l:type><z:path rdf:resource="files/1/a.pdf"/></z:Attachment></l:link>
               </b:Article>

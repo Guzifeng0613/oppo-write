@@ -111,6 +111,16 @@ internal class ZoteroWriter(private val db: IndexDatabase, private val report: Z
             report.recycled++
             return if (previous?.docHash in deleted) checkNotNull(previous).docHash else checkNotNull(fromPdf).docHash
         }
+        // Zotero may keep the same RDF item ID when its PDF is replaced. Never put geometry from
+        // a different edition on an existing page. The original file ID survives PDFBox re-saves.
+        if (fromRdf?.hasPdf == true && paper.digest != null && fromPdf?.docHash != fromRdf.docHash &&
+            paper.digest != fromRdf.docHash && originalKey != null && originalKey !in fromRdf.metadata.zoteroIds) {
+            val version = stableId("${paper.key}:version:$originalKey")
+            if (version !in identifiers && fromPdf == null) report.revisions++
+            val revised = savePaper(paper.copy(key = version, title = "${paper.title} · 其他版本"), targets)
+            link(fromRdf.docHash, revised)
+            return revised
+        }
         val hash = when {
             fromRdf?.hasPdf == true -> fromRdf.docHash
             fromPdf != null -> fromPdf.docHash
@@ -128,7 +138,7 @@ internal class ZoteroWriter(private val db: IndexDatabase, private val report: Z
             fields = item.fields + others.fields + before.fields,
             tags = (before.tags + others.tags + item.tags).distinctBy { it.lowercase() },
             reference = if (before.reference.enabled) before.reference else others.reference,
-            extracted = others.extracted, zoteroIds = ids, attachments = assets
+            extracted = others.extracted, zoteroIds = ids, attachments = assets, demo = before.demo || others.demo
         )
         require(metadata.encode().toByteArray().size <= 1_600_000) { "条目信息超出本机存储限制，请拆分后重试" }
         val groups = (previous?.collections.orEmpty() + saved?.collections.orEmpty() + targets).toList()

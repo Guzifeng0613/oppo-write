@@ -67,6 +67,86 @@ class ZoteroImportTest {
         assertTrue(standalone.notes.single().html.contains("<h2>独立研究笔记"))
     }
 
+    @Test fun xmlLiteralRichNotesKeepTheirBodyPaletteAndPublisherLocation() {
+        val xml = ZoteroFixture.rdf
+            .replace("<dc:publisher>", "<dc:coverage>藏书室 B</dc:coverage><dc:publisher>")
+            .replace("<dc:identifier>ISSN 1800-0001</dc:identifier>", "")
+            .replace(Regex("<rdf:value>&lt;h2&gt;独立研究笔记.*?</rdf:value>"), """
+                <dc:title>另附标题</dc:title><rdf:value rdf:parseType="Literal">
+                <div xmlns="http://www.w3.org/1999/xhtml"><p>首段 <b>正文</b></p>
+                <p><span class="highlight" style="background-color: #e56eee80">导入色 &amp; 注释</span></p>
+                <script>blocked()</script><img src="files/2/chart.png" onerror="blocked()"/></div></rdf:value>""")
+        val batch = ZoteroRdf.read(xml.byteInputStream())
+        val fields = batch.papers.first().fields
+        assertEquals("上海", fields[PLACE])
+        assertTrue(fields[EXTRA].orEmpty().contains("藏书室 B"))
+        assertEquals("1800-0001", fields[ISSN])
+        val standalone = batch.papers.last()
+        assertEquals("另附标题", standalone.title)
+        val memo = ZoteroNotes.convert(standalone.notes.single())
+        assertEquals(listOf("files/2/chart.png"), memo.images)
+        assertFalse(memo.html.contains("blocked"))
+        val text = Html.fromHtml(memo.html, Html.FROM_HTML_MODE_COMPACT)
+        assertTrue(text.contains("首段 正文"))
+        assertTrue(text.contains("导入色 & 注释"))
+        assertTrue(text.getSpans(0, text.length, StyleSpan::class.java).isNotEmpty())
+        assertEquals(HighlightColors.palette[5],
+            text.getSpans(0, text.length, BackgroundColorSpan::class.java).single().backgroundColor)
+    }
+
+    @Test fun aPrintedPageLabelIsResolvedOnlyByThePdfLabelMap() {
+        val paper = File(app.cacheDir, "paginated.pdf")
+        PDDocument().use { pdf ->
+            repeat(2) { pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage()) }
+            val labels = com.tom_roush.pdfbox.pdmodel.common.PDPageLabels(pdf)
+            labels.setLabelItem(0, com.tom_roush.pdfbox.pdmodel.common.PDPageLabelRange().apply {
+                style = com.tom_roush.pdfbox.pdmodel.common.PDPageLabelRange.STYLE_DECIMAL
+                start = 364
+            })
+            pdf.documentCatalog.pageLabels = labels
+            pdf.save(paper)
+        }
+        val quotation = """<span class="highlight" data-annotation='{"pageLabel":"365","color":"#ff6666",
+            "position":{"rects":[[45,200,122,220]]}}'>Citation</span>"""
+        val mark = ZoteroNotes.convert(MemoRecord("a", quotation, emptyList())).marks.single()
+        assertNull(mark.page)
+        val unresolved = mark.copy(key = "b", pageLabel = "1")
+        val imported = ZoteroPdf.read(paper, { error("PDF with no embedded marks must not be rewritten") },
+            listOf(mark, unresolved))
+        assertEquals(1, imported.highlights.single().page)
+        assertEquals(HighlightColors.palette[1], imported.highlights.single().color)
+        assertEquals(listOf(unresolved), imported.unplaced)
+    }
+
+    @Test fun replacingAnAttachmentDoesNotReanchorOrOverwriteThePreviousEdition() {
+        val initialBytes = ZoteroFixture.pdf()
+        ZoteroImporter.importFile(app, ZoteroFixture.zip(zip, paper = initialBytes))
+        val original = db.listDocs().single { it.hasPdf }
+        val localMark = db.getIndexes(original.docHash).single { it.pageIndex == 1 }
+        db.upsertIndex(localMark.copy(noteRichHtml = "<b>初版页边批注</b>"))
+        val revision = java.io.ByteArrayOutputStream().also { out ->
+            PDDocument().use { pdf ->
+                pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage())
+                pdf.save(out)
+            }
+        }.toByteArray()
+        val updated = ZoteroFixture.rdf.replace("Study design", "New chapter")
+        val incoming = ZoteroFixture.zip(zip, updated, revision)
+        val result = ZoteroImporter.importFile(app, incoming)
+        assertEquals(result.details(), 1, result.revisions)
+        val other = db.listDocs().single { it.pageCount == 1 }
+        assertTrue(other.docHash in db.getDoc(original.docHash)!!.related)
+        assertEquals(original.collections, other.collections)
+        assertEquals("初版页边批注", db.getIndexes(original.docHash).single { it.pageIndex == 1 }.richText())
+        assertFalse(db.getIndexes(original.docHash).any { "New chapter" in it.quotedText })
+        assertTrue(db.getIndexes(other.docHash).single { it.quads.isNotEmpty() }.quotedText == "New chapter")
+        val repeated = ZoteroImporter.importFile(app, incoming)
+        assertEquals(0, repeated.added + repeated.revisions + repeated.highlights + repeated.notes)
+        val oldAgain = ZoteroImporter.importFile(app, ZoteroFixture.zip(zip, paper = initialBytes))
+        assertEquals(0, oldAgain.added + oldAgain.highlights + oldAgain.notes)
+        assertEquals(2, db.listDocs().count { it.hasPdf })
+    }
+
     @Test fun zipConvertsMarksWithoutDoublingAndSurvivesFullRestore() {
         val file = ZoteroFixture.zip(zip)
         val result = ZoteroImporter.importFile(app, file)

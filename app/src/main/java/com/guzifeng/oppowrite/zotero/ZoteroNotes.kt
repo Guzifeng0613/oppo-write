@@ -16,13 +16,14 @@ internal data class ZoteroMark(
     val quote: String,
     val comment: String,
     val color: Int,
-    val attachment: String = ""
+    val attachment: String = "",
+    val pageLabel: String = ""
 ) {
     companion object {
         private fun position(raw: String) = runCatching { JSONObject(raw) }.getOrNull()
         private fun fromPosition(key: String, pos: JSONObject?, quote: String, comment: String, color: Int,
-                                 attachment: String = "", pageNumber: Int? = null): ZoteroMark? {
-            val page = pos?.optInt("pageIndex", -1)?.takeIf { it >= 0 } ?: pageNumber
+                                 attachment: String = "", pageLabel: String = ""): ZoteroMark? {
+            val page = pos?.optInt("pageIndex", -1)?.takeIf { it >= 0 }
             val array = pos?.optJSONArray("rects")
             val coords = buildList {
                 if (array != null) for (i in 0 until minOf(5000, array.length())) {
@@ -33,7 +34,7 @@ internal data class ZoteroMark(
                 }
             }
             if (coords.isEmpty() && quote.isBlank() && comment.isBlank()) return null
-            return ZoteroMark(key, page, coords, quote, comment, color, attachment)
+            return ZoteroMark(key, page, coords, quote, comment, color, attachment, pageLabel)
         }
 
         fun fromRdf(id: String, positionJson: String, quote: String, comment: String, color: String) =
@@ -47,11 +48,11 @@ internal data class ZoteroMark(
             val color = HighlightColors.parse(data?.optString("color").orEmpty())
                 ?: HighlightColors.parse(style["background-color"] ?: style["background"].orEmpty())
                 ?: HighlightColors.yellow
-            val label = (data?.optString("pageLabel").orEmpty().toIntOrNull() ?: 0) - 1
+            val label = data?.optString("pageLabel").orEmpty().trim()
             val quote = data?.optString("text").orEmpty().ifBlank { element.text().trim('“', '”', '"', ' ', '«', '»') }
             return fromPosition(data?.optString("annotationKey").orEmpty().ifBlank { id }, pos,
                 quote, data?.optString("comment").orEmpty(), color, data?.optString("attachmentURI").orEmpty(),
-                label.takeIf { it >= 0 })
+                label)
         }
     }
 }

@@ -13,6 +13,7 @@ import java.security.MessageDigest
 internal class ZoteroReport {
     var added = 0
     var existing = 0
+    var revisions = 0
     var attached = 0
     var notes = 0
     var highlights = 0
@@ -27,6 +28,7 @@ internal class ZoteroReport {
     fun details() = buildList {
         add("新增 $added 个条目，合并 $existing 个已有条目，新增 $collections 个目录。")
         add("已添加 $attached 篇 PDF、$notes 条笔记、$highlights 处荧光、$strokes 笔手写和 $attachments 个其他附件。")
+        if (revisions > 0) add("$revisions 份 PDF 已更换版本，已保留原论文及其笔记，并将新版本关联到原条目。")
         if (recycled > 0) add("$recycled 个条目仍在回收站中。")
         if (unreadable > 0) add("$unreadable 份 PDF 无法解析，已保留原文件作为附件。")
         if (unplaced > 0) add("$unplaced 处摘录未能唯一定位，已保留在笔记中。")

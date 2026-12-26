@@ -49,7 +49,8 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
     private fun Node.tags() = g.values(this, "dc:subject", "z:tag").filter { it.kind() != "lcc" }
         .map { it.literal() }.filter { it.isNotBlank() }.distinct()
     private fun Node.file() = FileRecord(id, value("dc:title", "z:title"),
-        g.pointers(this, "z:path", "link:link").firstOrNull() ?: id.takeIf { it.startsWith("files/") }.orEmpty(),
+        g.pointers(this, "z:path").firstOrNull() ?: g.pointers(this, "link:link").firstOrNull()
+            ?: id.takeIf { it.startsWith("files/") }.orEmpty(),
         value("link:type", "z:mimetype", "z:contenttype", "dc:format"), url())
     private fun Node.url() = value("z:url").ifBlank {
         g.values(this, "dc:identifier", "vcard:url").map { it.literal() }
@@ -72,7 +73,9 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
         val journal = containers.firstOrNull { it.kind() !in setOf("series", "part") }
         val series = containers.firstOrNull { it.kind() == "series" }
         val publisher = g.values(node, "dc:publisher", "vcard:org").firstOrNull()
-        val ids = (listOf(node) + containers).flatMap { parent -> g.values(parent, "dc:identifier").map { it.literal() } }
+        val ids = (listOf(node) + containers).flatMap { parent ->
+            g.values(parent, "dc:identifier").map { it.literal() } + parent.id
+        }
         fun id(prefix: String): String {
             val marker = Regex("(?i)^($prefix|urn:$prefix)[ :]+")
             return ids.firstOrNull { marker.containsMatchIn(it) }?.replaceFirst(marker, "").orEmpty()
@@ -103,18 +106,19 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
         put(PUBLISHER, node.value("z:publisher", "z:institution", "z:university").ifBlank {
             publisher?.value("foaf:name", "vcard:organization-name").orEmpty().ifBlank { publisher?.literal().orEmpty() }
         })
-        put(PLACE, node.value("z:place", "dc:coverage").ifBlank {
+        put(PLACE, node.value("z:place").ifBlank {
             publisher?.let { g.values(it, "vcard:adr").firstOrNull()?.value("vcard:locality", "vcard:label") }.orEmpty()
         })
         put(VOLUME, node.value("prism:volume", "z:volume").ifBlank { journal?.value("prism:volume").orEmpty() })
         put(ISSUE, node.value("prism:number", "z:issue").ifBlank { journal?.value("prism:number").orEmpty() })
         put(PAGES, node.value("bib:pages", "z:pages", "z:numpages"))
-        put(SERIES, node.value("z:series", "z:seriestitle").ifBlank { series?.value("dc:title").orEmpty() })
+        put(SERIES, node.value("z:series", "z:seriestitle").ifBlank { series?.value("dc:title", "dcterms:alternative").orEmpty() })
         put(LANGUAGE, node.value("dc:language", "z:language"))
         put(CITATION, node.value("dcterms:bibliographiccitation", "z:citation"))
         put(KEYWORDS, node.value("z:keywords").ifBlank { node.tags().joinToString("，") })
         put(URL, node.url())
         val extras = linkedSetOf<String>()
+        node.value("dc:coverage").takeIf { it.isNotBlank() }?.let { extras.add("馆藏位置  $it") }
         if (!node.isNote() && !node.isFile()) node.value("dc:description", "z:extra").takeIf { it.isNotBlank() }?.let(extras::add)
         val handled = setOf("z:path", "z:itemtype", "z:note", "z:displaytitle", "z:mimetype", "z:contenttype")
         for (entry in node.children + containers.flatMap { it.children }) {

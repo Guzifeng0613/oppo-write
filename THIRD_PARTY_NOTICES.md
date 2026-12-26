@@ -50,6 +50,10 @@
 - License: MIT License（Copyright (c) 2023-2024 The ggml authors）
 - 随附 llama.cpp 自定义 C++ 桥接源码见 `native/hymt_bridge.cpp`。
 
+## Zotero 笔记导入
+
+使用 [jsoup](https://jsoup.org/) 1.21.2 在本地解析和过滤笔记 HTML。该依赖的 MIT 许可全文保留在 APK 的 `META-INF/jsoup/LICENSE`。导入器根据 [Zotero RDF 的字段约定](https://github.com/zotero/translators/blob/master/Zotero%20RDF.js) 独立实现，八种标注色见 [Zotero Reader 调色板](https://github.com/zotero/reader/blob/master/src/common/defines.js)。
+
 ## 选区英文识别
 
 - [Google ML Kit Text Recognition v2](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) 使用随 APK 安装的拉丁文字识别组件 `com.google.mlkit:text-recognition:16.0.1`，用于本机复核。

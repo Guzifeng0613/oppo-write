@@ -1,5 +1,6 @@
 package com.guzifeng.oppowrite.zotero
 
+import android.text.TextUtils
 import android.util.Xml
 import org.xmlpull.v1.XmlPullParser
 import java.io.InputStream
@@ -12,7 +13,9 @@ internal class RdfGraph private constructor(
     class Node(val key: String, val id: String, val ref: String = "") {
         val children = ArrayList<Node>(1)
         var text = ""
-        fun value(vararg names: String) = children.firstOrNull { it.key in names && it.text.isNotBlank() }?.text.orEmpty()
+        fun value(vararg names: String) = names.firstNotNullOfOrNull { name ->
+            children.firstOrNull { it.key == name && it.text.isNotBlank() }?.text
+        }.orEmpty()
         fun kind() = children.firstOrNull { it.key == "rdf:type" }?.ref?.substringAfterLast('#')
             ?.substringAfterLast('/')?.lowercase() ?: key.substringAfter(':')
     }
@@ -64,6 +67,41 @@ internal class RdfGraph private constructor(
             "https://www.zotero.org/namespaces/export#" to "z"
         )
 
+        // Most exports escape the HTML in rdf:value. XML literals can instead contain XHTML
+        // children. Preserve their ordering and pass them to the same rich-note sanitizer.
+        private val memoFields = setOf("rdf:value", "z:note", "dc:description")
+        private val noteAttributes = setOf("src", "alt", "href", "style", "class", "color",
+            "data-attachment-key", "data-annotation")
+
+        private fun readMarkup(reader: XmlPullParser, out: StringBuilder) {
+            val at = reader.depth
+            var nodes = 0
+            while (true) {
+                when (reader.eventType) {
+                    XmlPullParser.START_TAG -> {
+                        require(reader.depth <= 64 && ++nodes <= 100_000) { "笔记层级过深或内容过大" }
+                        out.append('<').append(reader.name)
+                        for (i in 0 until reader.attributeCount) {
+                            val name = reader.getAttributeName(i)
+                            if (name !in noteAttributes) continue
+                            out.append(' ').append(name).append("=\"")
+                                .append(TextUtils.htmlEncode(reader.getAttributeValue(i))).append('"')
+                        }
+                        out.append('>')
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (reader.name !in setOf("img", "br", "hr")) out.append("</").append(reader.name).append('>')
+                        if (reader.depth == at) return
+                    }
+                    XmlPullParser.ENTITY_REF, XmlPullParser.TEXT, XmlPullParser.CDSECT ->
+                        out.append(TextUtils.htmlEncode(reader.text ?: error("RDF 包含未知实体")))
+                    XmlPullParser.END_DOCUMENT, XmlPullParser.DOCDECL -> error("RDF 笔记格式不完整")
+                }
+                require(out.length <= 8 * 1024 * 1024) { "RDF 笔记过长" }
+                reader.nextToken()
+            }
+        }
+
         fun parse(input: InputStream): RdfGraph {
             val reader = Xml.newPullParser().apply {
                 setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
@@ -84,6 +122,15 @@ internal class RdfGraph private constructor(
                     XmlPullParser.DOCDECL -> error("不支持带有 DTD 声明的 RDF")
                     XmlPullParser.START_TAG -> {
                         require(reader.depth <= 64 && ++count <= 600_000) { "RDF 文件过大，请分目录导出" }
+                        if (stack.lastOrNull()?.key in memoFields &&
+                            (reader.namespace.isNullOrEmpty() || reader.namespace == "http://www.w3.org/1999/xhtml")) {
+                            val out = contents.last()
+                            val before = out.length
+                            readMarkup(reader, out)
+                            textSize += out.length - before
+                            require(textSize <= 48L * 1024 * 1024) { "RDF 内容过大，请按目录分批导入" }
+                            continue
+                        }
                         val nodeId = attr("nodeID").takeIf { it.isNotEmpty() }?.let { "_:$it" }.orEmpty()
                         val property = reader.depth % 2 == 1
                         val id = attr("about").ifEmpty { attr("ID").takeIf { it.isNotEmpty() }?.let { "#$it" }.orEmpty() }

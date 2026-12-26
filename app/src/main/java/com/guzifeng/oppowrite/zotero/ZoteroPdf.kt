@@ -98,12 +98,23 @@ internal object ZoteroPdf {
         val pending = input.distinctBy { it.key }.associateBy { it.key }.toMutableMap()
         val found = mutableMapOf<String, PositionedMark>()
         val ambiguous = mutableSetOf<String>()
-        val byPage = pending.values.groupBy { it.page }
+        // A printed page label (e.g. "iv" or "365") is not a PDF page number. Use an actual
+        // PDF label mapping when it is unambiguous and otherwise locate the quote in the text.
+        val labels by lazy {
+            runCatching {
+                pdf.documentCatalog.pageLabels?.labelsByPageIndices?.withIndex()
+                    ?.groupBy({ it.value }, { it.index })?.mapValues { it.value.singleOrNull() }
+            }.getOrNull().orEmpty()
+        }
+        val byPage = pending.values.groupBy { mark ->
+            mark.page ?: mark.pageLabel.takeIf(String::isNotEmpty)?.let { labels[it] }
+        }
         val unknown = byPage[null].orEmpty().filter { it.quote.isNotBlank() }
         var changed = false
         val editable = !pdf.isEncrypted && pdf.signatureDictionaries.isEmpty()
         for ((number, page) in pdf.pages.withIndex()) {
-            val annotations = if (editable) page.annotations.toMutableList() else mutableListOf()
+            val annotations = if (editable) runCatching { page.annotations.toMutableList() }
+                .getOrDefault(mutableListOf()) else mutableListOf()
             if (annotations.isEmpty() && byPage[number].isNullOrEmpty() && unknown.isEmpty()) continue
             val display = DisplayPage(page)
             val model by lazy {
@@ -151,7 +162,8 @@ internal object ZoteroPdf {
             marks.addAll(native)
             for (mark in byPage[number].orEmpty() + unknown) {
                 if (mark.key in ambiguous) continue
-                val coords = if (mark.page == null) emptyList() else mark.rects.mapNotNull(display::rect)
+                val coords = if (mark.rects.isEmpty() || (mark.page == null && labels[mark.pageLabel] != number))
+                    emptyList() else mark.rects.mapNotNull(display::rect)
                 val rects = coords.ifEmpty { search?.find(mark.quote) ?: continue }
                 if (rects.isEmpty() || found.containsKey(mark.key)) {
                     found.remove(mark.key)
