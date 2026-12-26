@@ -8,8 +8,25 @@ internal class PrintedWords private constructor(val ink: IntArray, val width: In
     // Normalization discards absolute height. In words made of x-height letters only,
     // compare the first glyph against the remaining ones before deciding W/w, O/o, etc.
     fun initialCase(text: String, box: ScanArea): String {
-        if (text.length < 2 || text[0].lowercaseChar() !in "cosuvwxz" ||
-            text.drop(1).any { it !in "acemnorsuvwxz" }) return text
+        if (text.length < 2 || text[0].lowercaseChar() !in "cosuvwxz") return text
+        val rest = text.drop(1)
+        // An ascender gives us the cap line even for a lowercase prediction. Compare only
+        // the leading glyph and avoid descenders, which would change the reference height.
+        if (rest.any { it in "bdfhkl" } && rest.all { it in "abcdefhiklmnorstuvwxz" }) {
+            // Restrict this probe to the left side of the first letter. A narrow c next to
+            // an h must not inherit the second glyph's ascender.
+            val sample = minOf(box.width / text.length, (box.height * .39f).roundToInt()).coerceAtLeast(1)
+            for (y in box.top until box.bottom) {
+                if ((box.left until box.left + sample).none { ink[y * width + it] >= 100 }) continue
+                val fraction = (y - box.top).toFloat() / box.height
+                return when {
+                    fraction <= .09f -> text[0].uppercaseChar() + rest
+                    fraction >= .19f -> text[0].lowercaseChar() + rest
+                    else -> text
+                }
+            }
+        }
+        if (rest.any { it !in "acemnorsuvwxz" }) return text
         val boundary = box.left + box.width * 3 / 4
         var restTop = box.bottom
         for (y in box.top until box.bottom) {
@@ -29,6 +46,37 @@ internal class PrintedWords private constructor(val ink: IntArray, val width: In
 
     companion object {
         private const val MAX_PIXELS = 420_000
+
+        /** Estimate the width of a space from this line. A fixed fraction of glyph height
+         * can split serif words when a line has no descenders, especially after compression. */
+        private fun wordGap(bottom: IntArray, height: Int): Int {
+            val minimum = maxOf(3, (height * .23f).roundToInt())
+            val bins = IntArray(height + 1)
+            var blanks = 0
+            var seen = false
+            var count = 0
+            for (edge in bottom) {
+                if (edge < 0) {
+                    if (seen) blanks++
+                } else {
+                    if (blanks in minimum..height) {
+                        bins[blanks]++
+                        count++
+                    }
+                    blanks = 0
+                    seen = true
+                }
+            }
+            if (count < 3) return minimum
+            var remaining = (count * 2 + 2) / 3
+            for (gap in minimum..height) {
+                remaining -= bins[gap]
+                if (remaining <= 0) {
+                    return maxOf(minimum, minOf(.31f * height, .70f * gap).roundToInt())
+                }
+            }
+            return minimum
+        }
 
         fun detect(bitmap: Bitmap): PrintedWords? {
             val w = bitmap.width
@@ -93,7 +141,7 @@ internal class PrintedWords private constructor(val ink: IntArray, val width: In
                     top[x] = minOf(top[x], line)
                     bottom[x] = line
                 }
-                val gap = maxOf(3, (lineHeight * .23f).roundToInt())
+                val gap = wordGap(bottom, lineHeight)
                 var x = 0
                 while (x < w) {
                     while (x < w && bottom[x] < 0) x++

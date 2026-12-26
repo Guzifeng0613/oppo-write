@@ -28,6 +28,9 @@ internal class WordRecognizer(context: Context) : Closeable {
     private val output = buffer(LABELS * STEPS * 4).asFloatBuffer()
     private val values = FloatArray(WIDTH * HEIGHT)
     private val logits = FloatArray(LABELS * STEPS)
+    private val topRows = IntArray(HEIGHT)
+    private val bottomRows = IntArray(HEIGHT)
+    private val fractions = FloatArray(HEIGHT)
 
     init {
         val bytes = context.assets.open("ocr/inkindex_latin.tflite").use { it.readBytes() }
@@ -46,17 +49,24 @@ internal class WordRecognizer(context: Context) : Closeable {
         if (width !in 3..WIDTH - 12) return false
         values.fill(0f)
         val pixels = page.ink
+        // The vertical sampling grid is identical in every column. Compute the offsets
+        // once per glyph group, including during cold runs before the runtime optimizes it.
+        for (y in 0 until HEIGHT) {
+            val v = ((y + .5f) * box.height / HEIGHT - .5f).coerceIn(0f, box.height - 1f)
+            val y0 = box.top + v.toInt()
+            topRows[y] = y0 * page.width
+            bottomRows[y] = minOf(y0 + 1, box.bottom - 1) * page.width
+            fractions[y] = v - v.toInt()
+        }
         for (x in 0 until width) {
             val u = ((x + .5f) * box.width / width - .5f).coerceIn(0f, box.width - 1f)
             val x0 = box.left + u.toInt()
             val x1 = minOf(x0 + 1, box.right - 1)
             val fx = u - u.toInt()
             for (y in 0 until HEIGHT) {
-                val v = ((y + .5f) * box.height / HEIGHT - .5f).coerceIn(0f, box.height - 1f)
-                val y0 = box.top + v.toInt()
-                val top = y0 * page.width
-                val bottom = minOf(y0 + 1, box.bottom - 1) * page.width
-                val fy = v - v.toInt()
+                val top = topRows[y]
+                val bottom = bottomRows[y]
+                val fy = fractions[y]
                 val a = pixels[top+x0] * (1 - fx) + pixels[top+x1] * fx
                 val b = pixels[bottom+x0] * (1 - fx) + pixels[bottom+x1] * fx
                 values[(x + offset) * HEIGHT + y] = (a * (1 - fy) + b * fy) / 255f
@@ -110,7 +120,10 @@ internal class WordRecognizer(context: Context) : Closeable {
             // Stride two means a one-pixel shift samples a different set of activations.
             // Require agreement across alignments before accepting a borderline reading.
             val guess = predict(6, 1f)
-            if (guess.reliable) return@map guess
+            // CTC can confidently skip a narrow character. Cross-check long words with a
+            // second sampling grid before accepting the first reading.
+            val mixed = guess.word.text.any(Char::isDigit) && guess.word.text.any(Char::isLetter)
+            if (guess.reliable && guess.word.text.length < 6 && !mixed) return@map guess
             val shifted = predict(5, 1f)
             fun agree(a: Guess, b: Guess) = a.word.text == b.word.text && a.word.text.isNotEmpty() &&
                 minOf(a.confidence, b.confidence) >= .45f && (a.mean + b.mean) >= 1.82f
@@ -141,9 +154,10 @@ internal class WordRecognizer(context: Context) : Closeable {
             val a = last?.word
             val b = guess.word
             val gap = if (a == null) -1 else b.left - a.right
+            val digitSpace = if (a?.text?.endsWith('1') == true || b.text.startsWith('1')) .43f else .38f
             if (a != null && a.text.isNotEmpty() && b.text.isNotEmpty() &&
                 a.text.all(Char::isDigit) && b.text.all(Char::isDigit) &&
-                gap >= 0 && gap < .38f * maxOf(a.height, b.height) && a.bottom > b.top && b.bottom > a.top) {
+                gap >= 0 && gap < digitSpace * maxOf(a.height, b.height) && a.bottom > b.top && b.bottom > a.top) {
                 joined[joined.lastIndex] = Guess(ScreenBlock(a.text + b.text, a.left, minOf(a.top, b.top),
                     b.right, maxOf(a.bottom, b.bottom)), minOf(last.confidence, guess.confidence),
                     minOf(last.mean, guess.mean), confirmed = last.reliable && guess.reliable)

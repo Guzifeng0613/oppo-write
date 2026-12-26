@@ -35,6 +35,12 @@ class EnglishOcrInstrumentedTest {
     )
     private fun words(line: String) = Regex("[a-z]+").findAll(line.lowercase()).map { it.value }.toList()
 
+    private fun summary(sorted: List<Long>): String {
+        val median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) * .5
+        val p90 = sorted[(sorted.size * 9 - 1) / 10]
+        return "median=$median p90=$p90 slowest=${sorted.last()} under50ms=${sorted.count { it < 50 }}"
+    }
+
     private fun image(lines: Int, serif: Boolean): Bitmap {
         val bitmap = Bitmap.createBitmap(980, 32 + 44 * lines, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -162,11 +168,103 @@ class EnglishOcrInstrumentedTest {
                 }
             }
             times.sort()
-            Log.i("InkCropBench", "words=$count errors=$errors fast=$quick/${times.size} median=${(times[23]+times[24])*.5} p90=${times[43]} times=$times")
+            Log.i("InkCropBench", "words=$count errors=$errors fast=$quick/${times.size} ${summary(times)} times=$times")
             assertTrue("Printed word error rate exceeds 5%", errors <= count / 20)
             assertTrue("Fast path unavailable", quick >= times.size / 2)
         }
         inspect?.close()
+    }
+
+    @Test fun academicPassagesInCompressedImagePdfs() {
+        // Separate from the training script, the demo PDF and the short latency fixtures. The
+        // same sentences are rasterized at three sizes, including low-contrast JPEG pages.
+        val examples = listOf(
+            "We independently verified each confidence interval.",
+            "Coastal erosion accelerated after the storm.",
+            "A sparse matrix contains mostly zero entries.",
+            "Each candidate receives a normalized score.",
+            "The baseline comprises 64 distinct categories.",
+            "Quantum fluctuations alter the observed spectrum.",
+            "Figure 3 summarizes the validation procedure.",
+            "The sample included 724 handwritten responses.",
+            "We estimated a precision of 92.8 percent.",
+            "Spatial resolution depends on wavelength.",
+            "Measurements were averaged over five minutes.",
+            "The parameters remained fixed across experiments.",
+            "Linear interpolation introduces numerical error.",
+            "A reviewer reproduced the original calculation.",
+            "Translation quality improved for rare terminology.",
+            "The loss decreases with increasing batch size.",
+            "This comparison excludes incomplete records.",
+            "Time series analysis reveals seasonal effects.",
+            "We calibrated the instrument before each trial.",
+            "An additional 12 observations were excluded.",
+            "The minimum threshold was chosen empirically.",
+            "We tested both ResNet50 and EfficientNet models.",
+            "Shorter sentences reduce the decoding latency.",
+            "The estimated standard deviation was 0.037."
+        )
+        fun tokens(text: String) = Regex("[a-z0-9]+").findAll(text.lowercase()).map { it.value }.toList()
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val inspect = if (InstrumentationRegistry.getArguments().getString("inspectWords") == "true")
+            WordRecognizer(app) else null
+        val times = mutableListOf<Long>()
+        var errors = 0
+        var total = 0
+        var exact = 0
+        var fast = 0
+        LocalScreenOcr(app).use { model ->
+            model.prepare()
+            for ((variant, size) in listOf(17, 23, 35).withIndex()) {
+                for ((n, phrase) in examples.withIndex()) {
+                    val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                        textSize = size.toFloat()
+                        typeface = if ((n + variant) % 2 == 0) Typeface.SERIF else Typeface.SANS_SERIF
+                        color = if (variant == 0) Color.rgb(64, 62, 60) else Color.rgb(32, 31, 35)
+                    }
+                    val raw = Bitmap.createBitmap(28 + ink.measureText(phrase).roundToInt(), size * 2, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(raw)
+                    canvas.drawColor(Color.rgb(246, 243, 233))
+                    canvas.drawText(phrase, 12.75f, size * 1.28f, ink)
+                    val data = java.io.ByteArrayOutputStream().also {
+                        raw.compress(Bitmap.CompressFormat.JPEG, 78 + variant * 5, it)
+                    }.toByteArray()
+                    raw.recycle()
+                    val bitmap = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size)
+                    val area = ScanArea(100, 200, 100 + bitmap.width, 200 + bitmap.height)
+                    val result = try {
+                        val r = model.recognize(bitmap, area)
+                        if (inspect != null) {
+                            val guesses = inspect.recognize(bitmap, Rect(0, 0, bitmap.width, bitmap.height))
+                            Log.i("InkJpegDebug", "size=$size n=$n " + guesses.joinToString(" ") { g ->
+                                val w = g.word
+                                "${w.text}@${w.left}-${w.right}/${w.height}:${(g.confidence*100).toInt()},${(g.mean*100).toInt()}"
+                            })
+                        }
+                        r
+                    } finally { bitmap.recycle() }
+                    val observed = result.words.joinToString(" ") { it.text }
+                    val expected = tokens(phrase)
+                    val wrong = editDistance(expected, tokens(observed))
+                    if (observed != phrase || !result.fast) Log.i("InkJpegBench",
+                        "size=$size n=$n errors=$wrong fast=${result.fast} ms=${result.ms} text=$observed")
+                    if (observed == phrase) exact++
+                    if (result.fast) fast++
+                    assertTrue(result.words.all { area.covers(it) })
+                    total += expected.size
+                    errors += wrong
+                    times.add(result.ms)
+                }
+            }
+        }
+        inspect?.close()
+        times.sort()
+        Log.i("InkJpegBench", "words=$total errors=$errors fast=$fast/${times.size} exact=$exact ${summary(times)}")
+        assertTrue("JPEG word error rate exceeds 5% ($errors/$total)", errors * 20 <= total)
+        assertTrue("Fewer than 90% of compressed sentences match exactly ($exact/${times.size})",
+            exact * 10 >= times.size * 9)
+        assertTrue("Fast path covered fewer than 80% of JPEG crops ($fast/${times.size})",
+            fast * 5 >= times.size * 4)
     }
 
     @Test fun renderedPaperCropsAgainstKnownPageText() {
@@ -221,7 +319,7 @@ class EnglishOcrInstrumentedTest {
             inspect?.close()
             timings.sort()
             assertTrue(count > 200)
-            Log.i("InkPaperBench", "words=$count errors=$errors fast=$quick/${timings.size} median=${timings[timings.size/2]} p90=${timings[(timings.size*9-1)/10]} times=$timings")
+            Log.i("InkPaperBench", "words=$count errors=$errors fast=$quick/${timings.size} ${summary(timings)} times=$timings")
             assertTrue("Error rate on rendered paper exceeds 5%", errors <= count / 20)
         } finally {
             PdfEngine.closeDoc(doc)

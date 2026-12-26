@@ -24,7 +24,7 @@
 
 ```powershell
 adb shell am instrument -w -e class com.guzifeng.oppowrite.EnglishOcrInstrumentedTest com.guzifeng.oppowrite.test/androidx.test.runner.AndroidJUnitRunner
-adb logcat -d -s InkCropBench:I InkPaperBench:I InkOcrBench:I InkWordBench:I
+adb logcat -d -s InkJpegBench:I InkCropBench:I InkPaperBench:I InkOcrBench:I InkWordBench:I
 ```
 
 实际窗口测试 `AreaScanInstrumentedTest` 需要专用设备、已授权悬浮窗、没有百炼密钥、系统首次全屏提示已关闭。运行时给测试器加 `-e scanOverlay true`。若 Android 因启动测试重启进程而断开无障碍服务，在测试启动后的 20 秒内从系统设置重新连接该服务。测试会导入一张合成的纯图片 PDF，并校验正反向手写笔拖动、词块、单词、跨行、位置、缩放和无密钥提示。只有测试器显式指定 `-e scanScreenshots true` 时才额外保存这张合成页面的验证截图到测试应用缓存。
@@ -35,7 +35,12 @@ adb logcat -d -s InkCropBench:I InkPaperBench:I InkOcrBench:I InkWordBench:I
 
 | 输入样本 | 选区 | 归一化词级编辑错误 | 小模型直接完成 | 中位数 | P90 | 最慢 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 18 至 42 像素英文，三种字体、深浅背景、一两行 | 48 | 0 / 444 | 46 | 6 ms | 40 ms | 431 ms |
-| 演示论文首页按 1190 和 1600 像素宽渲染后裁剪 | 36 | 0 / 448 | 35 | 7 ms | 11 ms | 169 ms |
+| 18 至 42 像素英文，三种字体、深浅背景、一两行 | 48 | 0 / 444 | 46 | 8.5 ms | 16 ms | 465 ms |
+| 24 个句子分别用 17、23、35 像素字号和 JPEG 压缩渲染 | 72 | 0 / 444 | 72 | 5 ms | 7 ms | 13 ms |
+| 演示论文首页按 1190 和 1600 像素宽渲染后裁剪 | 36 | 0 / 448 | 36 | 9 ms | 12 ms | 15 ms |
 
-第一组统计英文字母和数字组成的词，第二组只统计英文词，均忽略大小写和标点。测试使用同一批内容的多种渲染，结果仅描述这些样本。另有一项大小写敏感的手写笔端到端测试，正向截图与识别为 64 ms 和 37 ms，反向为 24 ms 和 19 ms。该测试校验实际送入翻译流程的文本，没有向在线服务发请求。大图、低置信度复核和冷启动可能超过 50 ms。骁龙 8 至尊版的实际时间需要在对应真机上单独测量。
+这 156 个选区中，154 个的识别时间低于 50 ms，另外两个经本地复核分别耗时 272 ms 和 465 ms。前两组统计英文字母和数字组成的词，第三组只统计英文词，均忽略大小写和标点。第二组另做整句比较，72 个选区的大小写和标点也全部匹配。这些样本用于调整分词和验证回归，同一内容有多种渲染。结果不代表任意论文的识别率。
+
+单独测量通用复核模型时，两行样本的耗时中位数为 186 ms，18 行样本为 1477.5 ms。因此建议框选需要的几行，避免整页扫描。
+
+在同一构建的手写笔端到端测试中，正向框选时截图用了 75 ms，识别用了 25 ms。反向框选时截图用了 27 ms，识别用了 13 ms。该测试校验实际送入翻译流程的文本，没有向在线服务发请求。大图、低置信度复核和冷启动可能超过 50 ms。骁龙 8 至尊版的实际时间需要在对应真机上单独测量。
