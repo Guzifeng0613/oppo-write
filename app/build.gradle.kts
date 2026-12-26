@@ -12,8 +12,8 @@ android {
         applicationId = "com.guzifeng.oppowrite"
         minSdk = 29
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.2.1"
+        versionCode = 14
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
     }
@@ -58,4 +58,34 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("org.json:json:20231013")
+}
+
+// PDFBox loads its glyph lists from the classpath in JVM tests. Use the same
+// assets as the app so a clean checkout can run the PDF selection tests.
+androidComponents {
+    onVariants { variant ->
+        val assets = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.ASSETS)
+        variant.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.configureTestTask { task ->
+            task.classpath += files(assets)
+        }
+    }
+}
+
+// Optional host suite for the native Android 17 reader. No test renderer ships in the APK.
+if (providers.gradleProperty("readerTests").isPresent) {
+    android.sourceSets.getByName("test").java.srcDir("src/readerTest/java")
+    android.testOptions.unitTests.isIncludeAndroidResources = true
+    dependencies { testImplementation("org.robolectric:robolectric:4.18.1") }
+    val testJava = providers.gradleProperty("readerTestJava").orNull
+    val offlineSdk = providers.gradleProperty("readerSdkDir").orNull
+    tasks.withType<Test>().configureEach {
+        maxHeapSize = "520m"
+        jvmArgs("-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC")
+        testJava?.let { executable = it }
+        offlineSdk?.let {
+            systemProperty("robolectric.dependency.dir", it)
+            systemProperty("robolectric.offline", "true")
+        }
+        testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+    }
 }

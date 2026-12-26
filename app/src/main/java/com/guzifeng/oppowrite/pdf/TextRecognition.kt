@@ -23,6 +23,59 @@ data class PureMatchResult(
 )
 
 object StrokeTextCore {
+    /** Immutable page geometry reused during an entire drag, including the final UP. */
+    class PageLayout(val boxes: List<PtBox>) {
+        val cellSize = 24f
+        val grid = HashMap<Long, MutableList<Int>>()
+        val rowBandIndices = ArrayList<MutableList<Int>>()
+        val bandMeanY = ArrayList<Float>()
+        val bandAvgH = ArrayList<Float>()
+        val splitX = detectColumnSplitX(boxes)
+        init {
+            for (i in boxes.indices) {
+                val b = boxes[i]
+                // 把字符框覆盖到的所有格子都放入索引（大框跨格也不漏）
+                if (!b.left.isFinite() || !b.top.isFinite() || !b.right.isFinite() || !b.bottom.isFinite() ||
+                    b.right - b.left > 10000f || b.bottom - b.top > 10000f) continue
+                val gx0 = kotlin.math.floor(b.left / cellSize).toInt()
+                val gx1 = kotlin.math.floor(b.right / cellSize).toInt()
+                val gy0 = kotlin.math.floor(b.top / cellSize).toInt()
+                val gy1 = kotlin.math.floor(b.bottom / cellSize).toInt()
+                for (gx in gx0..gx1) {
+                    for (gy in gy0..gy1) {
+                        val key = (gx.toLong() shl 32) xor (gy.toLong() and 0xffffffffL)
+                        grid.getOrPut(key) { ArrayList() }.add(i)
+                    }
+                }
+            }
+
+            val sortedByPos = boxes.indices.sortedWith(compareBy({ boxes[it].centerY }, { boxes[it].left }, { it }))
+            for (idx in sortedByPos) {
+                val b = boxes[idx]
+                if (b.height <= 0.05f) continue
+                val cy = b.centerY
+                var target = -1
+                for (rIdx in rowBandIndices.indices.reversed()) {
+                    if (splitX != null && (boxes[rowBandIndices[rIdx].first()].centerX < splitX) != (b.centerX < splitX)) continue
+                    val tol = maxOf(bandAvgH[rIdx] * 0.65f, b.height * 0.65f, 4.5f)
+                    if (kotlin.math.abs(cy - bandMeanY[rIdx]) <= tol) { target = rIdx; break }
+                    if (cy - bandMeanY[rIdx] > tol + 12f) break
+                }
+                if (target >= 0) {
+                    val band = rowBandIndices[target]
+                    band.add(idx)
+                    val n = band.size
+                    bandMeanY[target] = (bandMeanY[target] * (n - 1) + cy) / n
+                    bandAvgH[target] = (bandAvgH[target] * (n - 1) + b.height) / n
+                } else {
+                    rowBandIndices.add(mutableListOf(idx))
+                    bandMeanY.add(cy)
+                    bandAvgH.add(b.height)
+                }
+            }
+        }
+    }
+
     /**
      * 纯数值笔画覆盖识别核心（空间网格哈希加速）：
      * 1. 把每个字符框按中心点所在网格 + 邻接格子建立空间索引；
@@ -38,23 +91,13 @@ object StrokeTextCore {
     ): PureMatchResult? {
         if (boxes.isEmpty() || strokePoints.size < 2) return null
 
-        val cellSize = 24f
-        val grid = HashMap<Long, MutableList<Int>>()
-        for (i in boxes.indices) {
-            val b = boxes[i]
-            // 把字符框覆盖到的所有格子都放入索引（大框跨格也不漏）
-            val gx0 = kotlin.math.floor(b.left / cellSize).toInt()
-            val gx1 = kotlin.math.floor(b.right / cellSize).toInt()
-            val gy0 = kotlin.math.floor(b.top / cellSize).toInt()
-            val gy1 = kotlin.math.floor(b.bottom / cellSize).toInt()
-            for (gx in gx0..gx1) {
-                for (gy in gy0..gy1) {
-                    val key = (gx.toLong() shl 32) xor (gy.toLong() and 0xffffffffL)
-                    grid.getOrPut(key) { ArrayList() }.add(i)
-                }
-            }
-        }
+        return recognizePrepared(PageLayout(boxes), strokePoints, brushWidthPt)
+    }
 
+    internal fun recognizePrepared(layout: PageLayout, strokePoints: List<FloatArray>, brushWidthPt: Float): PureMatchResult? {
+        val boxes = layout.boxes
+        val cellSize = layout.cellSize
+        val grid = layout.grid
         val halfBrush = (brushWidthPt * 0.5f).coerceAtLeast(3f)
         val candidateSet = HashSet<Int>()
         for (seg in 0 until strokePoints.size - 1) {
@@ -105,32 +148,10 @@ object StrokeTextCore {
         // 行内吸附的意义：手写荧光笔划横线时笔尖天然会有几毫米抖动，若只按“中心点离笔迹垂距”判定，
         // 一行字会被切成好几个断簇、漏掉中间字。这里先按笔迹直接命中的字符确定每一行的横向覆盖范围 [minX, maxX]，
         // 再把该行中横向落在覆盖范围内的字连续纳入，保证划过的一行完整不断字。
-        val rowBandIndices = ArrayList<MutableList<Int>>()
-        val bandMeanY = ArrayList<Float>()
-        val bandAvgH = ArrayList<Float>()
-        val sortedByPos = boxes.indices.sortedWith(compareBy({ boxes[it].centerY }, { boxes[it].left }, { it }))
-        for (idx in sortedByPos) {
-            val b = boxes[idx]
-            if (b.height <= 0.05f) continue
-            val cy = b.centerY
-            var target = -1
-            for (rIdx in rowBandIndices.indices.reversed()) {
-                val tol = maxOf(bandAvgH[rIdx] * 0.65f, b.height * 0.65f, 4.5f)
-                if (kotlin.math.abs(cy - bandMeanY[rIdx]) <= tol) { target = rIdx; break }
-                if (cy - bandMeanY[rIdx] > tol + 12f) break
-            }
-            if (target >= 0) {
-                val band = rowBandIndices[target]
-                band.add(idx)
-                val n = band.size
-                bandMeanY[target] = (bandMeanY[target] * (n - 1) + cy) / n
-                bandAvgH[target] = (bandAvgH[target] * (n - 1) + b.height) / n
-            } else {
-                rowBandIndices.add(mutableListOf(idx))
-                bandMeanY.add(cy)
-                bandAvgH.add(b.height)
-            }
-        }
+        val rowBandIndices = layout.rowBandIndices
+        val bandMeanY = layout.bandMeanY
+        val bandAvgH = layout.bandAvgH
+        val splitX = layout.splitX
 
         // 每个视觉行：收集该行内被笔迹直接命中的字符，并扩展为该行笔迹横向覆盖跨度内的连续字序列
         data class RowSpan(
@@ -141,7 +162,8 @@ object StrokeTextCore {
             val centerY: Float,
             val selectedIndices: Set<Int>,
             val minHitX: Float,
-            val maxHitX: Float
+            val maxHitX: Float,
+            val pathLenInBand: Float = 0f
         )
 
         val rowSpans = ArrayList<RowSpan>()
@@ -154,26 +176,38 @@ object StrokeTextCore {
             // 笔迹在该行 Y 带内的横向覆盖范围（以笔尖位置为主，给极小笔头余量，避免把起点左边未划到的邻字吸进来）
             var strokeMinX = Float.MAX_VALUE
             var strokeMaxX = -Float.MAX_VALUE
-            val yBand = bandH * 0.8f + halfBrush
-            for (p in strokePoints) {
-                if (kotlin.math.abs(p[1] - bandMean) <= yBand) {
-                    strokeMinX = min(strokeMinX, p[0] - halfBrush * 0.12f)
-                    strokeMaxX = max(strokeMaxX, p[0] + halfBrush * 0.12f)
-                }
-            }
+            val yBand = (bandH * 0.52f + halfBrush * 0.5f).coerceAtLeast(4f)
+            val yTop = bandMean - yBand
+            val yBot = bandMean + yBand
             for (seg in 0 until strokePoints.size - 1) {
                 val ax = strokePoints[seg][0]; val ay = strokePoints[seg][1]
                 val bx = strokePoints[seg + 1][0]; val by = strokePoints[seg + 1][1]
-                if (max(ay, by) >= bandMean - yBand && min(ay, by) <= bandMean + yBand) {
-                    for (s in 0..16) {
-                        val f = s / 16f
-                        val tx = ax + (bx - ax) * f
-                        val ty = ay + (by - ay) * f
-                        if (kotlin.math.abs(ty - bandMean) <= yBand) {
-                            strokeMinX = min(strokeMinX, tx - halfBrush * 0.12f)
-                            strokeMaxX = max(strokeMaxX, tx + halfBrush * 0.12f)
-                        }
-                    }
+                val segMinY = min(ay, by); val segMaxY = max(ay, by)
+                if (segMaxY < yTop || segMinY > yBot) continue
+                // 换行折返的斜向回勾线若从本行带上方贯穿到下方（起终点均不在本行带内），它只是路过连接段，
+                // 绝不能用它的横向跨度撑大本行选区（否则回勾一下整行没划的字都被误选）
+                if (kotlin.math.abs(by - ay) > bandH * 1.5f && segMinY < yTop && segMaxY > yBot) continue
+                // 裁剪线段到水平带 [yTop, yBot] 内，取交叠段两端的精确 X 坐标
+                val dx = bx - ax; val dy = by - ay
+                val t0 = if (kotlin.math.abs(dy) < 1e-5f) 0f else ((yTop - ay) / dy).coerceIn(0f, 1f)
+                val t1 = if (kotlin.math.abs(dy) < 1e-5f) 1f else ((yBot - ay) / dy).coerceIn(0f, 1f)
+                val startT = minOf(t0, t1); val endT = maxOf(t0, t1)
+                val xA = ax + dx * startT
+                val xB = ax + dx * endT
+                strokeMinX = min(strokeMinX, min(xA, xB) - halfBrush * 0.12f)
+                strokeMaxX = max(strokeMaxX, max(xA, xB) + halfBrush * 0.12f)
+            }
+            var pathLenInBand = 0f
+            for (seg in 0 until strokePoints.size - 1) {
+                val ax = strokePoints[seg][0]; val ay = strokePoints[seg][1]
+                val bx = strokePoints[seg + 1][0]; val by = strokePoints[seg + 1][1]
+                val dx = bx - ax; val dy = by - ay
+                if (kotlin.math.abs(dy) < 1e-5f) {
+                    if (ay >= yTop && ay <= yBot) pathLenInBand += kotlin.math.abs(dx)
+                } else {
+                    val tA = ((yTop - ay) / dy).coerceIn(0f, 1f)
+                    val tB = ((yBot - ay) / dy).coerceIn(0f, 1f)
+                    pathLenInBand += kotlin.math.abs(tB - tA) * kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
                 }
             }
             val hitMinX = bandHits.minOf { boxes[it].centerX }
@@ -184,7 +218,7 @@ object StrokeTextCore {
 
             // 收集视觉横向覆盖范围内、且属于本视觉行 Y 带的全部字符中心（含窄字母 a、括号、下标，绝不跳字）
             val selected = LinkedHashSet<Int>()
-            for (ci in boxes.indices) {
+            for (ci in bandChars) {
                 val b = boxes[ci]
                 val cx = b.centerX
                 if (b.height > 0.05f &&
@@ -206,45 +240,52 @@ object StrokeTextCore {
                     centerY = bandMean,
                     selectedIndices = selected,
                     minHitX = loBound,
-                    maxHitX = hiBound
+                    maxHitX = hiBound,
+                    pathLenInBand = pathLenInBand
                 )
             )
         }
         if (rowSpans.isEmpty()) return null
-        rowSpans.sortBy { it.centerY }
-
-        // —— 第二步：合并「同一选区」的相邻行 ——
-        val groups = ArrayList<MutableList<RowSpan>>()
-        var curGroup = mutableListOf(rowSpans[0])
-        for (i in 1 until rowSpans.size) {
-            val prev = rowSpans[i - 1]
-            val cur = rowSpans[i]
-            val dy = cur.centerY - prev.centerY
-            val lineH = (bandAvgH[prev.bandIdx] + bandAvgH[cur.bandIdx]) * 0.5f
-            val indexGap = cur.from - prev.toExclusive
-            val sameColumnFlow = indexGap <= 600
-            if (dy <= lineH * 2.2f && sameColumnFlow) {
-                curGroup.add(cur)
-            } else {
-                groups.add(curGroup)
-                curGroup = mutableListOf(cur)
-            }
+        // 检测页面分栏中缝（双栏 PDF）：使「左栏末行 -> 右栏首行」按先左栏后右栏的阅读顺序排列
+        val spanCol: Map<Int, Int> = rowSpans.associate { sp ->
+            val cx = boxes[sp.selectedIndices.first()].centerX
+            sp.bandIdx to (if (splitX != null && cx > splitX) 1 else 0)
         }
-        groups.add(curGroup)
+        val orderedSpans = rowSpans.sortedWith(compareBy({ spanCol[it.bandIdx] ?: 0 }, { it.centerY }))
 
-        val bestGroup = groups.maxWithOrNull(compareBy({ g -> g.sumOf { it.directCount } }, { g -> g.size })) ?: return null
-        // 合并组内所有行的视觉选中下标；同时把 [minFrom, maxTo) 下标区间内视觉上也落在被划行的字符一并补齐
+        // —— 第二步：保留笔画实际划过的所有连续相邻行（修复旧版只取 bestGroup 导致跨行后半段被丢弃的 bug）——
+        // 行内横向跨度已按各自行带精确求交，斜跨多行也不会把未划区域拉通；过滤掉距离主线很远且命中极少的孤立噪点行。
+        val sortedSpans = orderedSpans
+        val anchorHits = sortedSpans.maxOf { it.directCount }
+        val keptSpans = ArrayList<RowSpan>()
+        for (sp in sortedSpans) {
+            val isIsolatedNoise = sp.selectedIndices.size < 3 && sp.directCount <= maxOf(1, (anchorHits * 0.12f).toInt()) &&
+                sortedSpans.any { other -> other !== sp && kotlin.math.abs(other.centerY - sp.centerY) > bandAvgH[sp.bandIdx] * 4.5f }
+            // 斜向跨行/跨栏连线中途擦过无关行：若该行的带内笔迹停留长度很短（< 3.2 倍字高）且非整页首尾起止行，视为路过噪点剔除
+            val isPassThrough = sp.pathLenInBand < bandAvgH[sp.bandIdx] * 3.2f && sp.directCount < 6 &&
+                sortedSpans.size >= 2 && sp.bandIdx != sortedSpans.first().bandIdx && sp.bandIdx != sortedSpans.last().bandIdx
+            // 阅读流换行校准：只要本行被同栏两条主划动行上下夹在中间，就属于用户跨行阅读的必经中间行，必须整行保留，
+            // 绝不能因为斜向跨行时笔迹在该行停留距离短就把中间行删掉导致荧光断行
+            val colList = sortedSpans.filter { (spanCol[it.bandIdx] ?: 0) == (spanCol[sp.bandIdx] ?: 0) }
+            val strongMin = maxOf(3, (anchorHits * 0.3f).toInt())
+            val hasStrongAbove = colList.any { it.centerY < sp.centerY - bandAvgH[sp.bandIdx] * 0.6f && it.directCount >= strongMin }
+            val hasStrongBelow = colList.any { it.centerY > sp.centerY + bandAvgH[sp.bandIdx] * 0.6f && it.directCount >= strongMin }
+            val betweenMainLines = hasStrongAbove && hasStrongBelow
+            if (!isIsolatedNoise && (!isPassThrough || betweenMainLines)) keptSpans.add(sp)
+        }
+        if (keptSpans.isEmpty()) return null
+
         val allSelected = java.util.TreeSet<Int>()
-        for (sp in bestGroup) allSelected.addAll(sp.selectedIndices)
+        for (sp in keptSpans) allSelected.addAll(sp.selectedIndices)
         val rawFrom = allSelected.first()
         val rawToEx = allSelected.last() + 1
         if (rawFrom < 0 || rawToEx <= rawFrom) return null
         val from = rawFrom
         val to = rawToEx
 
-        // 每个视觉行生成一条连续包络矩形：覆盖该行全部选中字符，中间窄字母绝不挖洞断开
+        // 按视觉行（从上到下）每行生成 1 条连续包络矩形（保持 lineRects 数量为视觉行数，行间桥接由绘制层无缝连接）
         val rowGroups = LinkedHashMap<Int, MutableList<Int>>()
-        for (sp in bestGroup.sortedBy { it.centerY }) {
+        for (sp in keptSpans) {
             val list = rowGroups.getOrPut(sp.bandIdx) { ArrayList() }
             for (idx in sp.selectedIndices) if (!list.contains(idx)) list.add(idx)
         }
@@ -261,11 +302,12 @@ object StrokeTextCore {
         return PureMatchResult(from, to, lineRects, ArrayList(allSelected))
     }
 
-    private fun scoreCluster(range: IntRange, boxes: List<PtBox>, directSet: Set<Int>, strokePoints: List<FloatArray>, halfBrush: Float): Int {
-        var hits = 0
-        for (i in range) if (directSet.contains(i)) hits++
-        return hits * 100 + range.count()
-    }
+
+    /**
+     * 纯数值分栏中缝检测：若页面水平中部存在贯穿多条视觉行的少字窄缝，返回中缝 X 坐标；否则返回 null（单栏）。
+     */
+    fun detectColumnSplitX(boxes: List<PtBox>): Float? =
+        ReadingFlowCore.detectSeam(boxes, { it.left }, { it.right }, { it.centerY })
 
     /** 将 [from, to) 字符按视觉行合并矩形，并裁剪到用户笔画实际划过的水平范围，防止整行溢出。 */
     fun mergeLineRectsPt(boxes: List<PtBox>, from: Int, to: Int, strokePoints: List<FloatArray>, halfBrush: Float): List<FloatArray> {
@@ -384,31 +426,24 @@ object StrokeTextCore {
 
 object StrokeTextRecognizer {
     /** 把同一笔迹识别为选区：高亮矩形直接使用视觉行连续包络（同行内不漏窄字母 a），引用文字同步补齐乱序流中漏在区间外的选中字。 */
-    fun recognizeBlock(pageText: PageTextModel, strokePointsPt: List<PointF>, strokeWidthPt: Float): MatchBlock? {
+    fun prepare(pageText: PageTextModel) = StrokeTextCore.PageLayout(
+        pageText.chars.map { PtBox(it.left, it.top, it.right, it.bottom) }
+    )
+
+    fun recognizeBlock(pageText: PageTextModel, strokePointsPt: List<PointF>, strokeWidthPt: Float,
+                       layout: StrokeTextCore.PageLayout = prepare(pageText)): MatchBlock? {
         if (strokePointsPt.size < 2 || pageText.chars.isEmpty()) return null
-        val boxes = pageText.chars.map { PtBox(it.left, it.top, it.right, it.bottom) }
         val pts = strokePointsPt.map { floatArrayOf(it.x, it.y) }
-        val core = StrokeTextCore.recognizeCore(boxes, pts, strokeWidthPt) ?: return null
+        val core = StrokeTextCore.recognizePrepared(layout, pts, strokeWidthPt) ?: return null
         val (s, e) = StrokeTextCore.trimWhitespaceRange(pageText.text, core.fromIndex, core.toIndexExclusive)
         if (s >= e) return null
 
-        val rangeText = pageText.textOfRange(s, e)
-        val outsideIndices = core.orderedIndices.filter { it < s || it >= e }.distinct().sorted()
-        val quoted: String = if (outsideIndices.isEmpty()) {
-            rangeText
+        // 按视觉行阅读顺序组织选中文字并做自动换行拼接（英文断词去连字符、拉丁词间补空格、中文无缝衔接）
+        val visualLines = ReadingFlowCore.buildVisualLinesText(pageText.chars, core.orderedIndices, s, e, layout.splitX)
+        val quoted: String = if (visualLines.isNotEmpty()) {
+            ReadingFlowCore.joinWrappedLines(visualLines)
         } else {
-            // 字符流乱序导致部分视觉选中字的下标落在 [s, e) 之外：按视觉行从左到右拼全，保证引用不漏字母
-            val all = core.orderedIndices.filter { it in pageText.chars.indices }.distinct()
-            buildString {
-                val ordered = all.sortedWith(compareBy({ (pageText.chars[it].top + pageText.chars[it].bottom) * 0.5f }, { pageText.chars[it].left }, { it }))
-                var lastCh: Char? = null
-                for (idx in ordered) {
-                    val ch = pageText.chars[idx].ch
-                    if (ch.isWhitespace() && (lastCh == null || lastCh.isWhitespace())) continue
-                    append(ch)
-                    lastCh = ch
-                }
-            }.trim()
+            pageText.textOfRange(s, e)
         }
         if (quoted.isBlank()) return null
 

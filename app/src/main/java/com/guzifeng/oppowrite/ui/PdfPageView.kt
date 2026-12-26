@@ -25,6 +25,8 @@ import com.guzifeng.oppowrite.data.InkStroke
 import com.guzifeng.oppowrite.data.PageTextModel
 import com.guzifeng.oppowrite.data.ToolMode
 import com.guzifeng.oppowrite.pdf.StrokeTextRecognizer
+import com.guzifeng.oppowrite.pdf.ReadingFlowCore
+import com.guzifeng.oppowrite.data.MatchBlock
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -42,9 +44,9 @@ class PdfPageView @JvmOverloads constructor(
 ) : FrameLayout(context, attrs) {
 
     interface Callbacks {
-        /** 荧光划词松手并识别到文字块：尚未入库，由宿主分配 seqNo、入库并弹出选色条。 */
-        fun onHighlightDraftCreated(draft: InkIndex, anchorScreenRect: Rect)
-        /** 点击了已有荧光高亮或其右侧的小笔图标：打开批注小浮窗并同步侧栏。 */
+        /** 荧光划词松手并识别到文字块：保留灰色选区，用户选色后才分配序号并入库。 */
+        fun onHighlightDraftCreated(drafts: List<InkIndex>, anchorScreenRect: Rect)
+        /** 点击了已有荧光高亮或其右侧的小笔图标：打开笔记编辑区并同步侧栏。 */
         fun onHighlightClicked(item: InkIndex, anchorInPageView: RectF)
         /** 翻译模式下划过文字松手：触发本地/API 翻译。 */
         fun onTranslateRequested(pageView: PdfPageView, text: String, anchorInPageView: RectF)
@@ -110,13 +112,30 @@ class PdfPageView @JvmOverloads constructor(
 
     private var highlights: List<InkIndex> = emptyList()
     private var pageText: PageTextModel? = null
+    private var selectionLayout: com.guzifeng.oppowrite.pdf.StrokeTextCore.PageLayout? = null
     private var renderedBitmap: Bitmap? = null
 
     // 划词/划翻译临时状态
     private var tracking: Boolean = false
     private var scrollHandoff: Boolean = false
     private val trackPointsPx = ArrayList<PointF>()
-    private val previewRectsPx = ArrayList<RectF>()
+    var neighborPage: (Int) -> PdfPageView? = { null }
+    private var neighborPreview: PdfPageView? = null
+    private var touchedText = false
+    private var previewScheduled = false
+    private var gesture = 0L
+    private val refreshPreview = Runnable {
+        previewScheduled = false
+        if (tracking && !scrollHandoff) {
+            val fragments = fragments(trackPointsPx)
+            val other = fragments.keys.firstOrNull { it !== this }
+            if (neighborPreview !== other) neighborPreview?.previewSelection(emptyList())
+            neighborPreview = other
+            for ((page, points) in fragments) {
+                page.previewSelection(page.recognize(points)?.rectsPt.orEmpty())
+            }
+        }
+    }
     private var downX = 0f
     private var downY = 0f
     private var lastY = 0f
@@ -159,7 +178,6 @@ class PdfPageView @JvmOverloads constructor(
         clearPreview()
         renderedBitmap = null
         pageImageView.setImageBitmap(null)
-        clearPreview()
     }
 
     init {
@@ -238,21 +256,21 @@ class PdfPageView @JvmOverloads constructor(
     }
 
     fun setPageText(model: PageTextModel) {
+        if (pageText === model) return
+        selectionLayout = null
         pageText = model
+        overlayView.invalidateBridges()
         // 若文本层后加载完成，重绘可能存在的微调用层
         invalidateOverlay()
     }
 
-    /** 当文本层尚未就绪而用户已完成划词时回调宿主异步提取，完成后由宿主调用 [retrySelectionNow] 自动重试。 */
-    var onMissingPageText: ((pageView: PdfPageView, pointsPt: List<PointF>) -> Unit)? = null
-
-    fun retrySelectionNow(pointsPt: List<PointF>) {
-        handleCompletedSelection(pointsPt)
-    }
+    /** The host lazily loads missing text, then retries the same gesture. */
+    var onMissingPageText: ((PdfPageView, () -> Unit) -> Unit)? = null
 
     fun hasPageText(): Boolean = pageText != null
 
     fun setHighlights(list: List<InkIndex>) {
+        overlayView.invalidateBridges()
         highlights = list.filter { it.pageIndex == pageIndex }
         invalidateOverlay()
     }
@@ -276,7 +294,7 @@ class PdfPageView @JvmOverloads constructor(
         overlayView.invalidate()
     }
 
-    /** 计算指定高亮在本页 View 坐标系（px）中的外包矩形，用于定位 NotePopup。 */
+    /** 计算指定高亮在本页 View 坐标系（px）中的外包矩形，用于定位批注。 */
     fun getHighlightRectInView(indexId: String): RectF? {
         val item = highlights.firstOrNull { it.indexId == indexId } ?: return null
         if (item.quads.isEmpty()) return null
@@ -299,8 +317,17 @@ class PdfPageView @JvmOverloads constructor(
         tracking = false
         scrollHandoff = false
         palmBlocked = false
+        gesture++
+        pendingClickIndex = null
         trackPointsPx.clear()
-        previewRectsPx.clear()
+        clearDrag()
+    }
+
+    private fun clearDrag() {
+        removeCallbacks(refreshPreview)
+        previewScheduled = false
+        neighborPreview?.previewSelection(emptyList())
+        neighborPreview = null
         overlayView.setPreviewRects(emptyList())
     }
 
@@ -356,6 +383,8 @@ class PdfPageView @JvmOverloads constructor(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                gesture++
+                touchedText = false
                 downX = event.x
                 downY = event.y
                 lastY = event.y
@@ -368,7 +397,7 @@ class PdfPageView @JvmOverloads constructor(
                 val stylusLike = com.guzifeng.oppowrite.stylus.TouchRoutingPolicy.canTriggerHighlightOrTranslate(tt)
                 fingerTouchOnly = !stylusLike
                 if (fingerTouchOnly) {
-                    // 纯手指：滑动用于浏览论文（不触发荧光划词），轻点已有高亮仍可打开笔记浮窗
+                    // 纯手指：滑动用于浏览论文（不触发荧光划词），轻点已有高亮仍可打开笔记编辑区
                     scrollHandoff = true
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
@@ -382,8 +411,7 @@ class PdfPageView @JvmOverloads constructor(
                 // 多指手势交回父容器做滚动/缩放，取消当前划词预览
                 scrollHandoff = true
                 parent?.requestDisallowInterceptTouchEvent(false)
-                previewRectsPx.clear()
-                overlayView.setPreviewRects(emptyList())
+                clearDrag()
                 return true
             }
 
@@ -400,10 +428,16 @@ class PdfPageView @JvmOverloads constructor(
                     return true
                 }
                 // 垂直浏览手势明显强于横向划词时，把事件转交给外层 ScrollView 滚动论文
-                if (trackPointsPx.size < 5 && abs(dy) > 24f * density && abs(dy) > abs(dx) * 2.2f) {
+                if (!touchedText && trackPointsPx.size < 5) {
+                    val px = downX / currentScalePxPerPt
+                    val py = downY / currentScalePxPerPt
+                    touchedText = pageText?.chars?.any {
+                        px in (it.left - 6)..(it.right + 6) && py in (it.top - 5)..(it.bottom + 5)
+                    } == true
+                }
+                if (!touchedText && trackPointsPx.size < 5 && abs(dy) > 24f * density && abs(dy) > abs(dx) * 2.2f) {
                     scrollHandoff = true
-                    previewRectsPx.clear()
-                    overlayView.setPreviewRects(emptyList())
+                    clearDrag()
                     parent?.requestDisallowInterceptTouchEvent(false)
                     val firstDelta = y - lastY
                     lastY = y
@@ -429,7 +463,10 @@ class PdfPageView @JvmOverloads constructor(
                     pendingClickIndex = null // 移动明显，转为重新划词
                 }
                 // 实时计算淡灰色预览（划过即淡灰提示正在标记）
-                updateLivePreview()
+                if (!previewScheduled) {
+                    previewScheduled = true
+                    postOnAnimation(refreshPreview)
+                }
                 return true
             }
 
@@ -437,14 +474,16 @@ class PdfPageView @JvmOverloads constructor(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val wasTracking = tracking
                 val wasScroll = scrollHandoff
+                if (event.actionMasked == MotionEvent.ACTION_UP && wasTracking && !wasScroll) {
+                    trackPointsPx.add(PointF(event.x, event.y))
+                }
                 val finalPoints = trackPointsPx.map { PointF(it.x, it.y) }
                 val clickCandidate = pendingClickIndex
                 tracking = false
                 pendingClickIndex = null
-                previewRectsPx.clear()
-                overlayView.setPreviewRects(emptyList())
+                clearDrag()
                 val totalDist = hypot(event.x - downX, event.y - downY)
-                // 轻点已有高亮（手写笔或手指）都直接打开笔记浮窗
+                // 轻点已有高亮（手写笔或手指）都直接打开笔记编辑区
                 if (clickCandidate != null && totalDist < 12f * density && event.actionMasked != MotionEvent.ACTION_CANCEL) {
                     val r = getHighlightRectInView(clickCandidate.indexId)
                         ?: RectF(downX, downY, downX + 40f, downY + 24f)
@@ -465,8 +504,7 @@ class PdfPageView @JvmOverloads constructor(
                     return true
                 }
 
-                val ptPoints = finalPoints.map { PointF(it.x / currentScalePxPerPt, it.y / currentScalePxPerPt) }
-                handleCompletedSelection(ptPoints)
+                handleCompletedSelection(fragments(finalPoints))
                 return true
             }
         }
@@ -482,124 +520,79 @@ class PdfPageView @JvmOverloads constructor(
         return null
     }
 
-    /** 划过过程中：实时计算被笔迹覆盖的字符区间并绘制淡灰色预览块。 */
-    private fun updateLivePreview() {
-        val model = pageText
-        if (model == null || trackPointsPx.size == 0) {
-            previewRectsPx.clear()
-            overlayView.setPreviewRects(emptyList())
-            return
-        }
-        val brushRadiusPt = (10f * resources.displayMetrics.density) / currentScalePxPerPt
-        val hit = BooleanArray(model.chars.size)
-        val ptsPt = trackPointsPx.map { PointF(it.x / currentScalePxPerPt, it.y / currentScalePxPerPt) }
-
-        // 以轨迹线段为中心的胶囊距离判定字符是否被划过
-        for (segIdx in 0 until max(1, ptsPt.size - 1)) {
-            val ax = ptsPt[min(segIdx, ptsPt.size - 1)].x
-            val ay = ptsPt[min(segIdx, ptsPt.size - 1)].y
-            val bx = ptsPt[min(segIdx + 1, ptsPt.size - 1)].x
-            val by = ptsPt[min(segIdx + 1, ptsPt.size - 1)].y
-            for (c in model.chars) {
-                val i = c.index
-                if (i < 0 || i >= hit.size || hit[i]) continue
-                val cx = (c.left + c.right) * 0.5f
-                val cy = (c.top + c.bottom) * 0.5f
-                if (pointToSegmentDistance(cx, cy, ax, ay, bx, by) <= brushRadiusPt + (c.bottom - c.top) * 0.35f) {
-                    hit[i] = true
-                }
+    // Map via actual screen origins. The page gap and the margins of narrower pages
+    // are not text, even when the two PDF pages have different widths.
+    private fun fragments(points: List<PointF>): Map<PdfPageView, List<PointF>> {
+        val result = linkedMapOf<PdfPageView, List<PointF>>()
+        fun local(page: PdfPageView, dx: Int, dy: Int): List<PointF> {
+            val scale = page.currentScalePxPerPt
+            return points.mapNotNull { pt ->
+                val x = pt.x + dx
+                val y = pt.y + dy
+                if (x >= 0 && x < page.width && y >= 0 && y < page.height) PointF(x / scale, y / scale) else null
             }
         }
-
-        // 收集命中的字符下标并合并相距 <= 3 个字符的小间隙
-        val indices = (0 until model.chars.size).filter { hit[it] }
-        if (indices.isEmpty()) {
-            overlayView.setPreviewRects(emptyList())
-            return
-        }
-        val mergedRanges = ArrayList<IntRange>()
-        var start = indices.first()
-        var prev = start
-        for (k in 1 until indices.size) {
-            val cur = indices[k]
-            if (cur - prev <= 4) {
-                prev = cur
-            } else {
-                mergedRanges.add(start..prev)
-                start = cur
-                prev = cur
-            }
-        }
-        mergedRanges.add(start..prev)
-
-        val out = ArrayList<RectF>()
-        for (r in mergedRanges) {
-            val quads = model.quadsForRange(r.first, r.last + 1)
-            quads.forEach { q ->
-                out.add(RectF(q.left * currentScalePxPerPt, q.top * currentScalePxPerPt, q.right * currentScalePxPerPt, q.bottom * currentScalePxPerPt))
-            }
-        }
-        previewRectsPx.clear()
-        previewRectsPx.addAll(out)
-        overlayView.setPreviewRects(out)
+        result[this] = local(this, 0, 0)
+        val outside = points.lastOrNull { it.y < 0 || it.y >= height } ?: return result
+        val other = neighborPage(pageIndex + if (outside.y < 0) -1 else 1) ?: return result
+        if (!other.isLaidOut || docHash != other.docHash) return result
+        val src = IntArray(2).also(::getLocationOnScreen)
+        val dst = IntArray(2).also(other::getLocationOnScreen)
+        val target = local(other, src[0] - dst[0], src[1] - dst[1])
+        if (target.size >= 2) result[other] = target
+        return result
     }
 
-    private fun handleCompletedSelection(pointsPt: List<PointF>) {
-        if (pointsPt.size < 2) return
-        if (pageText == null) {
-            val cb = onMissingPageText
-            if (cb != null) cb(this, pointsPt)
-            return
-        }
-        val block = try {
-            StrokeTextRecognizer.recognizeBlock(pageText ?: return, pointsPt, strokeWidthPt = 14f)
-        } catch (_: Exception) {
-            null
-        }
-        if (block == null || block.quotedText.isBlank() || block.rectsPt.isEmpty()) {
-            if (hypot(pointsPt.last().x - pointsPt.first().x, pointsPt.last().y - pointsPt.first().y) > 28f) {
-                Toast.makeText(context, if (toolMode == ToolMode.TRANSLATE) "未划到可翻译的文字，请划过正文文字" else "未识别到划过的文字块，请划过正文文字", Toast.LENGTH_SHORT).show()
+    private fun recognize(points: List<PointF>): MatchBlock? {
+        val model = pageText ?: return null
+        if (points.size < 2) return null
+        return try {
+            val layout = selectionLayout ?: StrokeTextRecognizer.prepare(model).also { selectionLayout = it }
+            StrokeTextRecognizer.recognizeBlock(model, points, strokeWidthPt = 14f, layout = layout)
+        } catch (_: Exception) { null }
+    }
+
+    private fun handleCompletedSelection(parts: Map<PdfPageView, List<PointF>>) {
+        val missing = parts.keys.firstOrNull { !it.hasPageText() && parts.getValue(it).size >= 2 }
+        if (missing != null) {
+            val token = gesture
+            onMissingPageText?.invoke(missing) {
+                if (gesture == token && isAttachedToWindow) handleCompletedSelection(parts)
             }
             return
         }
-
-        if (toolMode == ToolMode.TRANSLATE) {
-            val anchorInView = unionRectPx(block.rectsPt)
-            callbacks?.onTranslateRequested(this@PdfPageView, block.quotedText, anchorInView)
+        val selected = parts.mapNotNull { (page, points) ->
+            page.recognize(points)?.let { page to it }
+        }.sortedBy { it.first.pageIndex }
+        if (selected.isEmpty()) {
+            Toast.makeText(context, "未识别到文字，请划过有文字层的正文", Toast.LENGTH_SHORT).show()
             return
         }
+        val (anchor, block) = selected.first()
+        val rect = anchor.unionRectPx(block.rectsPt)
+        if (toolMode == ToolMode.TRANSLATE) {
+            val text = ReadingFlowCore.joinWrappedLines(selected.map { it.second.quotedText })
+            callbacks?.onTranslateRequested(anchor, text, rect)
+            return
+        }
+        val drafts = selected.map { (page, match) ->
+            InkIndex(
+                docHash = page.docHash, seqNo = 0, pageIndex = page.pageIndex,
+                color = Color.TRANSPARENT, quads = match.rectsPt,
+                charStart = match.fromIndex, charEnd = match.toIndexExclusive,
+                textHash = Integer.toHexString(match.quotedText.hashCode()),
+                quotedText = match.quotedText, prefix = match.prefix, suffix = match.suffix
+            )
+        }
+        val loc = IntArray(2).also(anchor::getLocationOnScreen)
+        rect.offset(loc[0].toFloat(), loc[1].toFloat())
+        callbacks?.onHighlightDraftCreated(drafts, Rect().also(rect::roundOut))
+    }
 
-        // 构造默认黄色荧光草稿：不填任何笔记字段（hasAnyNote() 初始必为 false，因此只显示荧光不显示小笔图标）
-        val model = pageText ?: return
-        val prefix = model.text.take(block.fromIndex.coerceIn(0, model.text.length)).takeLast(24)
-        val suffix = model.text.drop(block.toIndexExclusive.coerceIn(0, model.text.length)).take(24)
-        val draft = InkIndex(
-            docHash = docHash,
-            seqNo = 0, // 由宿主分配正式序号
-            pageIndex = pageIndex,
-            color = 0xFFFFD54F.toInt(),
-            quads = block.rectsPt,
-            charStart = block.fromIndex,
-            charEnd = block.toIndexExclusive,
-            textHash = Integer.toHexString(block.quotedText.hashCode()),
-            quotedText = block.quotedText,
-            prefix = prefix,
-            suffix = suffix
-        )
-        // 立即在本地显示默认黄色荧光（宿主入库后会再同步列表）
-        val withNew = highlights + draft
-        setHighlights(withNew)
-
-        val anchorPx = unionRectPx(block.rectsPt)
-        val loc = IntArray(2)
-        getLocationOnScreen(loc)
-        val screenRect = Rect(
-            (loc[0] + anchorPx.left).toInt(),
-            (loc[1] + anchorPx.top).toInt(),
-            (loc[0] + anchorPx.right).toInt(),
-            (loc[1] + anchorPx.bottom).toInt()
-        )
-        callbacks?.onHighlightDraftCreated(draft, screenRect)
+    /** The selection stays grey until a colour is picked or the palette is dismissed. */
+    fun previewSelection(quads: List<RectF>) {
+        val s = currentScalePxPerPt
+        overlayView.setPreviewRects(quads.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
     }
 
     private fun hitTestHighlightOrBadge(xPx: Float, yPx: Float): InkIndex? {
@@ -632,17 +625,8 @@ class PdfPageView @JvmOverloads constructor(
         )
     }
 
-    private fun pointToSegmentDistance(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
-        val dx = bx - ax
-        val dy = by - ay
-        val lenSq = dx * dx + dy * dy
-        if (lenSq < 1e-6f) return hypot(px - ax, py - ay)
-        val t = ((px - ax) * dx + (py - ay) * dy) / lenSq
-        val tc = t.coerceIn(0f, 1f)
-        return hypot(px - (ax + tc * dx), py - (ay + tc * dy))
-    }
-
     override fun onDetachedFromWindow() {
+        clearPreview()
         flashAnimator?.cancel()
         super.onDetachedFromWindow()
     }
@@ -654,14 +638,12 @@ class PdfPageView @JvmOverloads constructor(
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.rgb(176, 190, 197) // 淡淡的灰色预览 #B0BEC5
-            alpha = 105
+            color = Color.argb(68, 166, 173, 183)
         }
         private val previewStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = Color.rgb(120, 144, 156)
+            color = Color.argb(58, 142, 149, 158)
             strokeWidth = 1f
-            alpha = 110
         }
         // 极淡半透明的小笔角标画笔（无白底圆饼、无阴影、无外环，alpha 仅 76，像 Zotero 角标一样不抢正文）
         private val subtlePenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -670,9 +652,45 @@ class PdfPageView @JvmOverloads constructor(
         }
 
         private var previewList: List<RectF> = emptyList()
+        private val bridges = mutableMapOf<String, Path>()
+        private var previewBridge = Path()
+        private var charBoxes: List<FloatArray>? = null
+        private var columnSplit: Float? = null
+
+        fun invalidateBridges() {
+            bridges.clear()
+            charBoxes = null
+        }
+
+        private fun bridgePath(quads: List<RectF>, unit: Float): Path {
+            val path = Path()
+            if (quads.size < 2) return path
+            val rows = quads.map { floatArrayOf(it.left / unit, it.top / unit, it.right / unit, it.bottom / unit) }
+            val boxes = charBoxes ?: pageText?.chars.orEmpty().map {
+                floatArrayOf(it.left, it.top, it.right, it.bottom, it.index.toFloat())
+            }.also {
+                charBoxes = it
+                columnSplit = ReadingFlowCore.detectSeamXFromFloatBoxes(it)
+            }
+            for (poly in ReadingFlowCore.flowBridgePolysForRowBoxes(rows, boxes, selectionLayout?.splitX ?: columnSplit)) {
+                path.moveTo(poly[0], poly[1])
+                for (i in 2..6 step 2) path.lineTo(poly[i], poly[i + 1])
+                path.close()
+            }
+            return path
+        }
+
+        private fun drawBridge(canvas: Canvas, path: Path, paint: Paint) {
+            if (path.isEmpty) return
+            canvas.save()
+            canvas.scale(currentScalePxPerPt, currentScalePxPerPt)
+            canvas.drawPath(path, paint)
+            canvas.restore()
+        }
 
         fun setPreviewRects(rects: List<RectF>) {
             previewList = rects
+            previewBridge = bridgePath(rects, currentScalePxPerPt)
             invalidate()
         }
 
@@ -694,6 +712,9 @@ class PdfPageView @JvmOverloads constructor(
             for (item in highlights) {
                 fillPaint.color = item.color
                 fillPaint.alpha = if (item.indexId == flashingIndexId) 150 else 96
+                if (item.quads.size > 1) {
+                    drawBridge(canvas, bridges.getOrPut(item.indexId) { bridgePath(item.quads, 1f) }, fillPaint)
+                }
                 for (q in item.quads) {
                     val r = withThickness(RectF(q.left * s, q.top * s, q.right * s, q.bottom * s))
                     if (r.width() > 0.5f && r.height() > 0.5f) {
@@ -702,7 +723,8 @@ class PdfPageView @JvmOverloads constructor(
                 }
             }
 
-            // 2. 划过过程中的淡灰色预览块（提示正在标记，松手后才变默认黄）
+            // 2. 划过过程中的淡灰色预览块（提示正在标记，等待选色或翻译）
+            drawBridge(canvas, previewBridge, previewPaint)
             for (raw in previewList) {
                 val r = withThickness(raw)
                 if (r.width() > 0.5f) {

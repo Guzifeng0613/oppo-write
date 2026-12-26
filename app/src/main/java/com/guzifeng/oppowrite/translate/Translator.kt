@@ -2,6 +2,8 @@ package com.guzifeng.oppowrite.translate
 
 import android.content.Context
 import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.translate.qwenmt.*
+import com.guzifeng.oppowrite.translate.hymt.HyMtPrompt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -514,12 +516,40 @@ class ApiTranslator(private val context: Context) : TranslatorEngine {
     }
 }
 
-/**
- * 本地混元翻译管理（默认全部走腾讯混元 Hy-MT 本地离线模型）：
- * - SQLite 缓存优先，命中秒开（缓存前缀 v2:hymt，与旧词典缓存隔离，并区分目标语言设置）。
- * - 保留 ApiTranslator / ApiSettings / LocalOfflineTranslator 源码不删，供后续接入 API 时使用；当前 API 不启用、不暴露入口。
- */
+/** Translation options and the document are captured before the first suspension. */
 object TranslationManager {
+    suspend fun translateSmart(
+        context: Context,
+        text: String,
+        hint: QwenMtContextStore.PageContextHint,
+        onStatus: ((String) -> Unit)? = null,
+        onPartial: ((String) -> Unit)? = null
+    ): Pair<String, String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return "" to ""
+        if (QwenMtConfig.getEngineMode(context) == TranslationEngineMode.HYMT_LOCAL) {
+            return translateLocal(context, text, onStatus, onPartial, hint)
+        }
+        val model = QwenMtConfig.getModel(context)
+        val label = QwenMtConfig.engineBadgeLabel(model)
+        return withContext(Dispatchers.IO) {
+            val terms = QwenMtContextStore.buildTerms(context, trimmed)
+            val tm = QwenMtContextStore.buildTmList(context, hint.documentId, trimmed)
+            val domains = QwenMtContextStore.buildDomains(context, trimmed, hint)
+            val body = QwenMtRequestBuilder.buildRequestJson(model, trimmed, terms, tm, domains)
+            val cacheKey = "v4:qwenmt:" + shortHash(hint.documentId + "\n" + body)
+            val db = IndexDatabase.get(context)
+            val result = db.getCachedTranslation(cacheKey)?.takeIf { it.isNotBlank() } ?: run {
+                onStatus?.invoke("Qwen-MT 正在连接…")
+                QwenMtTranslator.translateRaw(
+                    QwenMtConfig.DEFAULT_BASE_URL, QwenKey.read(context), model, body, onPartial
+                ).also { db.putCachedTranslation(cacheKey, trimmed, it, label) }
+            }
+            QwenMtContextStore.recordTranslatedPair(context, hint.documentId, trimmed, result)
+            label to result
+        }
+    }
+
     private const val ENGINE_LABEL = "混元本地"
 
     suspend fun translate(
@@ -528,27 +558,43 @@ object TranslationManager {
         mode: TranslateMode = TranslateMode.LOCAL
     ): Pair<String, String> = translateLocal(context, text)
 
-    /**
-     * 走腾讯混元本地模型的翻译接口。
-     * @param onStatus 后台阶段提示（如「正在加载本地模型…」），后台线程回调，UI 需 post 到主线程
-     * @param onPartial 流式部分译文，后台线程回调，UI 需 post 到主线程
-     */
+    private fun shortHash(input: String): String = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        digest.take(16).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }.getOrDefault(input.hashCode().toString())
+
     suspend fun translateLocal(
         context: Context,
         text: String,
         onStatus: ((String) -> Unit)? = null,
-        onPartial: ((String) -> Unit)? = null
+        onPartial: ((String) -> Unit)? = null,
+        hint: QwenMtContextStore.PageContextHint = QwenMtContextStore.PageContextHint()
     ): Pair<String, String> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return (ENGINE_LABEL to "（无文本可翻译）")
         val langTag = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.targetLangCode() ?: "auto"
-        val cacheKey = "v2:hymt:$langTag:$trimmed"
+        val localEnhancement = if (QwenMtConfig.isLocalEnhanceEnabled(context)) {
+            val terms = if (QwenMtConfig.isTermsEnabled(context))
+                QwenMtRequestBuilder.selectTerms(trimmed, QwenMtContextStore.getCustomTerms(context), maxCount = 6)
+            else emptyList()
+            val passage = if (QwenMtConfig.isPaperContextEnabled(context)) {
+                hint.precedingText.ifBlank { HyMtPrompt.firstCompleteSentence(hint.abstractSnippet, 220) }.take(720)
+            } else ""
+            HyMtPrompt.EnhancementInput(terms, passage).takeIf { terms.isNotEmpty() || passage.isNotBlank() }
+        } else null
+        val cacheKey = if (localEnhancement != null) {
+            val fpInput = localEnhancement.terms.joinToString("|") { "${it.first}=${it.second}" } + "#" + localEnhancement.contextText
+            "v4:hymt-enh:$langTag:${shortHash(fpInput)}:$trimmed"
+        } else {
+            "v2:hymt:$langTag:$trimmed"
+        }
 
-        try {
-            IndexDatabase.get(context).getCachedTranslation(cacheKey)?.let { cached ->
-                if (cached.isNotBlank()) return ENGINE_LABEL to cached
-            }
-        } catch (_: Throwable) {}
+        val cachedLocal = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { IndexDatabase.get(context).getCachedTranslation(cacheKey) }.getOrNull()
+        }
+        if (!cachedLocal.isNullOrBlank()) {
+            return ENGINE_LABEL to cachedLocal
+        }
 
         // 订阅引擎阶段状态（LOADING/WARMING/TRANSLATING），同步转发给浮窗提示
         val statusJob = onStatus?.let { cb ->
@@ -569,11 +615,11 @@ object TranslationManager {
         }
 
         try {
-            val result = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.translate(context, trimmed, onPartial).text
+            val result = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.translate(context, trimmed, onPartial, localEnhancement).text
             if (result.isNotBlank()) {
-                try {
-                    IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, ENGINE_LABEL)
-                } catch (_: Throwable) {}
+                withContext(Dispatchers.IO) {
+                    runCatching { IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, ENGINE_LABEL) }
+                }
             }
             return ENGINE_LABEL to result
         } finally {

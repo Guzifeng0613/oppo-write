@@ -1,5 +1,7 @@
 package com.guzifeng.oppowrite.gpu
 
+import com.guzifeng.oppowrite.ui.Glass
+import com.guzifeng.oppowrite.ui.frost
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -48,10 +50,9 @@ class GpuAccelActivity : Activity() {
     private val density: Float get() = resources.displayMetrics.density
     private fun dp(v: Float): Int = (v * density + 0.5f).toInt()
 
-    private val COLOR_PRIMARY = Color.rgb(79, 70, 229)
-    private val COLOR_INK = Color.rgb(15, 23, 42)
-    private val COLOR_MUTED = Color.rgb(100, 116, 139)
-    private val COLOR_BG = Color.rgb(241, 245, 249)
+    private val COLOR_PRIMARY = Glass.blue
+    private val COLOR_INK = Glass.ink
+    private val COLOR_MUTED = Glass.muted
     private val COLOR_BORDER = Color.rgb(226, 232, 240)
     private val COLOR_GREEN = Color.rgb(5, 150, 105)
     private val COLOR_ORANGE = Color.rgb(217, 119, 6)
@@ -94,26 +95,24 @@ class GpuAccelActivity : Activity() {
             }
         }
         uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main + handler)
-        window.statusBarColor = COLOR_PRIMARY
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(COLOR_BG)
         }
         setContentView(root)
+        Glass.behind(this, root)
 
         // 顶部栏
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.WHITE)
             setPadding(dp(10f), dp(8f), dp(12f), dp(8f))
         }
-        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56f)))
+        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)))
 
         topBar.addView(makeBtn("‹ 返回", primary = false) { finish() })
         topBar.addView(TextView(this).apply {
-            text = "⚡ 硬件加速与驱动"
+            text = "硬件加速与驱动"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_INK)
@@ -129,7 +128,7 @@ class GpuAccelActivity : Activity() {
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_INK)
             setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
-            background = rounded(Color.rgb(224, 231, 255), 0f)
+            background = rounded(Glass.soft, 0f)
         }
         root.addView(statusBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
@@ -225,8 +224,7 @@ class GpuAccelActivity : Activity() {
 
     private fun cardColumn(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setBackgroundColor(Color.WHITE)
-        background = rounded(Color.WHITE, 12f, COLOR_BORDER, 1f)
+        frost(20)
         setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
     }
 
@@ -247,7 +245,7 @@ class GpuAccelActivity : Activity() {
         isAllCaps = false
         setTypeface(Typeface.DEFAULT_BOLD)
         setTextColor(if (primary) Color.WHITE else COLOR_PRIMARY)
-        background = rounded(if (primary) COLOR_PRIMARY else Color.rgb(238, 242, 255), 8f)
+        background = rounded(if (primary) COLOR_PRIMARY else Glass.soft, 14f)
         setPadding(dp(12f), 0, dp(12f), 0)
         minHeight = dp(38f)
         minimumHeight = dp(38f)
@@ -564,7 +562,7 @@ class GpuAccelActivity : Activity() {
         statusBanner.text = text
         when (success) {
             null -> { // 进行中：靛蓝底
-                statusBanner.background = rounded(Color.rgb(224, 231, 255), 0f)
+                statusBanner.background = rounded(Glass.soft, 0f)
                 statusBanner.setTextColor(Color.rgb(49, 46, 129))
             }
             true -> { // 成功：绿色底

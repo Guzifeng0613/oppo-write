@@ -1,9 +1,19 @@
-# oppo-write 工程架构与并行开发契约（所有子 agent 必读并严格遵守）
+# oppo-write 工程架构
+
+## 当前阅读流程
+
+`last-main` 的实际操作和截图见 [阅读指南](docs/READER_UI.md)。`ReaderRepository` 统一处理文献库和外部应用打开的文件，`IndexDatabase` 保存分级目录、阅读位置、笔迹和批注。应用将数据库写入放在串行调度器 `WorkThreads.storage` 上，切换文档前先提交待写笔迹。
+
+`PdfPageView` 松笔后只保留临时灰色选区，`ColorBarPopup` 直接呈现五个色点和翻译入口。只有选择颜色才调用 `commitSelection`。再次点高亮或索引卡片时，`ReaderInspector` 挂载 `NoteEditor`，新笔记默认富文本。横屏宽窗口使用停靠侧栏，竖屏和窄窗口使用覆盖式抽屉。
+
+## 早期并行开发记录
+
+以下是项目初版的模块划分与接口约定，其中的默认黄色、独立笔记浮窗和翻译模式描述已由上述流程取代。
 
 ## 目标
 为 OPPO Pad 5 Pro + Pencil 3 Pro（Android 17 / API 37，最低 minSdk 29）开发原生 Android 论文手写批注阅读器 **墨迹论文 InkIndex**（Kotlin 原生 View，无 Compose，无 KSP/Room，包名 `com.guzifeng.oppowrite`）。
 
-## 已拍板的核心交互（不可走样）
+## 初版核心交互
 1. **防误触**：Pencil 主动笔优先；手掌宽（触点宽度 mm >= 阈值，默认 9mm）或 palm 工具类型触摸拒绝并撤回正在画的那一笔（对已落笔未抬起的笔迹发撤回，发 `onPalmRejected` 回调）；笔尖离开屏幕后 1.5s 悬停冷却期内拒绝手指误触落墨。
 2. **双击笔身切笔**：监听 OPPO 系统广播 `com.oplus.ipemanager.action.PENCIL_DOUBLE_CLICK`（已在 `stylus/OppoPencilDoubleTap.kt` 实现好接收器 `OppoDoubleClickReceiver`，勿改），并在 `onKeyDown` 兼容 KeyEvent keyCode 718。**不做任何震动反馈，不引入震动 SDK、不写 AUTH_CODE**。双击默认在 `PEN`（圆珠笔）与 `ERASER`（橡皮）之间切换。
 3. **圆珠笔**：**不要压感，等宽圆珠笔**（平滑二次贝塞尔 + RDP 简化可选）；**三个颜色快速选择**（`InkPadView.penColors` 默认深灰黑/红/蓝），可在工具栏快速切换。

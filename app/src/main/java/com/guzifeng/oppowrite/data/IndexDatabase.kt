@@ -17,7 +17,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
 
     companion object {
         private const val DB_NAME = "oppo_write.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         @Volatile
         private var INSTANCE: IndexDatabase? = null
@@ -48,6 +48,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                 o.put("c", s.color)
                 o.put("w", s.widthPt.toDouble())
                 o.put("n", s.isNormalized)
+                o.put("ar", s.refAspect.toDouble())
                 val pa = JSONArray()
                 s.points.forEach { p -> pa.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble())) }
                 o.put("pts", pa)
@@ -68,7 +69,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                     val p = pa.getJSONArray(j)
                     pts.add(PointF(p.getDouble(0).toFloat(), p.getDouble(1).toFloat()))
                 }
-                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false)))
+                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false), o.optDouble("ar", 0.0).toFloat()))
             }
             return out
         }
@@ -85,7 +86,17 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
         try { db.enableWriteAheadLogging() } catch (_: Throwable) {}
     }
 
+    private fun createFolders(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent INTEGER NOT NULL DEFAULT 0,
+            name TEXT COLLATE NOCASE NOT NULL,
+            UNIQUE(parent, name)
+        )""")
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
+        createFolders(db)
         db.execSQL("""
             CREATE TABLE documents (
                 doc_hash TEXT PRIMARY KEY,
@@ -94,6 +105,9 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                 page_count INTEGER NOT NULL,
                 last_page INTEGER NOT NULL DEFAULT 0,
                 last_scale REAL NOT NULL DEFAULT 1.0,
+                zoom_factor REAL NOT NULL DEFAULT 1.0,
+                offset_pt REAL NOT NULL DEFAULT 0.0,
+                folder_id INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             )
         """.trimIndent())
@@ -142,7 +156,59 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // 首版保留升级空实现
+        if (oldVersion < 2) {
+            createFolders(db)
+            db.execSQL("ALTER TABLE documents ADD COLUMN folder_id INTEGER NOT NULL DEFAULT 0")
+            // v1 stores device pixels per point, which cannot be reused as a zoom ratio.
+            db.execSQL("ALTER TABLE documents ADD COLUMN zoom_factor REAL NOT NULL DEFAULT 1.0")
+            db.execSQL("ALTER TABLE documents ADD COLUMN offset_pt REAL NOT NULL DEFAULT 0.0")
+        }
+    }
+
+    fun folders(): List<Folder> = buildList {
+        readableDatabase.rawQuery("SELECT id, parent, name FROM folders ORDER BY name", null).use { c ->
+            while (c.moveToNext()) add(Folder(c.getLong(0), c.getLong(1), c.getString(2)))
+        }
+    }
+
+    fun changeLibrary(edit: LibraryEdit) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val folders = folders()
+            fun checkParent(id: Long) = require(id == 0L || folders.any { it.id == id }) { "目录已变更" }
+            when (edit) {
+                is LibraryEdit.Name -> {
+                    val name = edit.name.trim()
+                    require(name.isNotEmpty()) { "请输入目录名称" }
+                    checkParent(edit.parent)
+                    require(folders.none { it.id != edit.id && it.parent == edit.parent && it.name.equals(name, true) }) {
+                        "同级目录名称重复"
+                    }
+                    val values = ContentValues().apply { put("name", name) }
+                    if (edit.id == null) {
+                        values.put("parent", edit.parent)
+                        db.insertOrThrow("folders", null, values)
+                    } else {
+                        db.update("folders", values, "id = ?", arrayOf(edit.id.toString()))
+                    }
+                }
+                is LibraryEdit.Move -> {
+                    checkParent(edit.folder)
+                    db.update("documents", ContentValues().apply { put("folder_id", edit.folder) },
+                        "doc_hash = ?", arrayOf(edit.hash))
+                }
+                is LibraryEdit.Delete -> {
+                    val folder = folders.single { it.id == edit.id }
+                    require(folders.none { it.parent == folder.id }) { "请先整理子目录" }
+                    db.execSQL("UPDATE documents SET folder_id = ? WHERE folder_id = ?", arrayOf(folder.parent, folder.id))
+                    db.delete("folders", "id = ?", arrayOf(folder.id.toString()))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun upsertDoc(doc: PdfDocInfo) {
@@ -153,31 +219,36 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
             put("page_count", doc.pageCount)
             put("last_page", doc.lastPage)
             put("last_scale", doc.lastScale)
+            put("zoom_factor", doc.zoomFactor)
+            put("offset_pt", doc.offsetPt)
+            put("folder_id", doc.folderId)
             put("updated_at", doc.updatedAt)
         }
-        writableDatabase.insertWithOnConflict("documents", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("documents", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "写入 documents 失败" }
     }
 
     fun listDocs(): List<PdfDocInfo> {
         val out = ArrayList<PdfDocInfo>()
-        readableDatabase.rawQuery("SELECT doc_hash, title, file_path, page_count, last_page, last_scale, updated_at FROM documents ORDER BY updated_at DESC", null).use { c ->
+        readableDatabase.rawQuery("SELECT doc_hash, title, file_path, page_count, last_page, last_scale, updated_at, zoom_factor, offset_pt, folder_id FROM documents ORDER BY updated_at DESC", null).use { c ->
             while (c.moveToNext()) {
-                out.add(PdfDocInfo(c.getString(0), c.getString(1), c.getString(2), c.getInt(3), c.getInt(4), c.getFloat(5), c.getLong(6)))
+                out.add(PdfDocInfo(c.getString(0), c.getString(1), c.getString(2), c.getInt(3), c.getInt(4), c.getFloat(5), c.getLong(6), c.getFloat(7), c.getFloat(8), c.getLong(9)))
             }
         }
         return out
     }
 
     fun getDoc(docHash: String): PdfDocInfo? {
-        readableDatabase.rawQuery("SELECT doc_hash, title, file_path, page_count, last_page, last_scale, updated_at FROM documents WHERE doc_hash = ?", arrayOf(docHash)).use { c ->
-            return if (c.moveToFirst()) PdfDocInfo(c.getString(0), c.getString(1), c.getString(2), c.getInt(3), c.getInt(4), c.getFloat(5), c.getLong(6)) else null
+        readableDatabase.rawQuery("SELECT doc_hash, title, file_path, page_count, last_page, last_scale, updated_at, zoom_factor, offset_pt, folder_id FROM documents WHERE doc_hash = ?", arrayOf(docHash)).use { c ->
+            return if (c.moveToFirst()) PdfDocInfo(c.getString(0), c.getString(1), c.getString(2), c.getInt(3), c.getInt(4), c.getFloat(5), c.getLong(6), c.getFloat(7), c.getFloat(8), c.getLong(9)) else null
         }
     }
 
-    fun updateDocPosition(docHash: String, lastPage: Int, scale: Float) {
+    fun updateDocPosition(docHash: String, lastPage: Int, scale: Float, zoom: Float, offsetPt: Float) {
         val cv = ContentValues().apply {
             put("last_page", lastPage)
             put("last_scale", scale)
+            put("zoom_factor", zoom)
+            put("offset_pt", offsetPt)
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.update("documents", cv, "doc_hash = ?", arrayOf(docHash))
@@ -199,6 +270,18 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
     fun nextSeqNo(docHash: String): Int {
         readableDatabase.rawQuery("SELECT COALESCE(MAX(seq_no), 0) + 1 FROM ink_index WHERE doc_hash = ?", arrayOf(docHash)).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 1
+        }
+    }
+
+    /** All pages of a selection are saved in a single transaction. */
+    fun upsertSelection(items: List<InkIndex>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            items.forEach(::upsertIndex)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -225,7 +308,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
             put("modified_at", System.currentTimeMillis())
         }
         item.modifiedAt = cv.getAsLong("modified_at") ?: System.currentTimeMillis()
-        writableDatabase.insertWithOnConflict("ink_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("ink_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "写入 ink_index 失败" }
     }
 
     fun deleteIndex(indexId: String) {
@@ -262,6 +345,15 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
         return out.sortedWith(compareBy<InkIndex> { it.pageIndex }.thenBy { it.quads.firstOrNull()?.top ?: 0f }).toMutableList()
     }
 
+    /** Load only annotated pages with one query even for a long paper. */
+    fun getDocumentInk(docHash: String): Map<Int, MutableList<InkStroke>> {
+        val pages = mutableMapOf<Int, MutableList<InkStroke>>()
+        readableDatabase.rawQuery("SELECT page_index, ink_json FROM page_ink WHERE doc_hash = ?", arrayOf(docHash)).use { c ->
+            while (c.moveToNext()) pages[c.getInt(0)] = decodeStrokes(c.getString(1)).toMutableList()
+        }
+        return pages
+    }
+
     fun getPageInk(docHash: String, pageIndex: Int): MutableList<InkStroke> {
         readableDatabase.rawQuery("SELECT ink_json FROM page_ink WHERE doc_hash = ? AND page_index = ?", arrayOf(docHash, pageIndex.toString())).use { c ->
             return if (c.moveToFirst()) decodeStrokes(c.getString(0)).toMutableList() else ArrayList()
@@ -275,7 +367,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
             put("ink_json", encodeStrokes(strokes))
             put("updated_at", System.currentTimeMillis())
         }
-        writableDatabase.insertWithOnConflict("page_ink", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("page_ink", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "写入 page_ink 失败" }
     }
 
     fun getCachedTranslation(key: String): String? {

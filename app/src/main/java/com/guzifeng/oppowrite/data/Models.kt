@@ -125,9 +125,11 @@ data class InkStroke(
     val color: Int,
     val widthPt: Float,
     val points: MutableList<PointF>,
-    val isNormalized: Boolean = false
+    val isNormalized: Boolean = false,
+    /** 归一化笔迹书写时的画布宽高比（w/h）；0f 表示旧数据未记录，用于等比缩放防止拉伸变形 */
+    val refAspect: Float = 0f
 ) {
-    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized)
+    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized, refAspect)
 }
 
 /** 荧光索引（一条划词高亮及其多格式批注）。 */
@@ -152,6 +154,12 @@ data class InkIndex(
     var lastFormat: NoteFormat = NoteFormat.TEXT,
     var modifiedAt: Long = System.currentTimeMillis()
 ) {
+    fun snapshot() = copy(
+        imagePaths = imagePaths.toMutableList(),
+        inkStrokes = inkStrokes.map { it.copyDeep() }.toMutableList(),
+        quads = quads.map { RectF(it) }
+    )
+
     /** 只有写过任意笔记内容才返回 true —— 用于决定是否在高亮旁绘制小笔图标！ */
     fun hasAnyNote(): Boolean {
         return noteText.isNotBlank() ||
@@ -161,9 +169,16 @@ data class InkIndex(
             inkStrokes.isNotEmpty()
     }
 
+    /** Html.toHtml encodes CJK characters as numeric character references. */
+    fun richText(): String {
+        if (noteRichHtml.isBlank()) return ""
+        return android.text.Html.fromHtml(noteRichHtml, android.text.Html.FROM_HTML_MODE_COMPACT)
+            ?.toString()?.trim() ?: noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
+    }
+
     /** 右侧索引栏显示的批注摘要。 */
-    fun notePreview(): String {
-        val stripRich = noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
+    fun notePreview(includeIcon: Boolean = true): String {
+        val stripRich = richText()
         val candidates = listOf(
             lastFormat to when (lastFormat) {
                 NoteFormat.TEXT -> noteText.trim()
@@ -186,7 +201,7 @@ data class InkIndex(
             NoteFormat.IMAGE -> "🖼 "
             NoteFormat.INK -> "✍ "
         }
-        return prefixIcon + best.second.replace(Regex("\\s+"), " ").take(60)
+        return (if (includeIcon) prefixIcon else "") + best.second.replace(Regex("\\s+"), " ").take(60)
     }
 }
 
@@ -198,7 +213,10 @@ data class PdfDocInfo(
     val pageCount: Int,
     var lastPage: Int = 0,
     var lastScale: Float = 1.0f,
-    var updatedAt: Long = System.currentTimeMillis()
+    var updatedAt: Long = System.currentTimeMillis(),
+    val zoomFactor: Float = 1f,
+    val offsetPt: Float = 0f,
+    val folderId: Long = 0
 )
 
 /** 荧光笔覆盖识别出的一个连续文字块。 */
