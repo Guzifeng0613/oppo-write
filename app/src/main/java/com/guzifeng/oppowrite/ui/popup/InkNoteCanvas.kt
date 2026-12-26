@@ -12,6 +12,7 @@ import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import com.guzifeng.oppowrite.data.InkStroke
+import com.guzifeng.oppowrite.ink.InkHistory
 import com.guzifeng.oppowrite.stylus.PalmRejectionGuard
 import com.guzifeng.oppowrite.stylus.TouchRoutingPolicy
 
@@ -103,6 +104,11 @@ class InkNoteCanvas @JvmOverloads constructor(
 
     private val strokes = ArrayList<InkStroke>()
     private val strokePaths = ArrayList<CachedStroke>()
+    private val history = InkHistory()
+    private var eraseStart: List<InkStroke>? = null
+    var onHistoryChanged: (() -> Unit)? = null
+    val canUndo get() = history.canUndo
+    val canRedo get() = history.canRedo
     private val currentPoints = ArrayList<PointF>()
     private val currentPath = Path()
     private var currentColor: Int = penColor
@@ -168,37 +174,47 @@ class InkNoteCanvas @JvmOverloads constructor(
     fun getStrokes(): List<InkStroke> = synchronized(strokes) { strokes.map { it.copyDeep() } }
 
     fun setStrokes(list: List<InkStroke>) {
+        history.reset()
+        replace(list.map { it.copyDeep() })
+    }
+
+    private fun replace(list: List<InkStroke>) {
+        eraseStart = null
+        cancelActiveInternal()
         synchronized(strokes) {
             strokes.clear()
-            strokes.addAll(list.map { it.copyDeep() })
+            strokes.addAll(list)
+            rebuildAllPaths(width.coerceAtLeast(1).toFloat(), height.coerceAtLeast(1).toFloat())
         }
-        cancelActiveInternal()
-        rebuildAllPaths(width.coerceAtLeast(1).toFloat(), height.coerceAtLeast(1).toFloat())
+        onHistoryChanged?.invoke()
         invalidate()
     }
 
     fun undoLast() {
-        synchronized(strokes) {
-            if (strokes.isNotEmpty()) {
-                strokes.removeAt(strokes.size - 1)
-                if (strokePaths.isNotEmpty()) strokePaths.removeAt(strokePaths.size - 1)
-            }
-        }
-        invalidate()
+        if (activePointerId == -1) history.undo()?.let { replace(it.strokes) }
+    }
+
+    fun redoLast() {
+        if (activePointerId == -1) history.redo()?.let { replace(it.strokes) }
     }
 
     fun clear() {
-        synchronized(strokes) {
-            strokes.clear()
-            strokePaths.clear()
-        }
-        cancelActiveInternal()
-        invalidate()
+        if (activePointerId != -1 || strokes.isEmpty()) return
+        history.record(0, strokes, emptyList())
+        replace(emptyList())
     }
 
     fun hasInk(): Boolean = synchronized(strokes) { strokes.isNotEmpty() }
 
     private fun cancelActiveInternal() {
+        eraseStart?.let { before ->
+            synchronized(strokes) {
+                strokes.clear()
+                strokes.addAll(before)
+                rebuildAllPaths(width.coerceAtLeast(1).toFloat(), height.coerceAtLeast(1).toFloat())
+            }
+            eraseStart = null
+        }
         currentPoints.clear()
         currentPath.reset()
         activePointerId = -1
@@ -230,7 +246,6 @@ class InkNoteCanvas @JvmOverloads constructor(
                 if (hit) {
                     strokes.removeAt(i)
                     if (i < strokePaths.size) strokePaths.removeAt(i)
-
                 }
                 i--
             }
@@ -393,6 +408,7 @@ class InkNoteCanvas @JvmOverloads constructor(
         val tool = event.getToolType(pointerIndex)
         activeSequenceEraser = isEraser || tool == MotionEvent.TOOL_TYPE_ERASER
         if (activeSequenceEraser) {
+            eraseStart = strokes.toList()
             eraseAtPx(event.getX(pointerIndex), event.getY(pointerIndex))
             invalidate()
         } else {
@@ -409,7 +425,12 @@ class InkNoteCanvas @JvmOverloads constructor(
 
     private fun finishActiveSequence() {
         if (activePointerId == -1) return
-        if (activeSequenceEraser) cancelActiveInternal() else {
+        if (activeSequenceEraser) {
+            eraseStart?.let { history.record(0, it, strokes) }
+            eraseStart = null
+            cancelActiveInternal()
+            onHistoryChanged?.invoke()
+        } else {
             commitCurrentStroke()
             activePointerId = -1
         }
@@ -429,7 +450,9 @@ class InkNoteCanvas @JvmOverloads constructor(
             synchronized(strokes) {
                 strokes.add(stroke)
                 strokePaths.add(cached)
+                history.record(0, strokes.subList(0, strokes.lastIndex), strokes)
             }
+            onHistoryChanged?.invoke()
         }
         currentPoints.clear()
         currentPath.reset()

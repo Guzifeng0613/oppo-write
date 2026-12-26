@@ -3,8 +3,6 @@ package com.guzifeng.oppowrite.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.text.TextUtils
 import android.view.Gravity
@@ -12,7 +10,6 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
@@ -58,8 +55,7 @@ internal class ReaderInspector(
     val translation = TranslationPane(context, translationCallbacks)
     private val preview = LinearLayout(context).apply { orientation = VERTICAL }
     private val previewTitle = context.caption("", 15f, bold = true)
-    private val previewImage = ImageView(context).apply {
-        scaleType = ImageView.ScaleType.FIT_CENTER
+    private val previewImage = AnnotatedPagePreview(context).apply {
         contentDescription = "当前页预览"
     }
 
@@ -98,23 +94,19 @@ internal class ReaderInspector(
         editor.visibility = if (index == 0 && editor.childCount > 0) VISIBLE else GONE
         translation.visibility = if (index == 1) VISIBLE else GONE
         preview.visibility = if (index == 2) VISIBLE else GONE
-        if (index == 2) refreshPreview()
+        if (index == 2) refreshPreview() else previewImage.bind(null, null)
     }
 
-    /** A small snapshot only on demand, with the same ink and highlights as the paper. */
+    /** Reuse the rendered page and draw page-space handwriting and highlights above it. */
     private val drawPreview = Runnable {
         if (visibility != VISIBLE || tabs.selected != 2) return@Runnable
         val page = getPage()
         if (page == null || page.width <= 0 || page.height <= 0) {
-            previewImage.setImageDrawable(null)
+            previewImage.bind(null, null)
             previewTitle.text = "未打开文献"
         } else {
             previewTitle.text = "第 ${page.pageIndex + 1} 页"
-            val scale = minOf(1f, 1000f / maxOf(page.width, page.height))
-            val bmp = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1),
-                (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-            page.draw(Canvas(bmp).apply { scale(scale, scale) })
-            previewImage.setImageBitmap(bmp)
+            page.showPreview(previewImage)
         }
     }
 
@@ -133,7 +125,7 @@ internal class ReaderInspector(
     fun reset() {
         filterIndex = 0
         translation.clear()
-        previewImage.setImageDrawable(null)
+        previewImage.bind(null, null)
         removeCallbacks(drawPreview)
         showTab(0)
         scroll.scrollTo(0, 0)

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PointF
 import android.os.Build
 import android.view.KeyEvent
@@ -13,6 +14,7 @@ import com.guzifeng.oppowrite.data.InkStroke
 import com.guzifeng.oppowrite.data.ToolMode
 import com.guzifeng.oppowrite.ink.BallpointStroke
 import com.guzifeng.oppowrite.ink.Pt2
+import com.guzifeng.oppowrite.ink.PageInkDrawing
 import com.guzifeng.oppowrite.ink.ShapeHoldSnap
 import com.guzifeng.oppowrite.ink.SnapResult
 import com.guzifeng.oppowrite.ink.StrokeGeometry
@@ -90,13 +92,17 @@ class InkPadView @JvmOverloads constructor(
     fun setStrokes(list: List<InkStroke>) {
         cancelActiveStroke(notifyPalm = false)
         strokes.clear()
-        strokes.addAll(list.map { it.copyDeep() })
+        strokes.addAll(list)
+        drawing.reset()
         invalidate()
     }
 
     fun clearAllStrokes() {
         cancelActiveStroke(notifyPalm = false)
+        val erased = strokes.indices.toList()
         strokes.clear()
+        drawing.reset()
+        if (erased.isNotEmpty()) inkListener?.onStrokesErased(erased, emptyList())
         inkListener?.onInkStateChanged(false)
         invalidate()
     }
@@ -121,6 +127,9 @@ class InkPadView @JvmOverloads constructor(
             }
         }
 
+    private val drawing = PageInkDrawing()
+    private val activePaint = BallpointStroke.createPenPaint(0, 1f)
+    private val activePath = Path()
     private val activePointsPt = ArrayList<PointF>()
     private var activePointerId: Int = INVALID_POINTER_ID
     private var activeIsEraser: Boolean = false
@@ -139,7 +148,8 @@ class InkPadView @JvmOverloads constructor(
     private var previousEraserPt: Pt2? = null
     private var eraseEntries: MutableList<Pair<Int, InkStroke>> = mutableListOf()
     private val erasedOriginalIndices = LinkedHashSet<Int>()
-    private var eraseInitialStrokeCount = 0
+    private var eraseBackup: List<InkStroke> = emptyList()
+    private val eraseGeometry = java.util.IdentityHashMap<InkStroke, List<Pt2>>()
     private var rejectingTouchSequence = false
 
     init {
@@ -321,7 +331,7 @@ class InkPadView @JvmOverloads constructor(
                     event.actionIndex.coerceIn(0, event.pointerCount - 1)
                 } else event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
                 if (upIndex in 0 until event.pointerCount && event.getPointerId(upIndex) == activePointerId) {
-                    continueStroke(event, upIndex, addPoint = false)
+                    continueStroke(event, upIndex)
                     finishStroke()
                 }
                 if (action == MotionEvent.ACTION_UP || event.findPointerIndex(activePointerId) < 0) {
@@ -346,7 +356,7 @@ class InkPadView @JvmOverloads constructor(
             activePointsPt.clear()
             eraserCenterPt = pt
             previousEraserPt = pt
-            eraseInitialStrokeCount = strokes.size
+            eraseBackup = strokes.toList()
             eraseEntries = strokes.mapIndexed { index, stroke -> index to stroke }.toMutableList()
             erasedOriginalIndices.clear()
             eraseAlong(pt, pt)
@@ -355,34 +365,40 @@ class InkPadView @JvmOverloads constructor(
             eraserCenterPt = null
             previousEraserPt = null
             activePointsPt.clear()
+            activePath.rewind()
+            activePath.moveTo(pt.x, pt.y)
             activePointsPt.add(PointF(pt.x, pt.y))
             shapeHold.setEnabled(shapeHoldEnabled)
             shapeHold.cancel()
-            shapeHold.onStrokeStart(listOf(PointF(pt.x, pt.y)))
+            shapeHold.onStrokeStart(activePointsPt)
         }
         invalidate()
     }
 
-    private fun continueStroke(event: MotionEvent, pointerIndex: Int, addPoint: Boolean = true) {
+    private fun continueStroke(event: MotionEvent, pointerIndex: Int) {
         val scale = pxPerPt.coerceAtLeast(0.01f)
-        val pt = Pt2(event.getX(pointerIndex) / scale, event.getY(pointerIndex) / scale)
-        if (activeIsEraser) {
-            val from = previousEraserPt ?: pt
-            eraserCenterPt = pt
-            eraseAlong(from, pt)
-            previousEraserPt = pt
-            invalidate()
-            return
-        }
-        if (addPoint) {
-            val last = activePointsPt.lastOrNull()
-            if (last == null || Math.hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= 0.12) {
-                activePointsPt.add(PointF(pt.x, pt.y))
+        // Android may deliver several pen samples in one frame. Preserve the entire path.
+        for (i in 0..event.historySize) {
+            val current = i == event.historySize
+            val x = (if (current) event.getX(pointerIndex) else event.getHistoricalX(pointerIndex, i)) / scale
+            val y = (if (current) event.getY(pointerIndex) else event.getHistoricalY(pointerIndex, i)) / scale
+            if (activeIsEraser) {
+                val point = Pt2(x, y)
+                eraserCenterPt = point
+                eraseAlong(previousEraserPt ?: point, point)
+                previousEraserPt = point
+            } else {
+                val last = activePointsPt.lastOrNull() ?: continue
+                val dx = x - last.x
+                val dy = y - last.y
+                if (dx * dx + dy * dy < .0144f) continue
+                if (activePointsPt.size >= 2) {
+                    activePath.quadTo(last.x, last.y, (last.x + x) * .5f, (last.y + y) * .5f)
+                }
+                activePointsPt.add(PointF(x, y))
             }
         }
-        val snapshot = activePointsPt.map { PointF(it.x, it.y) }
-        shapeHold.setEnabled(shapeHoldEnabled)
-        shapeHold.onStrokePointAdded(snapshot)
+        if (!activeIsEraser) shapeHold.appendSamples(activePointsPt)
         invalidate()
     }
 
@@ -398,10 +414,9 @@ class InkPadView @JvmOverloads constructor(
             return
         }
 
-        val input = activePointsPt.map { PointF(it.x, it.y) }
-        val finalPoints = if (input.isNotEmpty()) {
-            shapeHold.onStrokeEnd(input).map { PointF(it.x, it.y) }
-        } else emptyList()
+        val finalPoints = if (activePointsPt.isNotEmpty()) {
+            shapeHold.onStrokeEnd(activePointsPt).toMutableList()
+        } else mutableListOf()
         clearActiveStateOnly()
         previewSnap = null
 
@@ -409,7 +424,7 @@ class InkPadView @JvmOverloads constructor(
             val stroke = InkStroke(
                 color = penColor,
                 widthPt = penWidthPt,
-                points = finalPoints.toMutableList(),
+                points = finalPoints,
                 isNormalized = false
             )
             strokes.add(stroke)
@@ -421,6 +436,10 @@ class InkPadView @JvmOverloads constructor(
 
     private fun cancelActiveStroke(notifyPalm: Boolean) {
         val hadActivity = activePointerId != INVALID_POINTER_ID || activeIsEraser || previewSnap != null
+        if (activeIsEraser && erasedOriginalIndices.isNotEmpty()) {
+            strokes.clear()
+            strokes.addAll(eraseBackup)
+        }
         clearActiveStateOnly()
         shapeHold.cancel()
         previewSnap = null
@@ -436,7 +455,9 @@ class InkPadView @JvmOverloads constructor(
         previousEraserPt = null
         eraseEntries = mutableListOf()
         erasedOriginalIndices.clear()
-        eraseInitialStrokeCount = 0
+        eraseBackup = emptyList()
+        eraseGeometry.clear()
+        activePath.rewind()
     }
 
     private fun eraseAlong(from: Pt2, to: Pt2) {
@@ -445,12 +466,13 @@ class InkPadView @JvmOverloads constructor(
         while (iterator.hasNext()) {
             val entry = iterator.next()
             val stroke = entry.second
-            val points = stroke.points.map { Pt2(it.x, it.y) }
+            val points = eraseGeometry.getOrPut(stroke) { stroke.points.map { Pt2(it.x, it.y) } }
             val halfWidthAllowance = (stroke.widthPt * 0.25f).coerceIn(0f, eraserRadiusPt * 0.2f)
             if (StrokeGeometry.isStrokeErased(points, from, to, eraserRadiusPt, halfWidthAllowance)) {
                 val liveIndex = strokes.indexOfFirst { it === stroke }
                 if (liveIndex >= 0) {
                     strokes.removeAt(liveIndex)
+                    drawing.remove(stroke)
                     erasedOriginalIndices.add(entry.first)
                 }
                 iterator.remove()
@@ -462,27 +484,28 @@ class InkPadView @JvmOverloads constructor(
         super.onDraw(canvas)
         val scale = pxPerPt.coerceAtLeast(0.01f)
 
-        for (stroke in strokes) {
-            if (stroke.points.isEmpty()) continue
-            val paint = BallpointStroke.createPenPaint(stroke.color, (stroke.widthPt * scale).coerceAtLeast(0.5f))
-            val pxPoints = stroke.points.map { PointF(it.x * scale, it.y * scale) }
-            if (pxPoints.size == 1) {
-                canvas.drawCircle(pxPoints[0].x, pxPoints[0].y, paint.strokeWidth * 0.5f, paint)
-            } else {
-                canvas.drawPath(BallpointStroke.buildSmoothPath(pxPoints), paint)
-            }
-        }
-
+        val base = canvas.save()
+        canvas.scale(scale, scale)
+        drawing.draw(canvas, strokes, .5f / scale)
+        canvas.restoreToCount(base)
         onExternalPenDrawCallback?.invoke(canvas, strokes)
 
         if (!activeIsEraser && activePointsPt.isNotEmpty()) {
-            val activePx = activePointsPt.map { PointF(it.x * scale, it.y * scale) }
-            val activePaint = BallpointStroke.createPenPaint(penColor, (penWidthPt * scale).coerceAtLeast(0.5f))
-            if (activePx.size == 1) {
-                canvas.drawCircle(activePx[0].x, activePx[0].y, activePaint.strokeWidth * 0.5f, activePaint)
+            val live = canvas.save()
+            canvas.scale(scale, scale)
+            activePaint.color = penColor
+            activePaint.strokeWidth = penWidthPt.coerceAtLeast(.5f / scale)
+            val end = activePointsPt.last()
+            if (activePointsPt.size == 1) {
+                canvas.drawPoint(end.x, end.y, activePaint)
             } else {
-                canvas.drawPath(BallpointStroke.buildSmoothPath(activePx), activePaint)
+                canvas.drawPath(activePath, activePaint)
+                val previous = activePointsPt[activePointsPt.lastIndex - 1]
+                val t = if (activePointsPt.size == 2) 0f else .5f
+                canvas.drawLine(previous.x + (end.x - previous.x) * t,
+                    previous.y + (end.y - previous.y) * t, end.x, end.y, activePaint)
             }
+            canvas.restoreToCount(live)
         }
 
         val snap = previewSnap

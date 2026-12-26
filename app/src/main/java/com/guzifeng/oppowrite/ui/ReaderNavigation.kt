@@ -10,7 +10,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.widget.BaseAdapter
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import com.guzifeng.oppowrite.R
@@ -30,6 +29,7 @@ internal class ReaderNavigation(
     context: Context, private val scope: CoroutineScope,
     private val jump: (Int, Float) -> Unit
 ) : LinearLayout(context) {
+    var marksFor: (Int) -> PageMarks? = { null }
     private val list = ListView(context)
     private val counter = context.caption("", 13f, Glass.muted)
     private var document: PdfDoc? = null
@@ -146,16 +146,26 @@ internal class ReaderNavigation(
         if (next !in list.firstVisiblePosition..list.lastVisiblePosition) list.setSelection(next)
     }
 
+    fun refreshMarks(page: Int? = null) {
+        if (!pages) return
+        for (i in 0 until list.childCount) {
+            val cell = list.getChildAt(i) as? Cell ?: continue
+            if (cell.shownPage >= 0 && (page == null || page == cell.shownPage))
+                cell.image.update(marksFor(cell.shownPage))
+        }
+    }
+
     private inner class Cell(private val thumbnail: Boolean) : LinearLayout(this@ReaderNavigation.context) {
         val number = context.caption("", 12f, Glass.muted)
         val name = context.caption("", 13.5f)
-        val image = ImageView(context)
+        val image = AnnotatedPagePreview(context)
+        var shownPage = -1
+        private var source: PdfDoc? = null
         var task: Job? = null
         init {
             orientation = if (thumbnail) VERTICAL else HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             if (thumbnail) {
-                image.scaleType = ImageView.ScaleType.FIT_CENTER
                 addView(image, MATCH_PARENT, context.px(148))
                 name.gravity = Gravity.CENTER
             }
@@ -178,17 +188,26 @@ internal class ReaderNavigation(
             name.setTextColor(if (active) Glass.blue else Glass.ink)
             name.typeface = if (active) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
             if (!thumbnail) return
-            task?.cancel()
             val doc = document ?: return
+            val same = shownPage == chapter.page && source === doc
+            image.contentDescription = "第 ${chapter.page + 1} 页缩略图"
+            val marks = marksFor(chapter.page)
+            if (same && (task?.isActive == true || image.drawable != null)) {
+                image.update(marks)
+                return
+            }
+            task?.cancel()
+            shownPage = chapter.page
+            source = doc
             val cached = thumbnails.get(chapter.page)
-            image.setImageBitmap(cached)
+            image.bind(cached, marks)
             if (cached == null) task = scope.launch {
                 val bitmap = withContext(WorkThreads.render) {
                     runCatching { PdfEngine.renderPage(doc, chapter.page, context.px(132).coerceAtMost(360)) }.getOrNull()
                 } ?: return@launch
-                if (document === doc) {
+                if (document === doc && shownPage == chapter.page) {
                     thumbnails.put(chapter.page, bitmap)
-                    image.setImageBitmap(bitmap)
+                    image.bind(bitmap, marksFor(chapter.page))
                 }
             }
         }

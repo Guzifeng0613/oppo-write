@@ -88,6 +88,7 @@ class ShapeHoldSnap(
     private var enabled = true
     private var strokeActive = false
     private var latestPoints: List<Pt2> = emptyList()
+    private val sampled = ArrayList<Pt2>()
     private var anchorPoint: Pt2? = null
     private var snapped: ShapeFitResult? = null
 
@@ -107,12 +108,13 @@ class ShapeHoldSnap(
     }
 
     fun onStrokeStart(points: List<PointF>) {
+        sampled.clear()
         startStroke(points.map { Pt2(it.x, it.y) })
     }
 
     private fun startStroke(points: List<Pt2>) {
         handler.removeCallbacks(dwellRunnable)
-        latestPoints = points.toList()
+        latestPoints = points
         snapped = null
         strokeActive = true
         anchorPoint = points.lastOrNull()
@@ -125,16 +127,26 @@ class ShapeHoldSnap(
         updateStroke(points.map { Pt2(it.x, it.y) })
     }
 
+    /** Appending a historical batch must only allocate new samples, not recopy a long stroke. */
+    internal fun appendSamples(points: List<PointF>) {
+        if (!enabled || !strokeActive) return
+        while (sampled.size < points.size) {
+            val point = points[sampled.size]
+            sampled.add(Pt2(point.x, point.y))
+        }
+        updateStroke(sampled)
+    }
+
     private fun updateStroke(points: List<Pt2>) {
         if (!enabled) {
-            latestPoints = points.toList()
+            latestPoints = points
             return
         }
         if (!strokeActive) {
             startStroke(points)
             return
         }
-        latestPoints = points.toList()
+        latestPoints = points
         val last = points.lastOrNull() ?: return
         val anchor = anchorPoint
         if (anchor == null) {
@@ -190,6 +202,7 @@ class ShapeHoldSnap(
         snapped = null
         anchorPoint = null
         latestPoints = emptyList()
+        sampled.clear()
         onPreviewSnap(null)
 
         if (enabled && snappedAtEnd != null && stillAtHold) {
@@ -210,6 +223,7 @@ class ShapeHoldSnap(
         snapped = null
         anchorPoint = null
         latestPoints = emptyList()
+        sampled.clear()
         onPreviewSnap(null)
     }
 

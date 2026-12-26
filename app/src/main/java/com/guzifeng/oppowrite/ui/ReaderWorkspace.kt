@@ -32,6 +32,12 @@ internal class ReaderWorkspace(
     val drawerOpen get() = drawer != null
     val showingInspector get() = if (docked) dockRight else drawer == Side.RIGHT
     var onDrawerChange: () -> Unit = {}
+    var expandedTools: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            requestLayout()
+        }
     val viewport = HorizontalScrollView(context).apply {
         isFillViewport = true
         isHorizontalScrollBarEnabled = false
@@ -238,7 +244,8 @@ internal class ReaderWorkspace(
             if (child !== zoom) child.visibility = if (compact) GONE else VISIBLE
         }
         val actions = context.px(96)
-        val dockW = minOf(w - gap * 2, context.px(366))
+        val space = if (spec.stacked) w - gap * 2 else w - 2 * (actions + zoomWidth + gap)
+        val dockW = minOf(space, context.px(if (expandedTools) 464 else 366))
         val dockLeftEdge = (w - dockW) / 2
         place(start, (if (spec.stacked) w - actions - gap - zoomWidth else dockLeftEdge) - gap, bar, gap, context.px(9))
         place(end, actions, bar, w - gap - actions, context.px(9))

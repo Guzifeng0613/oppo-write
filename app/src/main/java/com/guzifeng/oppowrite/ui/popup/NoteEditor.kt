@@ -40,6 +40,7 @@ import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.ReadingPreferences
 import com.guzifeng.oppowrite.ui.caption
 import com.guzifeng.oppowrite.ui.icon
+import com.guzifeng.oppowrite.ui.markActive
 import com.guzifeng.oppowrite.ui.surface
 import com.guzifeng.oppowrite.util.WorkThreads
 import java.io.File
@@ -86,6 +87,7 @@ internal class NoteEditor(
     private var mdPreviewMode = false
     private var imageThumbRow: LinearLayout? = null
     private var inkCanvas: InkNoteCanvas? = null
+    private var inkLoaded = false
     private var tabButtons: MutableMap<NoteFormat, TextView> = mutableMapOf()
     private var contentBox: FrameLayout? = null
     private val cachedViews = mutableMapOf<NoteFormat, View>()
@@ -529,29 +531,38 @@ internal class NoteEditor(
         val chips = colors.mapIndexed { index, color ->
             InkSwatch(context, names[index], color, 20).apply { mark(index == 0) }
         }
-        val erase = toolChip("橡皮擦", false) {}.apply {
-            setOnClickListener {
-                inkCanvas?.isEraser = true
-                isSelected = true
-                background = context.surface(0x20375994, 12, Glass.blue)
-                chips.forEach { it.mark(false) }
-            }
+        val erase = context.icon(R.drawable.ic_eraser, "橡皮擦") {}
+        erase.setOnClickListener {
+            val canvas = inkCanvas ?: return@setOnClickListener
+            canvas.isEraser = !canvas.isEraser
+            erase.markActive(canvas.isEraser)
+            chips.forEachIndexed { i, chip -> chip.mark(!canvas.isEraser && colors[i] == canvas.currentColor()) }
         }
         chips.forEachIndexed { index, chip ->
             chip.setOnClickListener {
                 inkCanvas?.setColor(colors[index])
-                erase.isSelected = false
-                erase.background = context.surface(0x0e375994, 12)
+                erase.markActive(false)
                 chips.forEach { it.mark(it == chip) }
             }
-            toolbar.addView(chip, dp(44f), dp(44f))
+            toolbar.addView(chip, LinearLayout.LayoutParams(0, dp(44f), 1f))
         }
-        val undo = toolChip("撤销", false) { inkCanvas?.undoLast() }
-        val clear = toolChip("清空", false) { inkCanvas?.clear() }
-        toolbar.addView(erase)
-        toolbar.addView(undo)
-        toolbar.addView(clear)
+        val undo = context.icon(R.drawable.ic_undo, "撤销") { inkCanvas?.undoLast() }
+        val redo = context.icon(R.drawable.ic_redo, "重做") { inkCanvas?.redoLast() }
+        val clear = context.icon(R.drawable.ic_trash, "清空") { inkCanvas?.clear() }
+        for (button in listOf(erase, undo, redo, clear)) {
+            button.setPadding(dp(7f), dp(9f), dp(7f), dp(9f))
+            toolbar.addView(button, LinearLayout.LayoutParams(0, dp(44f), 1f))
+        }
+        fun available(view: View, enabled: Boolean) {
+            view.isEnabled = enabled
+            view.alpha = if (enabled) 1f else .32f
+        }
         inkCanvas = InkNoteCanvas(context).apply {
+            onHistoryChanged = {
+                available(undo, canUndo)
+                available(redo, canRedo)
+                available(clear, hasInk())
+            }
             fingerDrawingEnabled = context.getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
                 .getBoolean("finger_drawing_enabled", false)
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
@@ -563,10 +574,7 @@ internal class NoteEditor(
                 false
             }
         }
-        col.addView(HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(toolbar)
-        })
+        col.addView(toolbar, MATCH_PARENT, dp(48f))
         inkCanvas!!.minimumHeight = dp(190f)
         col.addView(inkCanvas!!, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         return col
@@ -619,7 +627,10 @@ internal class NoteEditor(
                 imagePaths.addAll(idx.imagePaths)
                 refreshThumbnails()
             }
-            NoteFormat.INK -> inkCanvas?.setStrokes(idx.inkStrokes)
+            NoteFormat.INK -> if (!inkLoaded) {
+                inkCanvas?.setStrokes(idx.inkStrokes)
+                inkLoaded = true
+            }
         }
     }
 
@@ -683,6 +694,7 @@ internal class NoteEditor(
         mdToggle = null
         imageThumbRow = null
         inkCanvas = null
+        inkLoaded = false
     }
 
     private fun applyDecision(decision: NotePopupStateMachine.Decision, saveEmpty: Boolean = false) {

@@ -56,7 +56,9 @@ import com.guzifeng.oppowrite.ui.TranslationPaneCallbacks
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.LibraryShelf
+import com.guzifeng.oppowrite.ui.PageMarks
 import com.guzifeng.oppowrite.ui.LibraryTransfers
+import com.guzifeng.oppowrite.ink.InkHistory
 import com.guzifeng.oppowrite.ui.LibraryNotes
 import com.guzifeng.oppowrite.ui.ZoteroTransfers
 import com.guzifeng.oppowrite.ui.ReadingPreferences
@@ -146,7 +148,11 @@ class MainActivity : Activity() {
     private var docOpenJob: Job? = null
     private var docLoadGeneration: Int = 0
     private val pageTextCache = ConcurrentHashMap<Int, PageTextModel>()
-    private val pageStrokeCache = ConcurrentHashMap<Int, MutableList<InkStroke>>()
+    private val pageStrokeCache = ConcurrentHashMap<Int, List<InkStroke>>()
+    private val pageInkHistory = InkHistory()
+    private lateinit var pageUndo: View
+    private lateinit var pageRedo: View
+    private lateinit var pageClear: View
     private val bitmapCache = object : android.util.LruCache<String, Bitmap>(90 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
@@ -170,6 +176,7 @@ class MainActivity : Activity() {
 
     private var shelfRefreshGeneration: Int = 0
     private val highlightById = ConcurrentHashMap<String, InkIndex>()
+    private var pageHighlights: Map<Int, List<InkIndex>> = emptyMap()
 
     // UI 控件引用
     private lateinit var rootContainer: FrameLayout
@@ -446,6 +453,12 @@ class MainActivity : Activity() {
             workspace.closeDrawer()
             goToPage(page, offsetPt = offset)
         }
+        navigation.marksFor = { number ->
+            pageSizesPt[number]?.let { (width, height) ->
+                PageMarks(width, height, pageHighlights[number].orEmpty(), pageStrokeCache[number].orEmpty(),
+                    RenderAccelPrefs.getHighlightWidthScale(this))
+            }
+        }
         translationSettings = TranslationSettings(rootContainer, uiScope) {
             translateJob?.cancel()
             pendingTranslateAfterModel = null
@@ -554,13 +567,58 @@ class MainActivity : Activity() {
             penColorDots.add(dot)
         }
         tool(ToolMode.ERASER, R.drawable.ic_eraser, "橡皮擦")
+        pageUndo = icon(R.drawable.ic_undo, "撤销页面手写") { replayInk(pageInkHistory.undo()) }
+        pageRedo = icon(R.drawable.ic_redo, "重做页面手写") { replayInk(pageInkHistory.redo()) }
+        pageClear = icon(R.drawable.ic_trash, "清空本页手写") {
+            val page = currentPageVisible
+            val before = pageStrokeCache[page].orEmpty()
+            if (before.isNotEmpty()) {
+                pageInkHistory.record(page, before, emptyList())
+                replayInk(InkHistory.State(page, emptyList()))
+            }
+        }
+        for (target in listOf(pageUndo, pageRedo, pageClear)) {
+            target.setPadding(dp(8f), dp(11f), dp(8f), dp(11f))
+            bar.addView(target, LinearLayout.LayoutParams(0, dp(46f), 1f))
+        }
         bar.addView(View(this).apply { setBackgroundColor(Glass.line) },
             LinearLayout.LayoutParams(dp(1f), dp(24f)).apply { setMargins(dp(5f), 0, dp(5f), 0) })
         tool(ToolMode.TRANSLATE, R.drawable.ic_languages, "划词翻译")
         return bar
     }
 
+    private fun replayInk(state: InkHistory.State?) {
+        val info = currentDocInfo ?: return
+        if (state == null || state.page !in 0 until info.pageCount) return
+        storeInk(info.docHash, state.page, state.strokes)
+        pageViews[state.page]?.inkPadView?.setStrokes(state.strokes)
+        if (state.page != currentPageVisible) goToPage(state.page, smooth = false)
+    }
+
+    private fun storeInk(hash: String, page: Int, strokes: List<InkStroke>) {
+        if (strokes.isEmpty()) pageStrokeCache.remove(page) else pageStrokeCache[page] = strokes
+        inkSaveQueue.submit(page, PendingInk(hash, strokes))
+        navigation.refreshMarks(page)
+        inspector.refreshPreview()
+        refreshInkActions()
+    }
+
+    private fun refreshInkActions() {
+        if (!::pageUndo.isInitialized) return
+        val drawing = toolMode == ToolMode.PEN || toolMode == ToolMode.ERASER
+        fun update(button: View, enabled: Boolean) {
+            button.visibility = if (drawing) View.VISIBLE else View.GONE
+            button.isEnabled = enabled
+            button.alpha = if (enabled) 1f else .32f
+        }
+        update(pageUndo, pageInkHistory.canUndo)
+        update(pageRedo, pageInkHistory.canRedo)
+        update(pageClear, !pageStrokeCache[currentPageVisible].isNullOrEmpty())
+        if (::workspace.isInitialized) workspace.expandedTools = drawing
+    }
+
     private fun refreshModeButtonStyles() {
+        refreshInkActions()
         modeButtons.forEach { (mode, view) -> view.markActive(mode == toolMode, primary = true) }
         penColorDots.forEachIndexed { index, dot ->
             val color = PEN_QUICK_COLORS[index]
@@ -766,6 +824,8 @@ class MainActivity : Activity() {
         pageSizesPt.clear()
         pageTextCache.clear()
         pageStrokeCache.clear()
+        pageInkHistory.reset()
+        pageHighlights = emptyMap()
         highlightById.clear()
         lastPageWindowCenter = -1
         selectedIndexId = null
@@ -862,11 +922,13 @@ class MainActivity : Activity() {
         currentDocInfo = bundle.info
         pageTextCache.clear()
         pageStrokeCache.clear()
+        pageInkHistory.reset()
         pageSizesPt.clear()
         pageViews.values.forEach { runCatching { it.releaseResources() } }
         pageViews.clear()
         pageOuterContainers.clear()
         highlightById.clear()
+        pageHighlights = emptyMap()
         bitmapCache.evictAll()
 
         bundle.strokesMap.forEach { (k, v) -> pageStrokeCache[k] = v }
@@ -874,6 +936,7 @@ class MainActivity : Activity() {
             pageSizesPt[p] = bundle.sizes[p]
         }
         bundle.savedIndexes.forEach { highlightById[it.indexId] = it }
+        pageHighlights = bundle.savedIndexes.groupBy { it.pageIndex }
 
         val firstSize = pageSizesPt[0] ?: (595.28f to 841.89f)
         userZoomFactor = bundle.info.zoomFactor.takeUnless { it == 1f }
@@ -1049,7 +1112,7 @@ class MainActivity : Activity() {
         val hPx = (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64)
         val pv = PdfPageView(this@MainActivity)
         pv.bind(hash, p, sizePt.first, sizePt.second,
-            highlightById.values.filter { it.pageIndex == p },
+            pageHighlights[p].orEmpty(),
             pageStrokeCache[p] ?: emptyList()
         )
         // bind 会把 toolMode 设为当前值，若默认即相同需强制同步一次 inkPadView.mode
@@ -1272,10 +1335,10 @@ class MainActivity : Activity() {
     }
 
     private fun refreshVisibleHighlights() {
-        val byPage = highlightById.values.groupBy { it.pageIndex }
-        for ((p, pv) in pageViews) {
-            pv.setHighlights(byPage[p] ?: emptyList())
-        }
+        pageHighlights = highlightById.values.groupBy { it.pageIndex }
+        for ((p, pv) in pageViews) pv.setHighlights(pageHighlights[p].orEmpty())
+        navigation.refreshMarks()
+        inspector.refreshPreview()
     }
 
     private fun ensurePageMounted(p: Int): PdfPageView? {
@@ -1307,6 +1370,7 @@ class MainActivity : Activity() {
         val label = if (count > 0) "${currentPageVisible + 1} / $count" else ""
         val zoom = Math.round((userZoomFactor ?: 1f) * 100f)
         workspace.updatePage(label, zoom)
+        refreshInkActions()
         val y = pdfScrollView.scrollY - (pageOuterContainers[currentPageVisible]?.top ?: 0)
         navigation.update(currentPageVisible, y / currentPxPerPt)
         inspector.refreshPreview()
@@ -1343,6 +1407,8 @@ class MainActivity : Activity() {
             highlight = ((Math.round(highlight * 10) + direction).coerceIn(8, 22)) / 10f
             RenderAccelPrefs.setHighlightWidthScale(this, highlight)
             pageViews.values.forEach { it.highlightWidthScale = highlight }
+            navigation.refreshMarks()
+            inspector.refreshPreview()
             "%.1f×".format(highlight)
         }
         panel.toggle("手指书写", fingerDrawingEnabled) { enabled ->
@@ -1461,11 +1527,10 @@ class MainActivity : Activity() {
 
         override fun onFreeInkChanged(pageIndex: Int, strokes: List<InkStroke>) {
             val info = currentDocInfo ?: return
-            val snapshot = strokes.map { it.copyDeep() }
-            pageStrokeCache[pageIndex] = snapshot.toMutableList()
-            // 高频落笔/擦除只提交到后台去抖合并队列，不再每笔都全量 JSON 编码并写 SQLite
-            inkSaveQueue.submit(pageIndex, PendingInk(info.docHash, snapshot))
-            inspector.refreshPreview()
+            // Only the list changes after a pen-up. Share the immutable point arrays across history entries.
+            val snapshot = strokes.toList()
+            pageInkHistory.record(pageIndex, pageStrokeCache[pageIndex].orEmpty(), snapshot)
+            storeInk(info.docHash, pageIndex, snapshot)
         }
 
         override fun onPalmRejected() {

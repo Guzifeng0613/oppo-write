@@ -227,6 +227,16 @@ class ReaderFlowTest {
         click("红色圆珠笔")
         stroke(page, 80f, 125f, 245f)
         assertEquals(1, page.inkPadView.strokes.size)
+        click("撤销页面手写")
+        assertTrue(page.inkPadView.strokes.isEmpty())
+        click("重做页面手写")
+        assertEquals(1, page.inkPadView.strokes.size)
+        click("清空本页手写")
+        assertTrue(page.inkPadView.strokes.isEmpty())
+        assertEquals(1, page.getHighlightsOnPage().size)
+        click("撤销页面手写")
+        assertEquals(1, page.inkPadView.strokes.size)
+        screenshot("ink-page")
         assertFalse(workspace.descendants.any { it.contentDescription == "导出批注 PDF" })
         click("阅读设置")
         assertFalse(dialog().descendants.filterIsInstance<TextView>().any { it.text.toString().startsWith("导出") })
@@ -264,6 +274,10 @@ class ReaderFlowTest {
         click("橡皮擦")
         stroke(page, 110f, 125f, 215f)
         assertTrue(page.inkPadView.strokes.isEmpty())
+        click("撤销页面手写")
+        assertEquals(1, page.inkPadView.strokes.size)
+        click("重做页面手写")
+        assertTrue(page.inkPadView.strokes.isEmpty())
         val hash = info!!.docHash
         controller.pause().stop().destroy()
         start()
@@ -286,6 +300,39 @@ class ReaderFlowTest {
         }
         idle(400)
         assertEquals("100%", zoom.text.toString())
+    }
+
+    @Test fun bothPreviewsRenderInkAndHighlightsAndTrackUndo() {
+        start()
+        highlight(2)
+        click("红色圆珠笔")
+        stroke(page, 80f, 125f, 345f)
+        click("页面")
+        click("预览")
+        fun preview(label: String) = root.descendants.filterIsInstance<ImageView>().firstOrNull {
+            it.isShown && it.contentDescription == label && it.drawable != null && it.width > 0
+        }
+        val labels = listOf("第 1 页缩略图", "当前页预览")
+        await("both page images") { labels.all { preview(it) != null } }
+        fun checkInk(expectInk: Boolean) {
+            for (label in labels) {
+                val image = checkNotNull(preview(label))
+                val bitmap = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+                image.draw(android.graphics.Canvas(bitmap))
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val red = pixels.count { Color.red(it) > Color.green(it) + 45 && Color.blue(it) < Color.red(it) - 35 }
+                val green = pixels.count { Color.green(it) > Color.red(it) + 9 && Color.green(it) > Color.blue(it) + 9 }
+                assertTrue("$label has green highlight pixels ($green)", green >= 4)
+                assertEquals("$label red handwriting pixels ($red)", expectInk, red >= 5)
+            }
+        }
+        screenshot("annotated-previews")
+        checkInk(true)
+        click("撤销页面手写")
+        checkInk(false)
+        click("重做页面手写")
+        checkInk(true)
     }
 
     @Test fun panelChangesAndResizeKeepReadingAnchor() {
@@ -372,9 +419,23 @@ class ReaderFlowTest {
         assertTrue(board.isEraser)
         stroke(board, 30f, 42f, 170f)
         assertFalse(board.hasInk())
+        click("撤销", noteEditor)
+        assertTrue(board.hasInk())
+        click("重做", noteEditor)
+        assertFalse(board.hasInk())
         click("蓝色", noteEditor)
         assertFalse(board.isEraser)
         stroke(board, 25f, 60f, 156f)
+        click("清空", noteEditor)
+        assertFalse(board.hasInk())
+        click("富文本", noteEditor)
+        click("手写", noteEditor)
+        click("撤销", noteEditor)
+        assertTrue(board.hasInk())
+        screenshot("ink-tools")
+        click("重做", noteEditor)
+        assertFalse(board.hasInk())
+        click("撤销", noteEditor)
         click("完成并保存")
         await("ink saved after erasing") {
             db.getIndexes(info!!.docHash).singleOrNull()?.inkStrokes?.singleOrNull()?.color == InkNoteCanvas.COLOR_BLUE

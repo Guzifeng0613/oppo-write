@@ -188,11 +188,11 @@ class PdfPageView @JvmOverloads constructor(
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         inkPadView.inkListener = object : InkPadView.InkListener {
             override fun onStrokeCommitted(stroke: InkStroke) {
-                callbacks?.onFreeInkChanged(pageIndex, inkPadView.strokes.map { it.copyDeep() })
+                callbacks?.onFreeInkChanged(pageIndex, inkPadView.strokes)
             }
 
             override fun onStrokesErased(erasedIds: List<Int>, remaining: List<InkStroke>) {
-                callbacks?.onFreeInkChanged(pageIndex, remaining.map { it.copyDeep() })
+                if (erasedIds.isNotEmpty()) callbacks?.onFreeInkChanged(pageIndex, remaining)
             }
 
             override fun onInkStateChanged(hasInk: Boolean) {}
@@ -249,6 +249,11 @@ class PdfPageView @JvmOverloads constructor(
     }
 
     fun getScalePxPerPt(): Float = currentScalePxPerPt
+
+    internal fun showPreview(preview: AnnotatedPagePreview) {
+        preview.bind(renderedBitmap, PageMarks(pageWidthPt, pageHeightPt, highlights,
+            inkPadView.strokes.toList(), highlightWidthScale))
+    }
 
     fun setRenderedBitmap(bitmap: Bitmap) {
         renderedBitmap = bitmap
