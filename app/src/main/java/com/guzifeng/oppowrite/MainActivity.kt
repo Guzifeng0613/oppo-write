@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -264,6 +265,8 @@ class MainActivity : Activity() {
         rememberReadingPosition()
         // 退后台前立即把内存中合并去抖的手写笔迹刷入数据库（后台 IO 线程执行，不卡主线程）
         uiScope.launch { try { inkSaveQueue.flushAll() } catch (_: Throwable) {} }
+        registerQwenMtContextProvider()
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -289,6 +292,7 @@ class MainActivity : Activity() {
         try { localModelDialog?.dismiss() } catch (_: Throwable) {}
         localModelDialog = null
         try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
+        dismissTrackedDialogs()
         super.onDestroy()
     }
 
@@ -379,7 +383,26 @@ class MainActivity : Activity() {
                 showLightToast("在论文上划过要翻译的文字")
             },
             getPage = { pageViews[currentPageVisible] },
-            jump = { delta -> goToPage(currentPageVisible + delta) }
+            jump = { delta -> goToPage(currentPageVisible + delta) },
+            translationCallbacks = com.guzifeng.oppowrite.ui.TranslationPaneCallbacks(
+                selectText = {
+                    toolMode = ToolMode.TRANSLATE
+                    workspace.closeDrawer()
+                    showLightToast("在论文上划过要翻译的文字")
+                },
+                openSettings = { showQwenMtSettingsDialog() },
+                switchEngine = {
+                    val cfg = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+                    val isQwenNow = cfg.getEngineMode(this) == com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT
+                    cfg.setEngineMode(this, if (isQwenNow) com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.HYMT_LOCAL
+                        else com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT)
+                    val label = if (isQwenNow) "混元本地" else "Qwen-MT"
+                    inspector.translation.updateEngineBadge(label)
+                    showLightToast("已切换为 $label")
+                    if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText)
+                },
+                retry = { if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText) }
+            )
         )
         workspace = ReaderWorkspace(this, navigation, inspector, createTools(),
             ::showLeftShelf, ::exportPdfWithAnnotations, ::showSettingsDialog)
@@ -989,6 +1012,7 @@ class MainActivity : Activity() {
         pv.shapeHoldEnabled = shapeHoldEnabled
         pv.highlightWidthScale = RenderAccelPrefs.getHighlightWidthScale(this@MainActivity)
         pv.callbacks = pageCallbacks
+        pv.crossPageCoordinator = crossPageCoordinator
         pageTextCache[p]?.let { pv.setPageText(it) }
         pv.applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
         pv.onMissingPageText = { pageView, pointsPt -> loadPageTextAndRetrySelection(pageView, pointsPt) }
@@ -1274,7 +1298,18 @@ class MainActivity : Activity() {
 
         panel.section("翻译与性能")
         val model = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value
-        translateModeToggleView = panel.action("本地翻译模型", hyMtPhaseTag(model.phase)) { showLocalModelDialog() }
+        panel.action("翻译引擎与 Qwen-MT", qwenEngineSummary()) {
+            panel.dismiss()
+            showQwenMtSettingsDialog()
+        }
+        translateModeToggleView = panel.action("本地混元模型权重", hyMtPhaseTag(model.phase)) {
+            panel.dismiss()
+            showLocalModelDialog()
+        }
+        panel.action("全局悬浮扫译", if (com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)) "运行中" else "未开启") {
+            panel.dismiss()
+            showGlobalScanSettingsDialog()
+        }
         panel.action("硬件加速与驱动") {
             panel.dismiss()
             startActivity(Intent(this, GpuAccelActivity::class.java))
@@ -1399,7 +1434,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showColorBarFor(target: InkIndex, anchorScreenRect: Rect) {
+    private fun showColorBarFor(target: InkIndex, anchorScreenRect: Rect, batchExtra: List<InkIndex> = emptyList()) {
         val anchorView = pageViews[target.pageIndex] ?: ensurePageMounted(target.pageIndex) ?: pdfScrollView
         if (colorBarPopup?.isShowing() == true) colorBarPopup?.dismiss()
         val bar = ColorBarPopup(anchorView)
@@ -1410,6 +1445,10 @@ class MainActivity : Activity() {
                 val cur = highlightById[target.indexId] ?: target
                 cur.color = pickedColor
                 highlightById[target.indexId] = cur
+                batchExtra.forEach { extra ->
+                    extra.color = pickedColor
+                    uiScope.launch(WorkThreads.io) { try { db.upsertIndex(extra) } catch (_: Exception) {} }
+                }
                 uiScope.launch(WorkThreads.io) { try { db.upsertIndex(cur) } catch (_: Exception) {} }
                 refreshVisibleHighlights()
                 refreshIndexSidebar(highlightId = cur.indexId)
@@ -1588,36 +1627,41 @@ class MainActivity : Activity() {
         val clean = text.trim()
         val pane = inspector.translation
         pendingTranslateAfterModel = null
-        pane.show(text, "", "混元模型准备中…")
+        activeTranslateText = text
+        pane.show(text, "", "准备翻译…")
         if (clean.isEmpty()) {
             pane.show(text, "", "没有可翻译的文字")
             return
         }
-        // 连续划词抢占：立即取消上一段未完成的推理，优先响应最新选中的文字，绝不排队积压
+        // 连续划词抢占：立即取消上一段未完成的翻译，优先响应最新选中的文字
         translateJob?.cancel()
         com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
+        pane.updateEngineBadge(currentEngineBadgeLabel(), isStreaming = true)
 
         translateJob = uiScope.launch {
+            var lastPartial = ""
             try {
-                val (engineLabel, result) = TranslationManager.translateLocal(
+                val (engineLabel, result) = com.guzifeng.oppowrite.translate.TranslationManager.translateSmart(
                     context = this@MainActivity,
                     text = clean,
                     onStatus = { msg ->
                         mainHandler.post {
                             if (activeTranslateText == text && isActive) {
-                                pane.show(text, "", msg)
+                                pane.show(text, lastPartial, msg)
                             }
                         }
                     },
                     onPartial = { partial ->
+                        lastPartial = partial
                         mainHandler.post {
                             if (activeTranslateText == text && isActive) {
-                                pane.show(text, partial, "混元本地 · 翻译中")
+                                pane.show(text, partial, com.guzifeng.oppowrite.ui.TranslationBadgeLogic.badgeLabel(currentEngineBadgeLabel(), true))
                             }
                         }
                     }
                 )
                 if (activeTranslateText == text && isActive) {
+                    pane.updateEngineBadge(engineLabel)
                     pane.show(text, result, engineLabel)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1625,22 +1669,535 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
                 if (!isActive) return@launch
                 if (activeTranslateText == text) {
-                    val detail = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(t)
+                    val isQwenMode = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig.getEngineMode(this@MainActivity) ==
+                        com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT
                     when (t) {
+                        is com.guzifeng.oppowrite.translate.qwenmt.QwenMtMissingKeyException -> {
+                            pane.showError(text, "Qwen-MT 尚未填入 API Key。填入百炼密钥即可在线翻译，也可点上方标题切回混元本地。", "填入 API Key") {
+                                showQwenMtSettingsDialog(autoFocusKey = true)
+                            }
+                            showQwenMtMissingKeyDialog()
+                        }
                         is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException,
                         is com.guzifeng.oppowrite.translate.hymt.HyMtIncompatibleModelException -> {
-                            pane.show(text, "", "需安装混元本地权重，请在弹出的窗口中下载或选择已有文件")
+                            pane.showError(text, "需安装混元本地权重，下载或导入后自动续翻。", "管理本地模型") {
+                                showLocalModelDialog(autoOpen = true)
+                            }
                             pendingTranslateAfterModel = text
                             showLocalModelDialog(autoOpen = true)
                         }
-                        else -> pane.show(text, "", detail)
+                        else -> {
+                            val detail = if (isQwenMode) (t.message ?: "Qwen-MT 翻译失败，请检查网络与密钥")
+                                else com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(t)
+                            pane.showError(text, detail)
+                        }
                     }
                 }
             }
         }
     }
 
+    private fun currentEngineBadgeLabel(): String {
+        val cfg = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+        return if (cfg.getEngineMode(this) == com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT)
+            cfg.engineBadgeLabel(cfg.getModel(this)) else "混元本地"
+    }
+
     // ==================== 腾讯混元本地权重管理（设置内极简短标签 + 进度可见 + 明确结果弹窗） ====================
+
+    private val crossPageCoordinator = object : PdfPageView.CrossPageCoordinator {
+        private var activeNeighborPage: Int? = null
+
+        private fun clearNeighborPreview(source: PdfPageView) {
+            activeNeighborPage?.let { pageViews[it]?.clearExternalPreview() }
+            activeNeighborPage = null
+        }
+
+        private fun mapPointsToNeighbor(source: PdfPageView, target: PdfPageView, localPointsPx: List<PointF>): List<PointF> {
+            val srcLoc = IntArray(2).also { source.getLocationOnScreen(it) }
+            val dstLoc = IntArray(2).also { target.getLocationOnScreen(it) }
+            val srcW = source.width.coerceAtLeast(1)
+            val scaleRatio = if (target.width > 0) target.width.toFloat() / srcW else 1f
+            // 只保留真实落在目标页内部的轨迹点，排除页间灰缝，绝不误伤邻页页眉
+            val realInside = ArrayList<PointF>()
+            for (p in localPointsPx) {
+                val screenX = srcLoc[0] + p.x
+                val screenY = srcLoc[1] + p.y
+                val lx = (screenX - dstLoc[0]) * scaleRatio
+                val ly = screenY - dstLoc[1]
+                if (lx in 0f..target.width.toFloat() && ly > 1f && ly < target.height - 1f) {
+                    realInside.add(PointF(lx, ly))
+                }
+            }
+            return realInside
+        }
+
+        override fun onCrossPageDragOutside(source: PdfPageView, localPointsPx: List<PointF>, isFinished: Boolean): Boolean {
+            val last = localPointsPx.lastOrNull() ?: return false
+            val dirDown = last.y >= source.height * 0.5f
+            val neighborIdx = if (dirDown) source.pageIndex + 1 else source.pageIndex - 1
+            val maxPage = currentDocInfo?.pageCount ?: 0
+            if (neighborIdx < 0 || neighborIdx >= maxPage) {
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            val targetPv = pageViews[neighborIdx] ?: ensurePageMounted(neighborIdx)
+            if (targetPv == null) {
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            activeNeighborPage = neighborIdx
+            val neighborPx = mapPointsToNeighbor(source, targetPv, localPointsPx)
+            if (neighborPx.size < 2) {
+                targetPv.clearExternalPreview()
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            // 邻页尚未提取到文本层时先触发预热，避免跨页第一划没字
+            targetPv.showExternalPreviewPoints(neighborPx.map { PointF(it.x / targetPvScale(targetPv), it.y / targetPvScale(targetPv)) })
+            if (!isFinished) return true
+
+            // 松手：分别识别源页（页内部分）与邻页片段
+            targetPv.clearExternalPreview()
+            val density = resources.displayMetrics.density
+            val srcScale = targetPvScale(source)
+            val srcPtsPt = localPointsPx.filter { it.y >= -2f * density && it.y <= source.height + 2f * density }.map { PointF(it.x / srcScale, it.y / srcScale) }
+            val dstPtsPt = neighborPx.map { PointF(it.x / targetPvScale(targetPv), it.y / targetPvScale(targetPv)) }
+            val srcBlock = if (srcPtsPt.size >= 2) source.recognizeFragment(srcPtsPt) else null
+            val dstBlock = targetPv.recognizeFragment(dstPtsPt)
+
+            if (srcBlock == null && dstBlock == null) {
+                clearNeighborPreview(source)
+                return false // 两页都没识别到正文，回退给源页默认处理
+            }
+
+            if (toolMode == ToolMode.TRANSLATE) {
+                // 跨页自动换行拼接成完整连续句子一次翻译
+                val parts = if (dirDown) listOfNotNull(srcBlock?.quotedText?.takeIf { it.isNotBlank() }, dstBlock?.quotedText?.takeIf { it.isNotBlank() }) else listOfNotNull(dstBlock?.quotedText?.takeIf { it.isNotBlank() }, srcBlock?.quotedText?.takeIf { it.isNotBlank() })
+                val mergedText = ReadingFlowCore.joinWrappedLines(parts)
+                val anchorInSource = if (srcBlock != null) {
+                    unionPtListRectInView(srcBlock.rectsPt, srcScale)
+                } else {
+                    RectF(20f, (source.height * 0.7f).toFloat(), source.width * 0.8f, (source.height * 0.7f + 30f).toFloat())
+                }
+                source.commitExternalTranslate(mergedText, anchorInSource)
+                clearNeighborPreview(source)
+                return true
+            }
+
+            // 荧光模式：按页拆分为独立 InkIndex（各自 pageIndex/quads 精确可回溯），作为同一跨页批次统一配色、只弹一次选色条
+            val drafts = ArrayList<Pair<InkIndex, android.graphics.Rect>>()
+            val orderedPairs = if (dirDown) listOf(source to srcBlock, targetPv to dstBlock) else listOf(targetPv to dstBlock, source to srcBlock)
+            for ((pv, blk) in orderedPairs) {
+                if (blk == null || blk.quotedText.isBlank() || blk.rectsPt.isEmpty()) continue
+                val model = pageTextCache[pv.pageIndex]
+                val txt = model?.text; val prefix = if (txt != null) txt.take(blk.fromIndex.coerceIn(0, txt.length)).takeLast(24) else ""
+                val suffix = if (txt != null) txt.drop(blk.toIndexExclusive.coerceIn(0, txt.length)).take(24) else ""
+                val draft = InkIndex(
+                    docHash = currentDocInfo?.docHash ?: return false,
+                    seqNo = 0,
+                    pageIndex = pv.pageIndex,
+                    color = 0xFFFFD54F.toInt(),
+                    quads = blk.rectsPt,
+                    charStart = blk.fromIndex,
+                    charEnd = blk.toIndexExclusive,
+                    textHash = Integer.toHexString(blk.quotedText.hashCode()),
+                    quotedText = blk.quotedText,
+                    prefix = prefix,
+                    suffix = suffix
+                )
+                val rPt = unionPtListRectInView(blk.rectsPt, srcScale)
+                val loc = IntArray(2).also { pv.getLocationOnScreen(it) }
+                val sr = android.graphics.Rect(
+                    (loc[0] + rPt.left).toInt(), (loc[1] + rPt.top).toInt(),
+                    (loc[0] + rPt.right).toInt(), (loc[1] + rPt.bottom).toInt()
+                )
+                drafts.add(draft to sr)
+            }
+            if (drafts.isEmpty()) {
+                clearNeighborPreview(source)
+                return false
+            }
+            commitCrossPageHighlights(drafts)
+            clearNeighborPreview(source)
+            return true
+        }
+
+        override fun onCrossPageDragCleared(source: PdfPageView) {
+            clearNeighborPreview(source)
+        }
+    }
+
+    private fun targetPvScale(pv: PdfPageView): Float = pv.currentScale().coerceAtLeast(0.05f)
+
+    private fun unionPtListRectInView(rectsPt: List<android.graphics.RectF>, scalePxPerPt: Float): android.graphics.RectF {
+        return android.graphics.RectF(
+            rectsPt.minOf { it.left } * scalePxPerPt,
+            rectsPt.minOf { it.top } * scalePxPerPt,
+            rectsPt.maxOf { it.right } * scalePxPerPt,
+            rectsPt.maxOf { it.bottom } * scalePxPerPt
+        )
+    }
+
+    private fun getPageTextModelQuiet(page: Int): com.guzifeng.oppowrite.data.PageTextModel? = pageTextCache[page]
+
+    /** 跨页多段荧光一次性后台入库（保持一页一条可回溯索引，共享统一颜色，选色条改色时整组联动），只对主段弹一次色条。 */
+
+    private fun commitCrossPageHighlights(drafts: List<Pair<InkIndex, android.graphics.Rect>>) {
+        val info = currentDocInfo ?: return
+        uiScope.launch {
+            val committed = ArrayList<InkIndex>()
+            for ((draft, _) in drafts) {
+                val existing = highlightById.values.firstOrNull { old ->
+                    old.pageIndex == draft.pageIndex && overlapRatio(old.quads, draft.quads) > 0.72f
+                }
+                if (existing != null) {
+                    committed.add(existing)
+                } else {
+                    val seq = withContext(Dispatchers.IO) { db.nextSeqNo(info.docHash) }
+                    val target = draft.copy(seqNo = seq)
+                    highlightById[target.indexId] = target
+                    withContext(Dispatchers.IO) { db.upsertIndex(target) }
+                    committed.add(target)
+                }
+            }
+            refreshVisibleHighlights()
+            refreshIndexSidebar(highlightId = committed.firstOrNull()?.indexId)
+            val first = committed.firstOrNull() ?: return@launch
+            val anchorRect = drafts.firstOrNull()?.second ?: android.graphics.Rect(0, 0, 100, 40)
+            showColorBarFor(first, anchorRect, committed.drop(1))
+        }
+    }
+
+    // ==================== Qwen-MT 与全局扫译（完全复用 UI-main Glass 组件与配色） ====================
+
+    private val trackedDialogs = java.util.Collections.synchronizedList(mutableListOf<android.app.Dialog>())
+    private var cachedAbstractSnippet = ""
+    private var cachedAbstractDocHash = ""
+    private val abstractLock = Any()
+
+    private fun trackGlassDialog(d: android.app.Dialog, onDismissExtra: (() -> Unit)? = null): android.app.Dialog {
+        synchronized(trackedDialogs) {
+            trackedDialogs.removeAll { !it.isShowing }
+            trackedDialogs.add(d)
+        }
+        d.setOnDismissListener {
+            synchronized(trackedDialogs) { trackedDialogs.remove(d) }
+            onDismissExtra?.invoke()
+        }
+        return d
+    }
+
+    private fun dismissTrackedDialogs() {
+        synchronized(trackedDialogs) {
+            trackedDialogs.forEach { runCatching { if (it.isShowing) it.dismiss() } }
+            trackedDialogs.clear()
+        }
+    }
+
+    private fun qwenEngineSummary(): String {
+        val cfg = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+        return if (cfg.getEngineMode(this) == com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT)
+            cfg.getModel(this) else "混元本地"
+    }
+
+    /** 完全使用 Glass 面板与表面样式构建的结果提示弹窗（替代样式不一致的默认 AlertDialog） */
+    private fun showGlassResultDialog(title: String, message: String, onClose: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dlg.setCanceledOnTouchOutside(true)
+        dlg.window?.apply {
+            setDimAmount(0.24f)
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.WHITE, 26f)
+            setPadding(dp(22f), dp(18f), dp(16f), dp(14f))
+        }
+        panel.addView(TextView(this).apply {
+            text = title
+            textSize = 18f
+            setTextColor(COLOR_INK)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        panel.addView(TextView(this).apply {
+            text = message
+            textSize = 14f
+            setTextColor(COLOR_MUTED)
+            setLineSpacing(dp(4f).toFloat(), 1.12f)
+            setTextIsSelectable(true)
+            setPadding(0, dp(12f), 0, dp(8f))
+        })
+        panel.addView(TextView(this).apply {
+            text = "完成"
+            textSize = 15f
+            setTextColor(COLOR_PRIMARY)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.rgb(235, 242, 255), 14f)
+            setOnClickListener {
+                dlg.dismiss()
+                onClose?.invoke()
+            }
+        }, LinearLayout.LayoutParams(-1, dp(46f)).apply { topMargin = dp(10f) })
+        dlg.setContentView(panel)
+        trackGlassDialog(dlg) { onClose?.let { cb -> runCatching { cb() } } }
+        dlg.show()
+        val w = minOf(resources.displayMetrics.widthPixels - dp(48f), dp(400f))
+        dlg.window?.setLayout(w, -2)
+    }
+
+    private fun showQwenMtMissingKeyDialog() {
+        if (isFinishing || isDestroyed) return
+        val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "需要 API Key")
+        panel.section("Qwen-MT 在线翻译")
+        panel.statusNote("Qwen-MT 是阿里云百炼机器翻译模型，填入一次 API Key（sk- 开头）即可长期使用。也可立即切回免费离线混元本地。")
+        panel.action("填入 API Key", "打开翻译设置") {
+            panel.dismiss()
+            showQwenMtSettingsDialog(autoFocusKey = true)
+        }
+        panel.action("切换到混元本地离线", "无需联网与密钥") {
+            com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig.setEngineMode(
+                this, com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.HYMT_LOCAL
+            )
+            inspector.translation.updateEngineBadge("混元本地")
+            panel.dismiss()
+            if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText)
+        }
+        trackGlassDialog(panel)
+        panel.show()
+    }
+
+    private fun showQwenMtSettingsDialog(autoFocusKey: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        val cfg = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+        val store = com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
+        val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "翻译设置")
+
+        var engineQwen = cfg.getEngineMode(this) == com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT
+        var modelSel = cfg.getModel(this)
+        var apiKeyBuf = cfg.getApiKey(this)
+        var baseUrlBuf = cfg.getBaseUrl(this)
+
+        panel.section("翻译引擎")
+        panel.action("当前引擎", if (engineQwen) "Qwen-MT 在线" else "混元本地离线") { status ->
+            engineQwen = !engineQwen
+            cfg.setEngineMode(this, if (engineQwen) com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT
+                else com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.HYMT_LOCAL)
+            val label = if (engineQwen) "Qwen-MT 在线" else "混元本地离线"
+            status.text = label
+            inspector.translation.updateEngineBadge(if (engineQwen) "Qwen-MT" else "混元本地")
+            if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText)
+        }
+
+        panel.section("Qwen-MT 接口（阿里云百炼）")
+        val keyEt = panel.input("API Key", apiKeyBuf, "sk-...", password = true) { apiKeyBuf = it.trim() }
+        panel.input("接口地址", baseUrlBuf, cfg.DEFAULT_BASE_URL) { baseUrlBuf = it.trim() }
+        panel.action("模型档位（点按切换）", modelSel) { status ->
+            modelSel = if (modelSel.contains("plus")) "qwen-mt-flash" else "qwen-mt-plus"
+            cfg.setModel(this, modelSel)
+            status.text = modelSel
+        }
+
+        panel.section("术语与上下文增强")
+        panel.toggle("术语干预", cfg.isTermsEnabled(this)) { cfg.setTermsEnabled(this, it) }
+        panel.action("自定义术语库", "${store.getCustomTerms(this).size} 条") {
+            panel.dismiss()
+            showTermManagerPanel()
+        }
+        panel.toggle("历史句对参考（本篇论文）", cfg.isTmEnabled(this)) { cfg.setTmEnabled(this, it) }
+        panel.toggle("领域说明", cfg.isDomainEnabled(this)) { cfg.setDomainEnabled(this, it) }
+        panel.toggle("论文摘要与语境", cfg.isPaperContextEnabled(this)) { cfg.setPaperContextEnabled(this, it) }
+        panel.toggle("本地混元也启用术语/语境增强", cfg.isLocalEnhanceEnabled(this)) { cfg.setLocalEnhanceEnabled(this, it) }
+
+        panel.section("连接测试")
+        val statusTv = panel.statusNote("测试连接不会切换未确认的引擎；开关项点按后立即生效。")
+        var testing = false
+        panel.action("测试连接", "验证密钥与网络") {
+            if (testing) return@action
+            val useKey = keyEt.text.toString().trim().ifBlank { apiKeyBuf }
+            val useUrl = baseUrlBuf.ifBlank { cfg.DEFAULT_BASE_URL }
+            if (useKey.isEmpty()) {
+                statusTv.text = "状态：请先填入 API Key（sk- 开头）再测试连接。"
+                return@action
+            }
+            testing = true
+            statusTv.text = "状态：正在连接 Qwen-MT 测试翻译，请稍候…"
+            val t0 = System.currentTimeMillis()
+            uiScope.launch {
+                try {
+                    val out = com.guzifeng.oppowrite.translate.qwenmt.QwenMtTranslator.translateWith(
+                        baseUrl = useUrl,
+                        apiKey = useKey,
+                        model = modelSel,
+                        text = "Attention is all you need."
+                    )
+                    val ms = System.currentTimeMillis() - t0
+                    statusTv.text = "状态：连接成功（耗时 ${ms} ms）"
+                    showGlassResultDialog("连接成功", "测试原文：Attention is all you need.\n\n译文：$out\n\n模型：$modelSel · 耗时 ${ms} ms")
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    statusTv.text = "状态：连接失败（请查看详情）"
+                    showGlassResultDialog("连接失败", e.message ?: "网络或密钥错误，请检查接口地址与密钥")
+                } finally {
+                    testing = false
+                }
+            }
+        }
+
+        trackGlassDialog(panel)
+        panel.show()
+        if (autoFocusKey) panel.post { keyEt.requestFocus() }
+    }
+
+    private fun showTermManagerPanel() {
+        if (isFinishing || isDestroyed) return
+        val store = com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
+        val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "自定义术语")
+        var srcBuf = ""
+        var dstBuf = ""
+        panel.section("添加术语对")
+        panel.input("原词", "", "如 self-attention") { srcBuf = it.trim() }
+        panel.input("固定译法", "", "如 自注意力") { dstBuf = it.trim() }
+        panel.action("添加 / 更新术语", "") {
+            if (srcBuf.isNotBlank() && dstBuf.isNotBlank()) {
+                store.addOrUpdateTerms(this, listOf(srcBuf to dstBuf))
+                panel.dismiss()
+                showTermManagerPanel()
+            } else {
+                showGlassResultDialog("内容不完整", "请同时填写原词和对应的固定译法后再添加。")
+            }
+        }
+        val terms = store.getCustomTerms(this)
+        panel.section("已添加术语（点按移除）")
+        if (terms.isEmpty()) {
+            panel.statusNote("暂无自定义术语。翻译时会自动匹配当前句中出现的词条，最多注入 6 条。")
+        } else {
+            terms.forEach { (sTerm, tTerm) ->
+                panel.action(sTerm, "译为 $tTerm") {
+                    store.removeTerm(this, sTerm)
+                    panel.dismiss()
+                    showTermManagerPanel()
+                }
+            }
+        }
+        trackGlassDialog(panel)
+        panel.show()
+    }
+
+    private fun showGlobalScanSettingsDialog() {
+        if (isFinishing || isDestroyed) return
+        val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "全局扫译")
+        var statusNoteRef: TextView? = null
+        panel.section("悬浮翻译球")
+        val runTv = panel.action("全局扫译悬浮球", if (com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)) "运行中" else "未开启") { status ->
+            val svcRunning = com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)
+            if (svcRunning) {
+                com.guzifeng.oppowrite.scan.GlobalScanOverlayService.stopOverlay(this)
+                status.text = "未开启"
+            } else {
+                val overlayOk = Settings.canDrawOverlays(this)
+                val a11yOk = com.guzifeng.oppowrite.scan.ScreenScanAccessibilityService.isEnabled(this)
+                if (!overlayOk || !a11yOk) {
+                    val missing = buildList {
+                        if (!overlayOk) add("悬浮窗权限")
+                        if (!a11yOk) add("无障碍权限")
+                    }.joinToString("、")
+                    status.text = "缺少权限"
+                    showGlassResultDialog("需要先开启权限", "全局扫译需要：$missing。\n\n请在下方对应入口开启后，再点一次「全局扫译悬浮球」开启。")
+                } else {
+                    com.guzifeng.oppowrite.scan.GlobalScanOverlayService.startOverlay(this)
+                    status.text = "已请求开启"
+                    statusNoteRef?.text = "悬浮球「译」已启动：任意 App 界面点一下全屏翻译；长按悬浮球或点卡片「选块」勾选段落翻译。"
+                }
+            }
+        }
+
+        panel.section("权限管理（点按前往系统设置）")
+        val ovStatus = Settings.canDrawOverlays(this)
+        val a11Status = com.guzifeng.oppowrite.scan.ScreenScanAccessibilityService.isEnabled(this)
+        val ovActionTv = panel.action("悬浮窗权限", if (ovStatus) "已允许" else "去开启") {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
+            } catch (_: Exception) {
+                try { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) } catch (_: Exception) {}
+            }
+        }
+        val a11ActionTv = panel.action("无障碍权限（读取屏幕文字）", if (a11Status) "已开启" else "去开启") {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {
+                showGlassResultDialog("无法跳转", "请手动进入系统「设置 → 无障碍」，找到「全局扫译（InkIndex）」并开启。")
+            }
+        }
+        statusNoteRef = panel.statusNote("状态：悬浮窗${if (ovStatus) "已授权" else "未授权"}，无障碍${if (a11Status) "已开启" else "未开启"}。\n点「译」全屏翻译；长按或「选块」勾选段落；悬浮卡片顶部引擎标签可切换 Qwen-MT 与混元本地。")
+        panel.setOnShowListener {
+            val ovNow = Settings.canDrawOverlays(this)
+            val a11Now = com.guzifeng.oppowrite.scan.ScreenScanAccessibilityService.isEnabled(this)
+            ovActionTv.text = if (ovNow) "已允许" else "去开启"
+            a11ActionTv.text = if (a11Now) "已开启" else "去开启"
+        }
+        trackGlassDialog(panel)
+        panel.show()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra("open_qwenmt_settings", false)) {
+            intent.removeExtra("open_qwenmt_settings")
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) showQwenMtSettingsDialog(autoFocusKey = true)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun registerQwenMtContextProvider() {
+        com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore.pageContextProvider = {
+            val title = currentDocInfo?.title ?: ""
+            val docHashNow = currentDocInfo?.docHash ?: ""
+            val p = currentPageVisible
+            val nearCache = HashMap<Int, String>()
+            for (pg in (p - 2)..(p + 2)) {
+                val t = pageTextCache[pg]?.text
+                if (!t.isNullOrBlank()) nearCache[pg] = t
+            }
+            val target = activeTranslateText
+            val (_, pageTxt) = com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor.selectBestPageText(nearCache, p, target)
+            val near = if (pageTxt.isNotBlank()) {
+                com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor.extractSurroundingPassage(pageTxt, target, radiusChars = 250)
+            } else ""
+            val preceding = if (pageTxt.isNotBlank()) {
+                com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor.extractPrecedingContext(pageTxt, target, maxChars = 680)
+            } else ""
+            val absSnippet = if (com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig.isPaperContextEnabled(this)) {
+                synchronized(abstractLock) {
+                    if (cachedAbstractDocHash != docHashNow || (cachedAbstractSnippet.isBlank() && pageTextCache[0] != null)) {
+                        cachedAbstractSnippet = com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor.extractAbstractSnippet(
+                            pageTextCache[0]?.text.orEmpty(),
+                            pageTextCache[1]?.text.orEmpty()
+                        )
+                        cachedAbstractDocHash = docHashNow
+                    }
+                    cachedAbstractSnippet
+                }
+            } else ""
+            com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore.PageContextHint(
+                docTitle = title,
+                nearbyText = near,
+                abstractSnippet = absSnippet,
+                precedingText = preceding
+            )
+        }
+    }
 
     private fun hyMtPhaseTag(phase: com.guzifeng.oppowrite.translate.hymt.HyMtPhase): String = when (phase) {
         com.guzifeng.oppowrite.translate.hymt.HyMtPhase.READY,
