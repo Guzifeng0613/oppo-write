@@ -21,7 +21,8 @@ import android.widget.TextView
 import com.guzifeng.oppowrite.R
 
 /** An always-accessible title bar above a scrollable list, sized to the reader's safe bounds. */
-internal class ReadingPreferences(context: Context, private val host: View, titleText: String = "阅读设置") : Dialog(context) {
+internal class ReadingPreferences(context: Context, private val host: View, titleText: String = "阅读设置") :
+    Dialog(context, android.R.style.Theme_Material_Light_Dialog_NoActionBar) {
     private val body = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(context.px(16), 0, context.px(16), context.px(16))
@@ -29,10 +30,16 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
     private lateinit var group: LinearLayout
     private val panel = object : LinearLayout(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val available = (host.height - host.paddingTop - host.paddingBottom - context.px(24)).coerceAtLeast(0)
+            val available = host.height - host.paddingTop - host.paddingBottom - context.px(24)
+            val specSize = MeasureSpec.getSize(heightMeasureSpec)
+            if (available <= 0 || specSize <= 0) {
+                // Host or window not laid out yet: never clamp height to zero, fall back to wrap-content pass.
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                return
+            }
             val limit = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) available
-                else minOf(available, MeasureSpec.getSize(heightMeasureSpec))
-            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
+                else minOf(available, specSize)
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit.coerceAtLeast(context.px(120)), MeasureSpec.AT_MOST))
         }
     }
     private val resizeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> resize() }
@@ -43,7 +50,7 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
         window?.apply {
             setDimAmount(.24f)
             setBackgroundDrawable(context.surface(Color.TRANSPARENT, 26))
-            if (Build.VERSION.SDK_INT >= 31) setBackgroundBlurRadius(context.px(24))
+            if (Build.VERSION.SDK_INT >= 31) runCatching { setBackgroundBlurRadius(context.px(24)) }
         }
         panel.orientation = LinearLayout.VERTICAL
         panel.frost(26, overlay = true)
@@ -60,7 +67,8 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
     private fun resize() {
         val available = host.width - host.paddingLeft - host.paddingRight - context.px(24)
         if (available <= 0) return
-        window?.setLayout(minOf(available, context.px(480)), WRAP_CONTENT)
+        window?.setGravity(Gravity.CENTER)
+        window?.setLayout(minOf(available, context.px(480)).coerceAtLeast(context.px(280)), WRAP_CONTENT)
         panel.requestLayout()
     }
 
@@ -68,6 +76,7 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
         super.onStart()
         host.addOnLayoutChangeListener(resizeListener)
         resize()
+        panel.post { if (isShowing) resize() }
     }
 
     override fun onStop() {

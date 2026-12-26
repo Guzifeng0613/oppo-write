@@ -231,6 +231,8 @@ class MainActivity : Activity() {
         openInitialDocument()
 
         subscribeHyMtStatusLabel()
+        registerQwenMtContextProvider()
+        handleIncomingIntent(intent)
         // 进入软件后后台自动查找本机权重并预加载/预热混元模型（延迟 1.2s 避开首帧与 PDF 打开高峰，不阻塞主线程）
         uiScope.launch {
             kotlinx.coroutines.delay(1200L)
@@ -267,8 +269,6 @@ class MainActivity : Activity() {
         rememberReadingPosition()
         // 退后台前立即把内存中合并去抖的手写笔迹刷入数据库（后台 IO 线程执行，不卡主线程）
         uiScope.launch { try { inkSaveQueue.flushAll() } catch (_: Throwable) {} }
-        registerQwenMtContextProvider()
-        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -512,7 +512,8 @@ class MainActivity : Activity() {
             onDemo = { hideLeftShelf(); openDemoPaper(forceOpenNew = true) },
             onOpen = { hideLeftShelf(); openExistingDoc(it) },
             onDelete = ::confirmDeleteDocument,
-            onClose = ::hideLeftShelf
+            onClose = ::hideLeftShelf,
+            onSettings = { showSettingsDialog() }
         )
         rootContainer.addView(leftShelfOverlay, FrameLayout.LayoutParams(-1, -1))
     }
@@ -1270,7 +1271,30 @@ class MainActivity : Activity() {
 
     // ==================== 阅读设置 ====================
 
+    private fun openSettingsSafely(label: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            runCatching { CrashLogger.record(applicationContext, Thread.currentThread(), t) }
+            runCatching {
+                if (!isFinishing && !isDestroyed) {
+                    val detail = (t.javaClass.simpleName + ": " + (t.message ?: "") + "\n" +
+                        t.stackTrace.take(8).joinToString("\n") { "  at " + it.toString() })
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle(label + " 打开异常（已保护）")
+                        .setMessage("阅读器未受影响，可继续正常使用。请在「阅读设置 → 异常日志」或截图反馈以下信息：\n\n" + detail)
+                        .setPositiveButton("知道了", null)
+                        .show()
+                }
+            }
+        }
+    }
+
     private fun showSettingsDialog() {
+        openSettingsSafely("阅读设置") { showSettingsDialogContent() }
+    }
+
+    private fun showSettingsDialogContent() {
         val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer)
         val prefs = getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
         panel.section("书写与标记")
@@ -1973,6 +1997,10 @@ class MainActivity : Activity() {
     }
 
     private fun showQwenMtSettingsDialog(autoFocusKey: Boolean = false) {
+        openSettingsSafely("翻译设置") { showQwenMtSettingsDialogContent(autoFocusKey) }
+    }
+
+    private fun showQwenMtSettingsDialogContent(autoFocusKey: Boolean = false) {
         if (isFinishing || isDestroyed) return
         val cfg = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
         val store = com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
@@ -2058,6 +2086,10 @@ class MainActivity : Activity() {
     }
 
     private fun showTermManagerPanel() {
+        openSettingsSafely("自定义术语") { showTermManagerPanelContent() }
+    }
+
+    private fun showTermManagerPanelContent() {
         if (isFinishing || isDestroyed) return
         val store = com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
         val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "自定义术语")
@@ -2093,6 +2125,10 @@ class MainActivity : Activity() {
     }
 
     private fun showGlobalScanSettingsDialog() {
+        openSettingsSafely("全局扫译设置") { showGlobalScanSettingsDialogContent() }
+    }
+
+    private fun showGlobalScanSettingsDialogContent() {
         if (isFinishing || isDestroyed) return
         val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "全局扫译")
         var statusNoteRef: TextView? = null

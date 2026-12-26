@@ -37,7 +37,8 @@ internal class LibraryShelf(
     onDemo: () -> Unit,
     private val onOpen: (PdfDocInfo) -> Unit,
     private val onDelete: (PdfDocInfo) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    private val onSettings: () -> Unit = {}
 ) : FrameLayout(context) {
     private val panel = LinearLayout(context)
     private val search = EditText(context)
@@ -78,6 +79,7 @@ internal class LibraryShelf(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(px(4), 0, 0, 0)
             addView(context.caption("文献库", 23f, bold = true), RowParams(0, WRAP_CONTENT, 1f))
+            addView(context.icon(R.drawable.ic_settings_2, "阅读设置") { onSettings() }, px(48), px(48))
             addView(context.icon(R.drawable.ic_x, "关闭文献库", onClose), px(48), px(48))
         }, MATCH_PARENT, px(56))
 
