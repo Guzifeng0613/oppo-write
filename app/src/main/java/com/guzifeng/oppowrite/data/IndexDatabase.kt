@@ -48,6 +48,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                 o.put("c", s.color)
                 o.put("w", s.widthPt.toDouble())
                 o.put("n", s.isNormalized)
+                o.put("ar", s.refAspect.toDouble())
                 val pa = JSONArray()
                 s.points.forEach { p -> pa.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble())) }
                 o.put("pts", pa)
@@ -68,7 +69,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                     val p = pa.getJSONArray(j)
                     pts.add(PointF(p.getDouble(0).toFloat(), p.getDouble(1).toFloat()))
                 }
-                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false)))
+                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false), o.optDouble("ar", 0.0).toFloat()))
             }
             return out
         }
@@ -276,6 +277,21 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.insertWithOnConflict("page_ink", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** 读取最近的机器翻译缓存句对（原文, 译文, engine），供 Qwen-MT tm_list 上下文记忆参考 */
+    fun getRecentTranslations(limit: Int = 80): List<Triple<String, String, String>> {
+        val out = ArrayList<Triple<String, String, String>>()
+        val c = readableDatabase.rawQuery(
+            "SELECT src_text, dst_text, engine FROM translation_cache ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        )
+        c.use {
+            while (it.moveToNext()) {
+                out.add(Triple(it.getString(0) ?: "", it.getString(1) ?: "", it.getString(2) ?: ""))
+            }
+        }
+        return out
     }
 
     fun getCachedTranslation(key: String): String? {
