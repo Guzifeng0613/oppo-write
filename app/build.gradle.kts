@@ -20,6 +20,7 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
 
     buildTypes {
@@ -58,6 +59,8 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("org.json:json:20231013")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
 }
 
 // PDFBox loads its glyph lists from the classpath in JVM tests. Use the same
@@ -69,4 +72,10 @@ androidComponents {
             task.classpath += files(assets)
         }
     }
+}
+
+
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "1536m"
+    jvmArgs("-XX:MaxMetaspaceSize=384m")
 }
