@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -67,35 +68,99 @@ object WorkThreads {
         private val writer: suspend (pageIndex: Int, payload: T) -> Unit
     ) {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-        private val latestPayload = ConcurrentHashMap<Int, T>()
-        private val jobs = ConcurrentHashMap<Int, Job>()
+        private val lock = Any()
+        private val writeMutex = kotlinx.coroutines.sync.Mutex()
+        private val latestPayload = HashMap<Int, T>()
+        private val jobTokens = HashMap<Int, Long>()
+        private val jobs = HashMap<Int, Job>()
+        private var nextToken = 0L
 
         fun submit(pageIndex: Int, payload: T) {
-            latestPayload[pageIndex] = payload
-            jobs[pageIndex]?.cancel()
-            jobs[pageIndex] = scope.launch {
-                delay(debounceMs)
-                val data = latestPayload.remove(pageIndex)
-                jobs.remove(pageIndex)
-                if (data != null) runCatching { writer(pageIndex, data) }
+            synchronized(lock) {
+                nextToken++
+                val token = nextToken
+                latestPayload[pageIndex] = payload
+                jobs[pageIndex]?.cancel()
+                jobTokens[pageIndex] = token
+                jobs[pageIndex] = scope.launch {
+                    try {
+                        delay(debounceMs)
+                    } catch (_: kotlinx.coroutines.CancellationException) {
+                        return@launch
+                    }
+                    // 仅当登记位仍属于自己时才取走最新数据；否则说明已有更新任务接管，直接退出不碰共享表
+                    val data: T? = synchronized(lock) {
+                        if (jobTokens[pageIndex] != token) {
+                            null
+                        } else {
+                            val d = latestPayload.remove(pageIndex)
+                            jobTokens.remove(pageIndex)
+                            jobs.remove(pageIndex)
+                            d
+                        }
+                    }
+                    if (data != null) {
+                        // 已取出的数据必须落盘，不可被后续 cancel 半路打断导致丢笔；Mutex 保证写盘严格串行不乱序
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            writeMutex.withLock {
+                                runCatching { writer(pageIndex, data) }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        /** 切页/删除文档/退出前立即同步刷完所有待写数据，保证绝不丢笔画。 */
+        /** 切页/删除文档/退出前立即刷完所有待写数据（严格串行写盘，调用方应切到后台协程） */
         suspend fun flushAll() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            val snapshot = latestPayload.toMap()
-            latestPayload.clear()
-            for ((page, data) in snapshot) {
-                runCatching { withContext(kotlinx.coroutines.Dispatchers.IO) { writer(page, data) } }
+            val snapshot: List<Pair<Int, T>>
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                jobTokens.clear()
+                snapshot = latestPayload.entries.sortedBy { it.key }.map { it.key to it.value }
+                latestPayload.clear()
+            }
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                writeMutex.withLock {
+                    for ((page, data) in snapshot) {
+                        runCatching { writer(page, data) }
+                    }
+                }
+            }
+        }
+
+        /**
+         * 立即异步刷盘所有待写数据：在队列自身的独立 IO 作用域执行，不受 Activity uiScope.cancel() 影响，
+         * 写盘使用 NonCancellable + writeMutex 串行，保证与 submit 并发时最终落盘顺序绝不颠倒。
+         */
+        fun flushAllNowAsync(): Job {
+            val snapshot: List<Pair<Int, T>>
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                jobTokens.clear()
+                snapshot = latestPayload.entries.sortedBy { it.key }.map { it.key to it.value }
+                latestPayload.clear()
+            }
+            return scope.launch {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    writeMutex.withLock {
+                        for ((page, data) in snapshot) {
+                            runCatching { writer(page, data) }
+                        }
+                    }
+                }
             }
         }
 
         fun clearPending() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            latestPayload.clear()
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                jobTokens.clear()
+                latestPayload.clear()
+            }
         }
     }
 }

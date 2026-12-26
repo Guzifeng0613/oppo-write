@@ -178,4 +178,98 @@ object HyMtPrompt {
         val len = text.trim().length
         return (len * 2).coerceIn(64, 1024)
     }
+
+    /** 本地混元术语与上下文增强输入（配合 HY-MT1.5 官方专用提示词模板使用） */
+    data class EnhancementInput(
+        val terms: List<Pair<String, String>> = emptyList(),
+        val contextText: String = ""
+    )
+
+    /**
+     * HY-MT1.5 官方模型卡原生术语干预与上下文翻译模板：
+     * - 仅术语：「参考下面的翻译：\n{src} 翻译成 {dst}\n将以下文本翻译为{目标中文名}，注意只需要输出翻译后的结果，不要额外解释：\n{text}」
+     * - 仅上下文：「{context}\n参考上面的信息，把下面的文本翻译成{目标中文名}，注意不需要翻译上文，也不要额外解释：\n{text}」
+     * - 两者同时存在：前缀合并放上方，收尾统一用「参考上面的信息…注意不需要翻译上文」，防止 1.8B 小模型把术语表或摘要也翻译输出。
+     * - 两者皆空：回退基础官方 buildPrompt。
+     */
+    fun buildEnhancedPrompt(text: String, source: MtLanguage, target: MtLanguage, enhancement: EnhancementInput): String {
+        val trimmed = text.trim()
+        val cleanTerms = enhancement.terms
+            .filter { it.first.isNotBlank() && it.second.isNotBlank() }
+            .take(6)
+        val cleanContext = truncateAtLastSentence(enhancement.contextText.trim(), 740)
+        if (cleanTerms.isEmpty() && cleanContext.isEmpty()) {
+            return buildPrompt(trimmed, source, target)
+        }
+        val targetName = target.chineseName
+        val termsBlock = if (cleanTerms.isNotEmpty()) {
+            val lines = cleanTerms.map { (s, t) ->
+                s.replace('\n', ' ').trim() + " 翻译成 " + t.replace('\n', ' ').trim()
+            }
+            "参考下面的翻译：\n" + lines.joinToString("\n")
+        } else ""
+        // 严格对齐 tencent/HY-MT1.5 官方模型卡 README 原始字节模板：
+        // 术语模板：参考下面的翻译：\n{src} 翻译成 {dst}\n\n将以下文本翻译为{target}，注意只需要输出翻译后的结果，不要额外解释：\n{text}
+        // 上下文模板：{context}\n参考上面的信息，把下面的文本翻译成{target}，注意不需要翻译上文，也不要额外解释：\n{text}
+        return when {
+            cleanTerms.isNotEmpty() && cleanContext.isNotEmpty() ->
+                "$termsBlock\n\n$cleanContext\n参考上面的信息，把下面的文本翻译成${targetName}，注意不需要翻译上文，也不要额外解释：\n$trimmed"
+            cleanTerms.isNotEmpty() ->
+                "$termsBlock\n\n将以下文本翻译为${targetName}，注意只需要输出翻译后的结果，不要额外解释：\n$trimmed"
+            else ->
+                "$cleanContext\n参考上面的信息，把下面的文本翻译成${targetName}，注意不需要翻译上文，也不要额外解释：\n$trimmed"
+        }
+    }
+
+    /** 超长时只在最后一个英文句号边界截断，绝不硬切半句（找不到句号则返回空串） */
+    fun truncateAtLastSentence(text: String, maxChars: Int): String {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.length <= maxChars) return clean
+        val sub = clean.substring(0, maxChars)
+        val lastDot = sub.lastIndexOf(". ")
+        return if (lastDot >= maxChars / 4) sub.substring(0, lastDot + 1) else ""
+    }
+
+    /** 提取第一个完整句作为背景兜底（无句号时截到 maxChars 并补句号保证完整句形态） */
+    fun firstCompleteSentence(text: String, maxChars: Int = 220): String {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.isEmpty()) return ""
+        val m = Regex(""".*?[.!?](?:\s|$)""").find(clean)
+        if (m != null) return m.value.trim().take(maxChars)
+        val sub = clean.take(maxChars).trimEnd(',', ';', ':', '-')
+        return if (sub.isNotEmpty() && !sub.endsWith('.')) "$sub." else sub
+    }
+
+    /** 保守估算 prompt token 数：CJK 约 1.2 token/字，拉丁字符约 0.34 token/字符 */
+    fun estimatePromptTokens(text: String): Int {
+        var cjk = 0
+        var other = 0
+        for (ch in text) {
+            if (ch.code >= 0x2E80) cjk++ else other++
+        }
+        return (cjk * 1.2 + other * 0.34 + 0.999).toInt() + 32
+    }
+
+    /** n_ctx = 2048 下的 maxTokens 预算保护：确保 prompt 估算 token + maxTok 留出充足余量 */
+    fun computeLocalMaxTokens(trimmed: String, prompt: String, enhanced: Boolean): Int {
+        val base = estimatePredictLength(trimmed)
+        if (!enhanced) return base.coerceIn(64, 1536)
+        val budgetCap = (1820 - estimatePromptTokens(prompt)).coerceIn(160, 1100)
+        return base.coerceIn(64, budgetCap)
+    }
+
+    /** 本地小模型上下文预算压缩：摘要首句 + 前后原文片段，总长限制 maxChars（默认 740 字符），避免超出 n_ctx=2048 */
+    fun compactContextForLocal(abstractSnippet: String, nearbyText: String, maxChars: Int = 740): String {
+        val cleanAbs = abstractSnippet.replace(Regex("\\s+"), " ").replace(Regex("""\[[0-9,\s–\-]+\]"""), " ")
+            .filter { it.code in 32..126 }.trim()
+        val cleanNear = nearbyText.replace(Regex("\\s+"), " ").replace(Regex("""\[[0-9,\s–\-]+\]"""), " ")
+            .filter { it.code in 32..126 }.trim()
+        val absFirstSent = cleanAbs.split(Regex("(?<=\\.)\\s+")).take(2).joinToString(" ").take(220)
+        val combined = if (absFirstSent.isNotBlank()) "$absFirstSent $cleanNear" else cleanNear
+        val limit = maxChars.coerceIn(160, 760)
+        if (combined.length <= limit) return combined
+        val cut = combined.substring(0, limit)
+        val lastDot = cut.lastIndexOf(". ")
+        return if (lastDot >= limit / 2) cut.substring(0, lastDot + 1) else cut.trimEnd() + "."
+    }
 }
