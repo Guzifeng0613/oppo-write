@@ -15,17 +15,32 @@ class ReaderMetaStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val lock = Any()
+    private val bookmarksCache = HashMap<String, List<DocBookmark>>()
+    private val tagsCache = HashMap<String, List<NoteTag>>()
+    private val tagMapCache = HashMap<String, Map<String, String>>()
 
     fun getBookmarks(docHash: String): MutableList<DocBookmark> = synchronized(lock) {
-        decodeBookmarks(prefs.getString("bookmarks_$docHash", "[]") ?: "[]").toMutableList()
+        val cached = bookmarksCache[docHash]
+        if (cached != null) return@synchronized cached.toMutableList()
+        val decoded = decodeBookmarks(prefs.getString("bookmarks_$docHash", "[]") ?: "[]")
+        bookmarksCache[docHash] = decoded
+        decoded.toMutableList()
     }
 
     fun getTags(docHash: String): MutableList<NoteTag> = synchronized(lock) {
-        decodeTags(prefs.getString("tags_$docHash", "[]") ?: "[]").toMutableList()
+        val cached = tagsCache[docHash]
+        if (cached != null) return@synchronized cached.toMutableList()
+        val decoded = decodeTags(prefs.getString("tags_$docHash", "[]") ?: "[]")
+        tagsCache[docHash] = decoded
+        decoded.toMutableList()
     }
 
     fun getNoteTagMap(docHash: String): MutableMap<String, String> = synchronized(lock) {
-        decodeStringMap(prefs.getString("note_tags_$docHash", "{}") ?: "{}").toMutableMap()
+        val cached = tagMapCache[docHash]
+        if (cached != null) return@synchronized LinkedHashMap(cached)
+        val decoded = decodeStringMap(prefs.getString("note_tags_$docHash", "{}") ?: "{}")
+        tagMapCache[docHash] = decoded
+        LinkedHashMap(decoded)
     }
 
     fun getNoteTagId(docHash: String, indexId: String): String? = synchronized(lock) {
@@ -41,12 +56,14 @@ class ReaderMetaStore(context: Context) {
         list.add(bm)
         list.sortBy { it.pageIndex }
         prefs.edit().putString("bookmarks_$docHash", encodeBookmarks(list)).apply()
+        bookmarksCache[docHash] = list.toList()
         Pair(bm, true)
     }
 
     fun removeBookmark(docHash: String, bookmarkId: String) = synchronized(lock) {
         val list = getBookmarks(docHash).filterNot { it.id == bookmarkId }
         prefs.edit().putString("bookmarks_$docHash", encodeBookmarks(list)).apply()
+        bookmarksCache[docHash] = list.toList()
     }
 
     fun isPageBookmarked(docHash: String, pageIndex: Int): Boolean =
@@ -60,6 +77,7 @@ class ReaderMetaStore(context: Context) {
         val tag = NoteTag(UUID.randomUUID().toString(), clean, color)
         list.add(tag)
         prefs.edit().putString("tags_$docHash", encodeTags(list)).apply()
+        tagsCache[docHash] = list.toList()
         tag
     }
 
@@ -74,12 +92,15 @@ class ReaderMetaStore(context: Context) {
             .putString("tags_$docHash", encodeTags(list))
             .putString("note_tags_$docHash", encodeStringMap(map))
             .apply()
+        tagsCache[docHash] = list.toList()
+        tagMapCache[docHash] = map.toMap()
     }
 
     fun setNoteTag(docHash: String, indexId: String, tagId: String?) = synchronized(lock) {
         val map = getNoteTagMap(docHash)
         if (tagId.isNullOrBlank()) map.remove(indexId) else map[indexId] = tagId
         prefs.edit().putString("note_tags_$docHash", encodeStringMap(map)).apply()
+        tagMapCache[docHash] = map.toMap()
     }
 
     fun clearNoteTag(docHash: String, indexId: String) = setNoteTag(docHash, indexId, null)

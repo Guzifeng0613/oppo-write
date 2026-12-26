@@ -139,6 +139,7 @@ class MainActivity : Activity() {
     private lateinit var leftRailContainer: LinearLayout
     private val thumbLoader by lazy { com.guzifeng.oppowrite.ui.reader.PageThumbnailLoader() }
     private val metaStore by lazy { com.guzifeng.oppowrite.data.ReaderMetaStore(applicationContext) }
+    private val noteSaveMutex = kotlinx.coroutines.sync.Mutex()
     private var defaultHighlightColor: Int = 0xFFFFD54F.toInt()
     private var selectedRailTagId: String? = null
     private var currentTagsCache: List<com.guzifeng.oppowrite.data.NoteTag> = emptyList()
@@ -291,7 +292,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         // 退后台前立即把内存中合并去抖的手写笔迹刷入数据库（后台 IO 线程执行，不卡主线程）
-        uiScope.launch { try { inkSaveQueue.flushAll() } catch (_: Throwable) {} }
+        try { inkSaveQueue.flushAllNowAsync() } catch (_: Throwable) {}
     }
 
     override fun onDestroy() {
@@ -302,7 +303,7 @@ class MainActivity : Activity() {
         docPreloadJob?.cancel()
         pageRenderJobs.values.forEach { it.cancel() }
         pageRenderJobs.clear()
-        try { inkSaveQueue.clearPending() } catch (_: Throwable) {}
+        try { inkSaveQueue.flushAllNowAsync() } catch (_: Throwable) {}
         activeNotePopup?.dismissSilently()
         outlineJob?.cancel()
         runCatching { thumbLoader.destroy() }
@@ -632,8 +633,8 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(scrollWindowRunnable)
         cancelPendingNoteOpen()
         dismissAllPopupsSilently()
-        // 清理未落库的已删文档笔画合并队列（防止稍后异步写到别的文档）
-        inkSaveQueue.clearPending()
+        // 关闭文档前把去抖窗口内尚未落库的手写笔画立即刷入独立 IO 队列（payload 自带 docHash 绝不串文档，绝不丢最后一笔）
+        inkSaveQueue.flushAllNowAsync()
         try { pdfDoc?.session?.close() } catch (_: Throwable) {}
         pdfDoc = null
         currentDocInfo = null
@@ -888,7 +889,7 @@ class MainActivity : Activity() {
                 showLightToast("正在打开 PDF…")
                 // 切文档前先把上一篇文档尚未落库的合并笔画刷入后台数据库，不丢笔迹
                 withContext(WorkThreads.io) {
-                    try { inkSaveQueue.flushAll() } catch (_: Throwable) {}
+                    try { inkSaveQueue.flushAllNowAsync().join() } catch (_: Throwable) {}
                 }
 
                 // 所有 PDF 打开、SHA256、数据库读取与 N 页尺寸/笔画读取集中在一个后台 IO 任务中完成，主线程零等待
@@ -2987,63 +2988,75 @@ class MainActivity : Activity() {
             targetIndexId: String?
         ) {
             val info = currentDocInfo ?: run {
-                showLightToast("请先打开一篇文献再记笔记")
+                noteRailView.onSaveFailure("请先打开一篇文献再记笔记")
                 return
             }
             val hash = info.docHash
             uiScope.launch {
+                noteSaveMutex.lock()
                 var savedId = targetIndexId ?: ""
-                val ok: Boolean = withContext(WorkThreads.io) {
-                    try {
-                        if (targetIndexId != null) {
-                            val cur = highlightById[targetIndexId] ?: return@withContext false
-                            val copy = copyForDb(cur)
-                            if (format == NoteFormat.INK) {
-                                copy.inkStrokes.clear()
-                                copy.inkStrokes.addAll(inkStrokes.map { it.copyDeep() })
-                                copy.lastFormat = NoteFormat.INK
+                val ok: Boolean = try {
+                    withContext(WorkThreads.io) {
+                        try {
+                            if (targetIndexId != null) {
+                                val cur = highlightById[targetIndexId] ?: return@withContext false
+                                val copy = copyForDb(cur)
+                                if (format == NoteFormat.INK) {
+                                    // 手写格式：确保只含笔迹（清理旧富文本残留，避免分类徽章与预览错乱）
+                                    copy.inkStrokes.clear()
+                                    copy.inkStrokes.addAll(inkStrokes.map { it.copyDeep() })
+                                    copy.noteRichHtml = ""
+                                    copy.noteMarkdown = ""
+                                    copy.noteText = ""
+                                    copy.lastFormat = NoteFormat.INK
+                                } else {
+                                    // 富文本格式：确保清理旧手写残留，保证为纯富文本笔记
+                                    copy.inkStrokes.clear()
+                                    copy.noteRichHtml = richHtml
+                                    copy.noteText = plainText
+                                    copy.noteMarkdown = ""
+                                    copy.lastFormat = NoteFormat.RICH
+                                }
+                                db.upsertIndex(copy)
+                                copy.modifiedAt = System.currentTimeMillis()
+                                highlightById[copy.indexId] = copy
                             } else {
-                                copy.noteRichHtml = richHtml
-                                copy.noteText = plainText
-                                copy.noteMarkdown = ""
-                                copy.lastFormat = NoteFormat.RICH
+                                // 序号分配与入库在 Mutex 内原子完成，连续快速保存也不会拿到重复 seqNo
+                                val nextSeq = db.nextSeqNo(hash)
+                                val pageForNote = currentPageVisible
+                                val created = InkIndex(
+                                    docHash = hash,
+                                    seqNo = nextSeq,
+                                    pageIndex = pageForNote,
+                                    color = defaultHighlightColor,
+                                    quads = emptyList(),
+                                    inkStrokes = if (format == NoteFormat.INK) inkStrokes.map { it.copyDeep() }.toMutableList() else mutableListOf(),
+                                    noteRichHtml = if (format == NoteFormat.RICH) richHtml else "",
+                                    noteText = if (format == NoteFormat.RICH) plainText else "",
+                                    lastFormat = format
+                                )
+                                db.upsertIndex(created)
+                                savedId = created.indexId
+                                highlightById[created.indexId] = created
                             }
-                            db.upsertIndex(copy)
-                            copy.modifiedAt = System.currentTimeMillis()
-                            withContext(Dispatchers.Main) { highlightById[copy.indexId] = copy }
-                        } else {
-                            val nextSeq = db.nextSeqNo(hash)
-                            val pageForNote = currentPageVisible
-                            val created = InkIndex(
-                                docHash = hash,
-                                seqNo = nextSeq,
-                                pageIndex = pageForNote,
-                                color = defaultHighlightColor,
-                                quads = emptyList(),
-                                inkStrokes = inkStrokes.map { it.copyDeep() }.toMutableList(),
-                                noteRichHtml = if (format == NoteFormat.RICH) richHtml else "",
-                                noteText = if (format == NoteFormat.RICH) plainText else "",
-                                lastFormat = format
-                            )
-                            db.upsertIndex(created)
-                            savedId = created.indexId
-                            withContext(Dispatchers.Main) { highlightById[created.indexId] = created }
+                            metaStore.setNoteTag(hash, savedId, tagId)
+                            true
+                        } catch (t: Throwable) {
+                            t.printStackTrace()
+                            false
                         }
-                        metaStore.setNoteTag(hash, savedId, tagId)
-                        true
-                    } catch (t: Throwable) {
-                        t.printStackTrace()
-                        false
                     }
+                } finally {
+                    noteSaveMutex.unlock()
                 }
                 if (ok) {
                     refreshVisibleHighlights()
                     refreshIndexSidebar(highlightId = savedId)
                     refreshLeftRailTags()
                     noteRailView.onSaveSuccess(savedId)
-                    showLightToast(if (targetIndexId != null) "笔记已更新" else "笔记已保存")
                 } else {
-                    showLightToast("笔记保存失败，请重试")
+                    // 失败时保留用户输入内容并弹出明确结果提示（不静默吞掉笔记）
+                    noteRailView.onSaveFailure(if (targetIndexId != null) "修改内容未能写入本地数据库，原内容已保留在编辑框中，请点击「重试」。" else "笔记未能写入本地数据库，你刚写的内容已保留在输入区中，请点击「重试」重新保存。")
                 }
             }
         }
