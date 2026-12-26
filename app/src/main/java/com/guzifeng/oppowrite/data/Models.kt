@@ -162,7 +162,7 @@ data class InkIndex(
     }
 
     /** 右侧索引栏显示的批注摘要。 */
-    fun notePreview(): String {
+    fun notePreview(includeIcon: Boolean = true): String {
         val stripRich = noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
         val candidates = listOf(
             lastFormat to when (lastFormat) {
@@ -186,7 +186,7 @@ data class InkIndex(
             NoteFormat.IMAGE -> "🖼 "
             NoteFormat.INK -> "✍ "
         }
-        return prefixIcon + best.second.replace(Regex("\\s+"), " ").take(60)
+        return (if (includeIcon) prefixIcon else "") + best.second.replace(Regex("\\s+"), " ").take(60)
     }
 }
 

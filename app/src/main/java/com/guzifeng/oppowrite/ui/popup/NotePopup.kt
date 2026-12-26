@@ -1,23 +1,28 @@
 package com.guzifeng.oppowrite.ui.popup
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.text.Html
 import android.text.Spannable
-import android.text.style.UnderlineSpan
+import android.text.TextUtils
 import android.text.style.StyleSpan
+import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -25,20 +30,26 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import android.os.Handler
-import android.os.Looper
+import com.guzifeng.oppowrite.R
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.NoteFormat
+import com.guzifeng.oppowrite.ui.Glass
+import com.guzifeng.oppowrite.ui.PdfPageView
+import com.guzifeng.oppowrite.ui.caption
+import com.guzifeng.oppowrite.ui.frost
+import com.guzifeng.oppowrite.ui.icon
+import com.guzifeng.oppowrite.ui.surface
 import com.guzifeng.oppowrite.util.WorkThreads
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.util.UUID
 
 /** 批注小浮窗：文本/富文本/Markdown/图片/手写五种格式独立存储，互不覆盖。 */
 class NotePopup(
@@ -57,7 +68,7 @@ class NotePopup(
     var onRequestPickImage: ((NotePopup) -> Unit)? = null
 
     private var popup: PopupWindow? = null
-    private var isDismissing = false
+    private var hadNoteOnOpen = false
     private var current: InkIndex? = null
     private var anchorInHost: RectF? = null
     private var currentTab: NoteFormat = NoteFormat.TEXT
@@ -65,6 +76,12 @@ class NotePopup(
     private val stateMachine = NotePopupStateMachine()
     private var popupScope: CoroutineScope? = null
 
+    private var observedWindow: View? = null
+    private var lastArea = Rect()
+    private val windowChanged = ViewTreeObserver.OnGlobalLayoutListener {
+        val window = observedWindow
+        if (window != null && window.popupArea() != lastArea) reposition()
+    }
     private var lastX = 0
     private var lastY = 0
 
@@ -82,97 +99,61 @@ class NotePopup(
     private val cachedViews = mutableMapOf<NoteFormat, View>()
 
     private fun dp(d: Float): Int = (d * context.resources.displayMetrics.density).toInt()
-    private fun screenWidth(): Int = context.resources.displayMetrics.widthPixels
-    private fun screenHeight(): Int = context.resources.displayMetrics.heightPixels
-
-    private fun toScreenRect(anchor: RectF): RectF {
-        val loc = IntArray(2)
-        hostView.getLocationOnScreen(loc)
-        return RectF(loc[0] + anchor.left, loc[1] + anchor.top, loc[0] + anchor.right, loc[1] + anchor.bottom)
-    }
-
     //region 视图构建
     private fun buildRoot(): LinearLayout {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-            elevation = dp(16f).toFloat()
-            background = GradientDrawable().apply {
-                cornerRadius = dp(16f).toFloat()
-                setColor(Color.WHITE)
-                setStroke(dp(1f), Color.parseColor("#E2E8F0"))
-            }
+            frost(24, overlay = true)
+            setPadding(dp(16f), dp(4f), dp(16f), dp(16f))
         }
-
-        root.addView(buildTitleBar())
-        root.addView(buildQuoteBar())
-        root.addView(buildTabBar())
-
-        contentBox = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            setPadding(0, dp(10f), 0, 0)
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(buildTitleBar())
+            addView(buildQuoteBar())
+            addView(buildTabBar())
         }
-        root.addView(contentBox)
-
-        val saveBtn = TextView(context).apply {
-            text = "完成并保存"
-            textSize = 14f
+        contentBox = FrameLayout(context).apply { setPadding(0, dp(12f), 0, 0) }
+        body.addView(contentBox, MATCH_PARENT, WRAP_CONTENT)
+        // The action stays pinned when a keyboard, short split or long note reduces usable space.
+        val scroller = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body, MATCH_PARENT, WRAP_CONTENT)
+        }
+        root.addView(scroller, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
+        val save = context.caption("完成并保存", 15f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(12f), 0, dp(12f))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12f).toFloat()
-                setColor(Color.parseColor("#4F46E5"))
-            }
+            background = context.surface(Glass.blue, 16)
             setOnClickListener { finishAndSave() }
         }
-        val saveWrap = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12f), 0, 0)
-            addView(saveBtn)
-        }
-        root.addView(saveWrap)
+        root.addView(save, LinearLayout.LayoutParams(MATCH_PARENT, dp(48f)).apply { topMargin = dp(12f) })
         return root
     }
 
     private fun buildTitleBar(): LinearLayout {
-        val idxColor = current?.color ?: Color.parseColor("#FFD54F")
         val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52f)
         }
         val dot = View(context).apply {
-            val size = dp(10f)
-            layoutParams = LinearLayout.LayoutParams(size, size)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(idxColor)
-            }
+            background = context.surface(current?.color ?: ColorBarPopup.DEFAULT_COLOR, 6)
         }
-        val title = TextView(context).apply {
-            text = titleText()
-            textSize = 14f
-            setTextColor(Color.parseColor("#0F172A"))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(8f), 0, 0, 0)
+        val title = context.caption(titleText(), 15f, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        val translateBtn = textButton("翻译原文") {
-            current?.let { callbacks.onTranslateText(it.quotedText) }
+        val translateBtn = context.icon(R.drawable.ic_languages, "翻译原文") {
+            val text = current?.quotedText ?: return@icon
+            dismiss()
+            callbacks.onTranslateText(text)
         }
-        val deleteBtn = textButton("删除") { confirmDelete() }
-        val closeBtn = TextView(context).apply {
-            text = "✕"
-            textSize = 15f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(dp(12f), 0, 0, 0)
-            setOnClickListener { closePopup(notifySave = true) }
+        val deleteBtn = context.caption("删除", 13f, 0xffbd2637.toInt()).apply {
+            gravity = Gravity.CENTER
+            setOnClickListener { confirmDelete() }
         }
-        bar.addView(dot)
-        bar.addView(title)
-        bar.addView(LinearLayout(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        bar.addView(translateBtn)
-        bar.addView(deleteBtn)
-        bar.addView(closeBtn)
+        val closeBtn = context.icon(R.drawable.ic_x, "保存并关闭笔记") { dismiss() }
+        bar.addView(dot, dp(10f), dp(10f))
+        bar.addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(9f) })
+        for (action in listOf(translateBtn, deleteBtn, closeBtn)) bar.addView(action, dp(48f), dp(48f))
 
         // 拖动标题栏移动浮窗
         bar.setOnTouchListener(object : View.OnTouchListener {
@@ -183,6 +164,7 @@ class NotePopup(
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent.requestDisallowInterceptTouchEvent(true)
                         startRawX = event.rawX
                         startRawY = event.rawY
                         startX = lastX
@@ -192,9 +174,10 @@ class NotePopup(
                     MotionEvent.ACTION_MOVE -> {
                         val dx = (event.rawX - startRawX).toInt()
                         val dy = (event.rawY - startRawY).toInt()
-                        val nx = (startX + dx).coerceIn(0, screenWidth() - dp(60f))
-                        val ny = (startY + dy).coerceIn(0, screenHeight() - dp(60f))
-                        popup?.update(nx, ny, -1, -1)
+                        val pw = popup ?: return false
+                        val nx = lastArea.fitX(startX + dx, pw.width)
+                        val ny = lastArea.fitY(startY + dy, pw.height)
+                        pw.update(nx, ny, -1, -1)
                         lastX = nx
                         lastY = ny
                         return true
@@ -208,68 +191,48 @@ class NotePopup(
 
     private fun titleText(): String {
         val idx = current ?: return ""
-        return "#${idx.seqNo} 批注 · P.${idx.pageIndex + 1}"
-    }
-
-    private fun textButton(label: String, onClick: () -> Unit): TextView {
-        return TextView(context).apply {
-            text = label
-            textSize = 12f
-            setTextColor(Color.parseColor("#4F46E5"))
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
-            setOnClickListener { onClick() }
-        }
+        return "笔记 #${idx.seqNo}  ·  第 ${idx.pageIndex + 1} 页"
     }
 
     private fun buildQuoteBar(): LinearLayout {
-        val idxColor = current?.color ?: Color.parseColor("#FFD54F")
         val wrap = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10f), 0, 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10f).toFloat()
-                setColor(Color.parseColor("#F8FAFC"))
-            }
-            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            background = context.surface(0x0e375994, 14)
+            setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
         }
         val bar = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(3f), LinearLayout.LayoutParams.MATCH_PARENT)
-            background = GradientDrawable().apply {
-                setColor(idxColor)
-            }
+            background = context.surface(current?.color ?: ColorBarPopup.DEFAULT_COLOR, 2)
         }
-        val text = TextView(context).apply {
-            text = current?.quotedText ?: ""
-            textSize = 13f
-            setTextColor(Color.parseColor("#334155"))
+        val quote = context.caption(current?.quotedText.orEmpty(), 13.5f, Glass.muted).apply {
             maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2f).toFloat(), 1f)
             setPadding(dp(10f), 0, 0, 0)
-            setOnClickListener { maxLines = Int.MAX_VALUE }
+            setOnClickListener { maxLines = if (maxLines == 3) Int.MAX_VALUE else 3 }
         }
-        wrap.addView(bar)
-        wrap.addView(text)
+        wrap.addView(bar, dp(3f), MATCH_PARENT)
+        wrap.addView(quote)
         return wrap
     }
 
     private fun buildTabBar(): HorizontalScrollView {
         val scroll = HorizontalScrollView(context).apply {
+            isFillViewport = true
             isHorizontalScrollBarEnabled = false
-            setPadding(0, dp(12f), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12f) }
         }
         val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            background = context.surface(0x122e4f7a, 14)
+            setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
         }
         NoteFormat.entries.forEach { format ->
-            val btn = TextView(context).apply {
-                text = format.label
-                textSize = 13f
+            val btn = context.caption(format.label, 13f).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(14f), dp(7f), dp(14f), dp(7f))
+                setSingleLine()
+                setPadding(dp(8f), 0, dp(8f), 0)
                 setOnClickListener { switchTab(format) }
             }
             tabButtons[format] = btn
-            row.addView(btn)
+            row.addView(btn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(42f), 1f))
         }
         scroll.addView(row)
         return scroll
@@ -278,17 +241,15 @@ class NotePopup(
     private fun refreshTabButtons() {
         tabButtons.forEach { (format, btn) ->
             val selected = format == currentTab
-            btn.background = GradientDrawable().apply {
-                cornerRadius = dp(14f).toFloat()
-                if (selected) {
-                    setColor(Color.parseColor("#4F46E5"))
-                    setStroke(0, Color.TRANSPARENT)
-                } else {
-                    setColor(Color.parseColor("#F1F5F9"))
-                    setStroke(dp(1f), Color.parseColor("#E2E8F0"))
-                }
+            btn.isSelected = selected
+            btn.background = if (selected) context.surface(Color.WHITE, 11) else null
+            btn.elevation = if (selected) dp(1f).toFloat() else 0f
+            btn.setTextColor(if (selected) Glass.blue else Glass.muted)
+            if (selected) btn.post {
+                val row = btn.parent as? View ?: return@post
+                val scroll = row.parent as? HorizontalScrollView ?: return@post
+                scroll.smoothScrollTo(btn.left - (scroll.width - btn.width) / 2, 0)
             }
-            btn.setTextColor(if (selected) Color.WHITE else Color.parseColor("#475569"))
         }
     }
     //endregion
@@ -310,16 +271,13 @@ class NotePopup(
     private fun styledEditText(hint: String): EditText {
         return EditText(context).apply {
             this.hint = hint
-            textSize = 14f
-            setTextColor(Color.parseColor("#0F172A"))
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            minLines = 4
+            textSize = 15f
+            setTextColor(Glass.ink)
+            setHintTextColor(Glass.muted)
+            setLineSpacing(dp(3f).toFloat(), 1f)
+            minLines = 5
             gravity = Gravity.TOP or Gravity.START
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10f).toFloat()
-                setColor(Color.parseColor("#F8FAFC"))
-                setStroke(dp(1f), Color.parseColor("#E2E8F0"))
-            }
+            background = context.surface(Color.WHITE, 14, Glass.line)
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
         }
     }
@@ -336,9 +294,18 @@ class NotePopup(
         val i = toolChip("I", false) { applyStyle(android.graphics.Typeface.ITALIC) }
         val u = toolChip("U", false) { applyUnderline() }
         val clear = toolChip("清除", false) { clearFormat() }
-        toolbar.addView(b); toolbar.addView(i); toolbar.addView(u); toolbar.addView(clear)
+        b.contentDescription = "加粗"
+        i.contentDescription = "斜体"
+        i.setTypeface(i.typeface, android.graphics.Typeface.ITALIC)
+        u.contentDescription = "下划线"
+        u.paintFlags = u.paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+        clear.contentDescription = "清除格式"
+        listOf(b, i, u, clear).forEach { toolbar.addView(it) }
         richEdit = styledEditText("输入富文本笔记…")
-        col.addView(toolbar)
+        col.addView(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolbar)
+        })
         col.addView(richEdit!!)
         return col
     }
@@ -346,15 +313,18 @@ class NotePopup(
     private fun toolChip(label: String, bold: Boolean, onClick: () -> Unit): TextView {
         return TextView(context).apply {
             text = label
-            textSize = 13f
+            textSize = 14f
             gravity = Gravity.CENTER
+            minimumWidth = dp(44f)
+            minimumHeight = dp(44f)
             setTypeface(typeface, if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
             setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
-            setTextColor(Color.parseColor("#334155"))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8f).toFloat()
-                setColor(Color.parseColor("#F1F5F9"))
+            setTextColor(Glass.blue)
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                marginEnd = dp(4f)
+                bottomMargin = dp(6f)
             }
+            background = context.surface(0x0e375994, 12)
             setOnClickListener { onClick() }
         }
     }
@@ -395,8 +365,9 @@ class NotePopup(
         val topRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         mdToggle = TextView(context).apply {
             text = "预览"
-            textSize = 12f
-            setTextColor(Color.parseColor("#4F46E5"))
+            textSize = 14f
+            minimumHeight = dp(44f)
+            setTextColor(Glass.blue)
             setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             setOnClickListener { toggleMarkdownPreview() }
         }
@@ -404,7 +375,7 @@ class NotePopup(
         mdEdit = styledEditText("输入 Markdown…")
         mdPreview = TextView(context).apply {
             textSize = 14f
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(Glass.ink)
             visibility = View.GONE
             setOnLongClickListener {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
@@ -437,14 +408,12 @@ class NotePopup(
     private fun buildImageTab(): View {
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val addBtn = TextView(context).apply {
-            text = "+ 添加图片"
-            textSize = 13f
-            setTextColor(Color.parseColor("#4F46E5"))
-            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10f).toFloat()
-                setColor(Color.parseColor("#EEF2FF"))
-            }
+            text = "添加图片"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48f)
+            setTextColor(Glass.blue)
+            background = context.surface(Color.WHITE, 14, Glass.line)
             setOnClickListener { onRequestPickImage?.invoke(this@NotePopup) }
         }
         val scroll = HorizontalScrollView(context).apply {
@@ -472,21 +441,15 @@ class NotePopup(
                 tag = path
                 layoutParams = LinearLayout.LayoutParams(size, size)
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10f).toFloat()
-                    setColor(Color.parseColor("#F1F5F9"))
-                }
+                background = context.surface(Color.WHITE, 12, Glass.line)
+                clipToOutline = true
             }
-            val del = TextView(context).apply {
-                text = "✕"
-                textSize = 11f
-                gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#DC2626"))
-                setOnClickListener {
-                    val pos = imagePaths.indexOf(path)
-                    if (pos >= 0) imagePaths.removeAt(pos)
-                    refreshThumbnails()
-                }
+            val del = context.icon(R.drawable.ic_x, "移除图片") {
+                imagePaths.remove(path)
+                refreshThumbnails()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(44f))
+                setColorFilter(0xffbd2637.toInt())
             }
             item.addView(iv)
             item.addView(del)
@@ -521,32 +484,36 @@ class NotePopup(
     private fun buildInkTab(): View {
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val toolbar = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        InkNoteCanvas.PALETTE.forEach { color ->
-            val chip = View(context).apply {
-                val c = dp(24f)
-                layoutParams = LinearLayout.LayoutParams(c, c).apply { marginEnd = dp(8f) }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(color)
-                }
-                setOnClickListener { inkCanvas?.setColor(color) }
+        val colors = InkNoteCanvas.PALETTE
+        val names = listOf("黑色", "红色", "蓝色")
+        val chips = colors.mapIndexed { index, color ->
+            InkSwatch(context, names[index], color, 20).apply { mark(index == 0) }
+        }
+        chips.forEachIndexed { index, chip ->
+            chip.setOnClickListener {
+                inkCanvas?.setColor(colors[index])
+                chips.forEach { it.mark(it == chip) }
             }
-            toolbar.addView(chip)
+            toolbar.addView(chip, dp(44f), dp(44f))
         }
         val undo = toolChip("撤销", false) { inkCanvas?.undoLast() }
         val clear = toolChip("清空", false) { inkCanvas?.clear() }
         toolbar.addView(undo)
         toolbar.addView(clear)
         inkCanvas = InkNoteCanvas(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(200f))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10f).toFloat()
-                setColor(Color.WHITE)
-                setStroke(dp(1f), Color.parseColor("#E2E8F0"))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            background = context.surface(Color.WHITE, 14, Glass.line)
+            setOnTouchListener { view, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    view.parent.requestDisallowInterceptTouchEvent(true)
+                }
+                false
             }
-            setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
         }
-        col.addView(toolbar)
+        col.addView(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolbar)
+        })
         col.addView(inkCanvas!!)
         return col
     }
@@ -624,23 +591,16 @@ class NotePopup(
     //endregion
 
     //region 弹出定位
-    private fun windowAnchor(): View {
-        // 用 Activity 根窗口 decorView 获取 WindowToken：x/y 为屏幕绝对坐标（Gravity.TOP|START），
-        // 即使页面 hostView 滚动/卸载/重挂也不会抛 View not attached 或 BadTokenException。
-        val decor = (context as? Activity)?.window?.decorView
-        return if (decor != null && decor.isAttachedToWindow) decor else hostView
-    }
-
     private fun ensurePopup(anchor: RectF) {
-        anchorInHost = anchor
+        anchorInHost = RectF(anchor)
+        val parent = hostView.popupParent()
         val root = buildRoot()
-        val w = minOf(dp(400f), (screenWidth() * 0.88f).toInt())
-        val pw = PopupWindow(root, w, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            isFocusable = true
+        val pw = PopupWindow(root, WRAP_CONTENT, WRAP_CONTENT, true).apply {
             isOutsideTouchable = true
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            elevation = dp(16f).toFloat()
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+            elevation = dp(14f).toFloat()
+            inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
         pw.setOnDismissListener {
             if (popup === pw) {
@@ -649,71 +609,81 @@ class NotePopup(
             }
         }
         popup = pw
-        // 必须先 loadTab 把当前高亮已保存的笔记回填到输入控件，再展示！
         loadTab(currentTab)
         showTabView()
         refreshTabButtons()
+        observedWindow = parent
+        parent.viewTreeObserver.addOnGlobalLayoutListener(windowChanged)
         positionPopup()
+    }
+
+    private fun stopObservingWindow() {
+        observedWindow?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(windowChanged)
+        observedWindow = null
+    }
+
+    /** Re-anchor after PDF reflow without rebuilding editors or losing the current selection. */
+    fun reposition() {
+        if (isShowing()) positionPopup()
     }
 
     private fun positionPopup() {
         val pw = popup ?: return
-        val root = contentBox?.parent as? View ?: return
-        val anchor = anchorInHost ?: return
-        val screen = toScreenRect(anchor)
-        val maxW = minOf(dp(400f), (screenWidth() * 0.88f).toInt())
-        val maxH = (screenHeight() * 0.75f).toInt()
-
+        val parent = observedWindow ?: return
+        if (!parent.isAttachedToWindow) return
+        val area = parent.popupArea()
+        if (area.isEmpty) return
+        lastArea = area
+        val anchor = current?.let { (hostView as? PdfPageView)?.getHighlightRectInView(it.indexId) }
+            ?: anchorInHost ?: return
+        val location = IntArray(2).also { hostView.getLocationInWindow(it) }
+        val target = RectF(anchor).apply { offset(location[0].toFloat(), location[1].toFloat()) }
+        val fraction = if (parent.width > parent.height) .46f else .82f
+        val w = (area.width() * fraction).toInt().coerceIn(dp(380f), dp(540f)).coerceAtMost(area.width())
+        val maxH = (area.height() * .8f).toInt().coerceAtLeast(dp(420f)).coerceAtMost(area.height())
+        if (currentTab == NoteFormat.INK) {
+            inkCanvas?.let { ink ->
+                val canvasHeight = minOf((w * .56f).toInt(), maxH / 2).coerceAtLeast(dp(96f))
+                if (ink.layoutParams.height != canvasHeight) {
+                    ink.layoutParams = ink.layoutParams.apply { height = canvasHeight }
+                }
+            }
+        }
+        pw.contentView.measure(
+            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
+        )
+        val h = pw.contentView.measuredHeight.coerceAtMost(maxH)
+        val gap = dp(12f)
+        val right = target.right.toInt() + gap
+        val left = target.left.toInt() - gap - w
+        val below = target.bottom.toInt() + gap
+        val above = target.top.toInt() - gap - h
+        val beside = right + w <= area.right || left >= area.left
+        lastX = area.fitX(when {
+            right + w <= area.right -> right
+            left >= area.left -> left
+            else -> target.centerX().toInt() - w / 2
+        }, w)
+        lastY = area.fitY(when {
+            beside -> target.top.toInt()
+            below + h <= area.bottom -> below
+            above >= area.top -> above
+            target.centerY() < area.centerY() -> area.bottom - h
+            else -> area.top
+        }, h)
         try {
-            root.measure(
-                View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
-            )
-            val popupW = root.measuredWidth.coerceIn(dp(280f), maxW)
-            val popupH = root.measuredHeight.coerceIn(dp(120f), maxH)
-            val margin = dp(10f)
-
-            var x: Int
-            var y: Int
-            if (screen.right + margin + popupW <= screenWidth() - margin) {
-                x = (screen.right + margin).toInt()
-                y = clampY(screen.top.toInt(), popupH, margin)
-            } else if (screen.left - margin - popupW >= margin) {
-                x = (screen.left - margin - popupW).toInt()
-                y = clampY(screen.top.toInt(), popupH, margin)
-            } else {
-                x = clampX((screen.centerX() - popupW / 2).toInt(), popupW, margin)
-                y = if (screen.bottom + margin + popupH <= screenHeight() - margin) {
-                    screen.bottom.toInt() + margin
-                } else {
-                    (screen.top - popupH - margin).toInt()
-                }
-                y = clampY(y, popupH, margin)
-            }
-            x = clampX(x, popupW, margin)
-
-            lastX = x
-            lastY = y
             if (pw.isShowing) {
-                pw.update(x, y, popupW, popupH)
+                pw.update(lastX, lastY, w, h)
             } else {
-                val anchorView = windowAnchor()
-                if (anchorView.isAttachedToWindow || anchorView.windowToken != null) {
-                    pw.showAtLocation(anchorView, Gravity.TOP or Gravity.START, x, y)
-                }
+                pw.width = w
+                pw.height = h
+                pw.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, lastX, lastY)
             }
-        } catch (t: Throwable) {
-            // 弹窗定位失败绝不导致宿主 Activity 闪退
-            try { pw.dismiss() } catch (_: Throwable) {}
-            if (popup === pw) popup = null
+        } catch (_: WindowManager.BadTokenException) {
+            dismiss()
         }
     }
-
-    private fun clampX(x: Int, popupW: Int, margin: Int): Int =
-        x.coerceIn(margin, (screenWidth() - popupW - margin).coerceAtLeast(margin))
-
-    private fun clampY(y: Int, popupH: Int, margin: Int): Int =
-        y.coerceIn(margin, (screenHeight() - popupH - margin).coerceAtLeast(margin))
     //endregion
 
     /** 打开批注浮窗。[anchorInHost] 为相对 hostView 左上角的 px RectF。 */
@@ -730,6 +700,7 @@ class NotePopup(
         teardownViewsOnly()
 
         current = index
+        hadNoteOnOpen = index.hasAnyNote()
         currentTab = index.lastFormat
         imagePaths.clear()
         imagePaths.addAll(index.imagePaths)
@@ -740,6 +711,7 @@ class NotePopup(
     }
 
     private fun teardownViewsOnly() {
+        stopObservingWindow()
         try { popup?.setOnDismissListener(null) } catch (_: Throwable) {}
         try { popup?.dismiss() } catch (_: Throwable) {}
         popup = null
@@ -757,32 +729,18 @@ class NotePopup(
         inkCanvas = null
     }
 
-    private fun applyDecision(decision: NotePopupStateMachine.Decision) {
+    private fun applyDecision(decision: NotePopupStateMachine.Decision, saveEmpty: Boolean = false) {
         val idx = current
         try {
             if (decision.shouldWriteBack && idx != null) {
                 writeCurrentTabBack()
             }
         } catch (_: Throwable) {}
-        try {
-            if (decision.dismissWindow) {
-                isDismissing = true
-                try { popup?.dismiss() } catch (_: Throwable) {}
-                isDismissing = false
-            }
-        } catch (_: Throwable) {}
-        if (popup != null) {
-            try { popup?.setOnDismissListener(null) } catch (_: Throwable) {}
-            try { popup?.dismiss() } catch (_: Throwable) {}
-        }
-        popup = null
-        val scopeToCancel = popupScope
-        popupScope = null
-        scopeToCancel?.cancel()
+        teardownViewsOnly()
 
         if (decision.shouldSaveCallback && idx != null) {
             try {
-                if (idx.hasAnyNote()) {
+                if (saveEmpty || hadNoteOnOpen || idx.hasAnyNote()) {
                     idx.modifiedAt = System.currentTimeMillis()
                     callbacks.onSave(idx)
                 }
@@ -795,17 +753,8 @@ class NotePopup(
 
     private fun finishAndSave() {
         if (!stateMachine.canPop()) return
-        // 「完成并保存」无条件保存当前内容（即使只有部分文本）并关闭
-        stateMachine.onCloseRequested(notifySave = true)
-        val idx = current
-        try {
-            writeCurrentTabBack()
-            if (idx != null) {
-                idx.modifiedAt = System.currentTimeMillis()
-                callbacks.onSave(idx)
-            }
-        } catch (_: Throwable) {}
-        closePopup(notifySave = false)
+        // Explicit save also persists removal of the last note, leaving its highlight intact.
+        applyDecision(stateMachine.onCloseRequested(notifySave = true), saveEmpty = true)
     }
 
     private fun confirmDelete() {
@@ -840,14 +789,8 @@ class NotePopup(
     /** 不触发保存、也不触发回调地强制关闭（文档切换/删除清理现场时使用）。 */
     fun dismissSilently() {
         stateMachine.markSuppressNextSave()
-        val d = stateMachine.onCloseRequested(notifySave = false, isDelete = true)
-        if (d.dismissWindow) {
-            isDismissing = true
-            teardownViewsOnly()
-            isDismissing = false
-        } else {
-            teardownViewsOnly()
-        }
+        stateMachine.onCloseRequested(notifySave = false, isDelete = true)
+        teardownViewsOnly()
     }
 
     fun isShowing(): Boolean = popup?.isShowing == true

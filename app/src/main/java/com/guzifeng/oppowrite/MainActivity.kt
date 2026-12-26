@@ -14,26 +14,19 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -53,13 +46,18 @@ import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
 import com.guzifeng.oppowrite.translate.ApiSettings
 import com.guzifeng.oppowrite.translate.TranslateMode
 import com.guzifeng.oppowrite.translate.TranslationManager
-import com.guzifeng.oppowrite.ui.InkPadView
 import com.guzifeng.oppowrite.ui.PdfPageView
-import com.guzifeng.oppowrite.ui.SidebarDiff
-import com.guzifeng.oppowrite.ui.ToolIconView
+import com.guzifeng.oppowrite.ui.Glass
+import com.guzifeng.oppowrite.ui.LibraryShelf
+import com.guzifeng.oppowrite.ui.ReaderNavigation
+import com.guzifeng.oppowrite.ui.ReaderInspector
+import com.guzifeng.oppowrite.ui.ReaderWorkspace
+import com.guzifeng.oppowrite.ui.ReaderSizing
+import com.guzifeng.oppowrite.ui.icon
+import com.guzifeng.oppowrite.ui.markActive
+import androidx.core.view.doOnNextLayout
 import com.guzifeng.oppowrite.ui.popup.ColorBarPopup
 import com.guzifeng.oppowrite.ui.popup.NotePopup
-import com.guzifeng.oppowrite.ui.popup.TranslatePopup
 import com.guzifeng.oppowrite.util.CrashLogger
 import com.guzifeng.oppowrite.util.PageWindowPlanner
 import com.guzifeng.oppowrite.util.WorkThreads
@@ -86,11 +84,10 @@ class MainActivity : Activity() {
         private const val REQ_PICK_MODEL_FILE = 4103
         private const val REQ_PICK_MODEL_DIR = 4104
 
-        private val COLOR_PRIMARY = Color.rgb(79, 70, 229)      // #4F46E5
-        private val COLOR_INK = Color.rgb(15, 23, 42)            // #0F172A
-        private val COLOR_MUTED = Color.rgb(100, 116, 139)       // #64748B
-        private val COLOR_BG = Color.rgb(241, 245, 249)          // #F1F5F9
-        private val COLOR_BORDER = Color.rgb(226, 232, 240)      // #E2E8F0
+        private val COLOR_PRIMARY = Glass.blue
+        private val COLOR_INK = Glass.ink
+        private val COLOR_MUTED = Glass.muted
+        private val COLOR_BORDER = Glass.line
 
         val PEN_QUICK_COLORS = intArrayOf(
             Color.rgb(31, 41, 55),    // 深墨黑
@@ -131,27 +128,18 @@ class MainActivity : Activity() {
         db.savePageInk(payload.docHash, pageIndex, payload.strokes)
     }
 
-    private val pageCardViews = mutableMapOf<String, View>()
-    private val sidebarHolders = mutableMapOf<String, SidebarCardHolder>()
-    private var sidebarHolderOrder = mutableListOf<String>()
-    private var sidebarEmptyView: TextView? = null
     private var shelfRefreshGeneration: Int = 0
     private val highlightById = ConcurrentHashMap<String, InkIndex>()
 
     // UI 控件引用
     private lateinit var rootContainer: FrameLayout
-    private lateinit var centerColumn: LinearLayout
-    private lateinit var docTitleView: TextView
-    private var pageIndicatorView: TextView? = null
+    private lateinit var workspace: ReaderWorkspace
+    private lateinit var navigation: ReaderNavigation
+    private lateinit var inspector: ReaderInspector
     private lateinit var pdfScrollView: ScrollView
     private lateinit var pdfPagesColumn: LinearLayout
-    private lateinit var rightIndexPanel: LinearLayout
-    private lateinit var indexListColumn: LinearLayout
-    private lateinit var indexCountView: TextView
-    private lateinit var leftShelfOverlay: FrameLayout
-    private lateinit var leftShelfList: LinearLayout
-
-    private val modeButtons = mutableMapOf<ToolMode, View>()
+    private lateinit var leftShelfOverlay: LibraryShelf
+    private val modeButtons = mutableMapOf<ToolMode, android.widget.ImageButton>()
     private val penColorDots = mutableListOf<View>()
     private var translateModeToggleView: TextView? = null
     private var translateJob: Job? = null
@@ -163,9 +151,6 @@ class MainActivity : Activity() {
     private var modelDialogStatusTv: TextView? = null
     private var modelDialogSubTv: TextView? = null
     private var modelDialogProgress: ProgressBar? = null
-    private var indexToggleView: TextView? = null
-    private var penWidthLabel: TextView? = null
-    private var zoomLabelView: TextView? = null
 
     // 书写与防误触设置（持久化）
     private var fingerDrawingEnabled: Boolean = false
@@ -199,8 +184,6 @@ class MainActivity : Activity() {
     private var activeNotePopup: NotePopup? = null
     private var activeNotePopupPage: PdfPageView? = null
     private var activeNotePopupIndexId: String? = null
-    private var activeTranslatePopup: TranslatePopup? = null
-    private var activeTranslatePopupPage: PdfPageView? = null
     private var activeTranslateText: String = ""
     private var pendingImagePopup: NotePopup? = null
     private var selectedIndexId: String? = null
@@ -212,8 +195,6 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLogger.install(applicationContext)
-        window.statusBarColor = COLOR_INK
-        window.decorView.systemUiVisibility = 0
 
         try {
             PdfEngine.init(applicationContext)
@@ -225,6 +206,7 @@ class MainActivity : Activity() {
 
         rootContainer = FrameLayout(this)
         setContentView(rootContainer)
+        Glass.behind(this, rootContainer)
 
         buildMainLayout()
         setupPdfScrollListener()
@@ -279,6 +261,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        rememberReadingPosition()
         // 退后台前立即把内存中合并去抖的手写笔迹刷入数据库（后台 IO 线程执行，不卡主线程）
         uiScope.launch { try { inkSaveQueue.flushAll() } catch (_: Throwable) {} }
     }
@@ -293,20 +276,43 @@ class MainActivity : Activity() {
         pageRenderJobs.clear()
         try { inkSaveQueue.clearPending() } catch (_: Throwable) {}
         activeNotePopup?.dismissSilently()
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backCallback = null
+        }
         uiScope.cancel()
         try { doubleClickReceiver?.unregister(this) } catch (_: Exception) {}
         colorBarPopup?.dismiss()
         translateJob?.cancel()
         com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
-        activeTranslatePopup?.dismiss()
+        workspace.viewport.removeCallbacks(resizeReader)
         try { localModelDialog?.dismiss() } catch (_: Throwable) {}
         localModelDialog = null
         try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
         super.onDestroy()
     }
 
+    private var shelfOpen = false
+    private var backCallback: android.window.OnBackInvokedCallback? = null
+
+    private fun updateBackHandler() {
+        if (Build.VERSION.SDK_INT < 33 || isDestroyed || !::leftShelfOverlay.isInitialized) return
+        val open = workspace.drawerOpen || shelfOpen
+        if (open && backCallback == null) {
+            val callback = android.window.OnBackInvokedCallback {
+                if (shelfOpen) hideLeftShelf() else workspace.closeDrawer()
+            }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            backCallback = callback
+        } else if (!open) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backCallback = null
+        }
+    }
+
     override fun onBackPressed() {
-        if (leftShelfOverlay.visibility == View.VISIBLE) {
+        if (shelfOpen) {
             hideLeftShelf()
             return
         }
@@ -315,7 +321,7 @@ class MainActivity : Activity() {
             activeNotePopup = null
             return
         }
-        super.onBackPressed()
+        if (!workspace.closeDrawer()) super.onBackPressed()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -328,9 +334,9 @@ class MainActivity : Activity() {
             }
         }
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (leftShelfOverlay.visibility == View.VISIBLE) { hideLeftShelf(); return true }
+            if (shelfOpen) { hideLeftShelf(); return true }
             if (activeNotePopup?.isShowing() == true) { activeNotePopup?.dismiss(); return true }
-            if (activeTranslatePopup?.isShowing() == true) { activeTranslatePopup?.dismiss(); return true }
+            if (workspace.closeDrawer()) return true
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -353,320 +359,216 @@ class MainActivity : Activity() {
     // ==================== 主界面构建 ====================
 
     private fun buildMainLayout() {
-        val mainVertical = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(COLOR_BG)
+        navigation = ReaderNavigation(this, uiScope) { page, offset ->
+            workspace.closeDrawer()
+            goToPage(page, offsetPt = offset)
         }
-        rootContainer.addView(mainVertical, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        // 1. 顶部极简工具栏：文献 | 荧光笔图标 | 钢笔图标 (三色点) | 橡皮图标 | 翻译 | …… | 设置
-        val toolbarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12f), dp(6f), dp(14f), dp(6f))
-            setBackgroundColor(Color.WHITE)
+        inspector = ReaderInspector(this,
+            onOpen = { item ->
+                workspace.closeDrawer()
+                jumpToIndex(item, openNote = true)
+            },
+            onColor = { item, swatch ->
+                val xy = IntArray(2).also(swatch::getLocationOnScreen)
+                showColorBarFor(item, Rect(xy[0], xy[1], xy[0] + swatch.width, xy[1] + swatch.height))
+            },
+            onTranslate = ::startTranslate,
+            onSelectText = {
+                toolMode = ToolMode.TRANSLATE
+                workspace.closeDrawer()
+                showLightToast("在论文上划过要翻译的文字")
+            },
+            getPage = { pageViews[currentPageVisible] },
+            jump = { delta -> goToPage(currentPageVisible + delta) }
+        )
+        workspace = ReaderWorkspace(this, navigation, inspector, createTools(),
+            ::showLeftShelf, ::exportPdfWithAnnotations, ::showSettingsDialog)
+        rootContainer.addView(workspace, FrameLayout.LayoutParams(-1, -1))
+        workspace.onDrawerChange = {
+            updateBackHandler()
+            inspector.post { inspector.refreshPreview() }
+            updateOverlayBlur()
         }
-        mainVertical.addView(toolbarRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54f)))
-        mainVertical.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)))
+        workspace.title.text = "墨迹论文"
+        workspace.setReadingActions(::resetFitWidth, ::adjustZoom) { delta -> goToPage(currentPageVisible + delta) }
 
-        toolbarRow.addView(toolButton("☰ 文献", primary = false) {
-            if (leftShelfOverlay.visibility == View.VISIBLE) hideLeftShelf() else showLeftShelf()
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)).apply { marginEnd = dp(10f) })
-
-        // 荧光笔、钢笔（圆珠笔）：仅圆形矢量图标 + 圆圈选中标注，不带文字
-        addCircleToolButton(toolbarRow, ToolMode.HIGHLIGHT, ToolIconView.KIND_HIGHLIGHTER)
-        addCircleToolButton(toolbarRow, ToolMode.PEN, ToolIconView.KIND_PEN_NIB)
-
-        // 圆珠笔三色快选小圆点（紧挨钢笔图标）
-        val dotsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(3f), 0, dp(3f), 0)
-        }
-        penColorDots.clear()
-        PEN_QUICK_COLORS.forEachIndexed { idx, color ->
-            val dot = View(this)
-            val lp = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { setMargins(dp(3f), 0, dp(3f), 0) }
-            dotsRow.addView(dot, lp)
-            dot.setOnClickListener {
-                currentPenColor = color
-                pageViews.values.forEach { it.penColor = color }
-                refreshModeButtonStyles()
-                if (toolMode != ToolMode.PEN) toolMode = ToolMode.PEN
-            }
-            penColorDots.add(dot)
-        }
-        toolbarRow.addView(dotsRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)).apply { marginEnd = dp(8f) })
-
-        // 橡皮：仅橡皮造型圆圈图标，不带文字
-        addCircleToolButton(toolbarRow, ToolMode.ERASER, ToolIconView.KIND_ERASER)
-
-        // 划词翻译：仅「翻译」两个字，不带图标
-        addModeButton(toolbarRow, ToolMode.TRANSLATE, "翻译")
-
-        // 弹性留白，把「设置」推到最右侧
-        toolbarRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-
-        toolbarRow.addView(toolButton("设置", primary = false) { showSettingsDialog() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)))
-
-        // 2. 中部工作区：左侧文档标题+页流 + 右侧常驻索引栏
-        val workArea = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        mainVertical.addView(workArea, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        centerColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(229, 231, 235))
-        }
-        workArea.addView(centerColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-
-        // 文档标题信息条
-        val headerBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16f), dp(7f), dp(16f), dp(7f))
-            setBackgroundColor(Color.WHITE)
-        }
-        docTitleView = TextView(this).apply {
-            text = "墨迹论文 InkIndex"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTextColor(COLOR_INK)
-            setTypeface(typeface, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-        }
-        headerBar.addView(docTitleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        centerColumn.addView(headerBar)
-        centerColumn.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)))
-
-        // 提示横幅（引导操作，优雅小巧）
         pdfScrollView = ScrollView(this).apply {
-            isFillViewport = false
-            setBackgroundColor(Color.rgb(229, 231, 235))
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         }
         pdfPagesColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16f), dp(16f), dp(16f), dp(48f))
+            setPadding(0, 0, 0, dp(36f))
         }
-        pdfScrollView.addView(pdfPagesColumn, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        centerColumn.addView(pdfScrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        // 右侧面板（批注索引列表）
-        rightIndexPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
+        pdfScrollView.addView(pdfPagesColumn, ViewGroup.LayoutParams(-1, -2))
+        workspace.viewport.addView(pdfScrollView, FrameLayout.LayoutParams(-2, -1))
+        workspace.viewport.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) {
+                colorBarPopup?.dismiss()
+                workspace.viewport.removeCallbacks(resizeReader)
+                workspace.viewport.postOnAnimation(resizeReader)
+            }
         }
-        val indexHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14f), dp(10f), dp(14f), dp(8f))
-        }
-        indexCountView = TextView(this).apply {
-            text = "批注索引（0）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(COLOR_INK)
-        }
-        indexHeader.addView(indexCountView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        indexHeader.addView(compactTextBtn("收起") { toggleIndexPanel(forceHide = true) })
-        rightIndexPanel.addView(indexHeader)
-
-        val indexHint = TextView(this).apply {
-            text = "划荧光 → 松手选色 → 点击高亮写笔记。点卡片或高亮双向回溯，✏️ 图标表示已有笔记。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(14f), 0, dp(14f), dp(8f))
-        }
-        rightIndexPanel.addView(indexHint)
-        rightIndexPanel.addView(View(this).apply { setBackgroundColor(COLOR_BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1f)))
-
-        val indexScroll = ScrollView(this)
-        indexListColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10f), dp(10f), dp(10f), dp(24f))
-        }
-        indexScroll.addView(indexListColumn)
-        rightIndexPanel.addView(indexScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        workArea.addView(rightIndexPanel, LinearLayout.LayoutParams(dp(310f), ViewGroup.LayoutParams.MATCH_PARENT))
-
         refreshModeButtonStyles()
+        refreshIndexSidebar()
+    }
+
+    private val resizeReader = Runnable {
+        if (!isDestroyed && currentDocInfo != null) {
+            applyLayoutAndRenderForScale()
+            workspace.postOnAnimation { activeNotePopup?.reposition() }
+        }
+    }
+
+    private fun createTools(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(6f), 0, dp(6f), 0)
+        }
+        fun tool(mode: ToolMode, res: Int, label: String) {
+            val button = icon(res, label) {
+                toolMode = mode
+                if (mode == ToolMode.TRANSLATE) {
+                    if (workspace.docked) {
+                        workspace.showInspector()
+                        inspector.showTab(1)
+                    } else showLightToast("在论文上划过要翻译的文字")
+                } else if (mode == ToolMode.HIGHLIGHT) inspector.showTab(0)
+                workspace.closeDrawer()
+            }
+            modeButtons[mode] = button
+            bar.addView(button, LinearLayout.LayoutParams(0, dp(46f), 1f))
+        }
+        tool(ToolMode.HIGHLIGHT, R.drawable.ic_highlighter, "荧光笔")
+        tool(ToolMode.PEN, R.drawable.ic_pen_tool, "圆珠笔")
+        PEN_QUICK_COLORS.forEachIndexed { index, color ->
+            val dot = View(this)
+            val target = FrameLayout(this).apply {
+                contentDescription = listOf("黑色圆珠笔", "红色圆珠笔", "蓝色圆珠笔")[index]
+                tooltipText = contentDescription
+                addView(dot, FrameLayout.LayoutParams(dp(24f), dp(24f), Gravity.CENTER))
+                setOnClickListener {
+                    currentPenColor = color
+                    pageViews.values.forEach { it.penColor = color }
+                    toolMode = ToolMode.PEN
+                    workspace.closeDrawer()
+                }
+            }
+            bar.addView(target, LinearLayout.LayoutParams(0, dp(48f), .94f))
+            penColorDots.add(dot)
+        }
+        tool(ToolMode.ERASER, R.drawable.ic_eraser, "橡皮擦")
+        bar.addView(View(this).apply { setBackgroundColor(Glass.line) },
+            LinearLayout.LayoutParams(dp(1f), dp(24f)).apply { setMargins(dp(5f), 0, dp(5f), 0) })
+        tool(ToolMode.TRANSLATE, R.drawable.ic_languages, "划词翻译")
+        return bar
+    }
+
+    private fun refreshModeButtonStyles() {
+        modeButtons.forEach { (mode, view) -> view.markActive(mode == toolMode, primary = true) }
+        penColorDots.forEachIndexed { index, dot ->
+            val color = PEN_QUICK_COLORS[index]
+            val selected = color == currentPenColor
+            (dot.parent as View).isSelected = selected && toolMode == ToolMode.PEN
+            dot.background = android.graphics.drawable.LayerDrawable(arrayOf(
+                roundedBg(Color.TRANSPARENT, 12f, if (selected) color else Color.TRANSPARENT, 1.5f),
+                roundedBg(color, 10f)
+            )).apply {
+                val inset = dp(4f)
+                setLayerInset(1, inset, inset, inset, inset)
+            }
+        }
     }
 
     private fun buildLeftShelfOverlay() {
-        leftShelfOverlay = FrameLayout(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(0x66000000)
-            setOnClickListener { hideLeftShelf() }
-        }
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
-            setOnClickListener { /* 拦截点击防止穿透关闭 */ }
-            elevation = 24f
-        }
-        val lp = FrameLayout.LayoutParams(dp(290f), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
-        leftShelfOverlay.addView(panel, lp)
+        leftShelfOverlay = LibraryShelf(this,
+            onImport = { hideLeftShelf(); launchPdfPicker() },
+            onDemo = { hideLeftShelf(); openDemoPaper(forceOpenNew = true) },
+            onOpen = { hideLeftShelf(); openExistingDoc(it) },
+            onDelete = ::confirmDeleteDocument,
+            onClose = ::hideLeftShelf
+        )
+        rootContainer.addView(leftShelfOverlay, FrameLayout.LayoutParams(-1, -1))
+    }
 
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18f), dp(20f), dp(18f), dp(14f))
-            setBackgroundColor(COLOR_INK)
+    private fun rememberReadingPosition() {
+        val hash = currentDocInfo?.docHash ?: return
+        val page = currentPageVisible
+        val scale = currentPxPerPt
+        uiScope.launch(WorkThreads.io) {
+            runCatching { db.updateDocPosition(hash, page, scale) }
         }
-        val title = TextView(this).apply {
-            text = "墨迹论文 InkIndex"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-        }
-        val subtitle = TextView(this).apply {
-            text = "OPPO Pad 5 Pro · Pencil 3 Pro 论文批注"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.rgb(199, 210, 254))
-            setPadding(0, dp(4f), 0, 0)
-        }
-        header.addView(title)
-        header.addView(subtitle)
-        panel.addView(header)
+    }
 
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14f), dp(14f), dp(14f), dp(6f))
-        }
-        actions.addView(toolButton("＋ 导入本地 PDF", primary = true) { launchPdfPicker() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44f))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44f)))
-        actions.addView(toolButton("打开内置演示论文", primary = false) {
-            hideLeftShelf()
-            openDemoPaper(forceOpenNew = true)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44f)).apply { topMargin = dp(8f) }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44f)).apply { topMargin = dp(8f) })
-        panel.addView(actions)
-
-        val sectionLabel = TextView(this).apply {
-            text = "最近文献（索引与文件 SHA-256 绑定，改名不丢批注）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
-        }
-        panel.addView(sectionLabel)
-
-        val shelfScroll = ScrollView(this)
-        leftShelfList = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12f), dp(2f), dp(12f), dp(20f))
-        }
-        shelfScroll.addView(leftShelfList)
-        panel.addView(shelfScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        rootContainer.addView(leftShelfOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    private fun updateOverlayBlur() {
+        if (Build.VERSION.SDK_INT < 31) return
+        fun blur() = android.graphics.RenderEffect.createBlurEffect(
+            dp(6f).toFloat(), dp(6f).toFloat(), android.graphics.Shader.TileMode.CLAMP
+        )
+        // Only blur the obscured layer. Drawing on the PDF always uses the unfiltered canvas.
+        workspace.setRenderEffect(if (shelfOpen) blur() else null)
+        workspace.viewport.setRenderEffect(if (workspace.drawerOpen && !shelfOpen) blur() else null)
     }
 
     private fun showLeftShelf() {
+        workspace.closeDrawer()
         refreshShelfList()
-        leftShelfOverlay.visibility = View.VISIBLE
+        shelfOpen = true
+        updateOverlayBlur()
+        leftShelfOverlay.open()
+        updateBackHandler()
     }
 
     private fun hideLeftShelf() {
-        leftShelfOverlay.visibility = View.GONE
+        shelfOpen = false
+        updateOverlayBlur()
+        leftShelfOverlay.close()
+        updateBackHandler()
     }
 
     private fun refreshShelfList() {
         val gen = ++shelfRefreshGeneration
+        val page = currentPageVisible
+        val hash = currentDocInfo?.docHash
+        val scale = currentPxPerPt
         uiScope.launch {
             val docs = withContext(WorkThreads.io) {
+                if (hash != null) runCatching { db.updateDocPosition(hash, page, scale) }
                 try { db.listDocs() } catch (_: Exception) { emptyList() }
             }
-            if (gen == shelfRefreshGeneration) renderShelfCards(docs)
+            if (gen == shelfRefreshGeneration) leftShelfOverlay.bind(docs, currentDocInfo?.docHash)
         }
     }
 
-    private fun renderShelfCards(docs: List<PdfDocInfo>) {
-        leftShelfList.removeAllViews()
-        if (docs.isEmpty()) {
-            leftShelfList.addView(TextView(this).apply {
-                text = "暂无文献\n点击上方「导入本地 PDF」或打开演示论文开始。"
-                setTextColor(COLOR_MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(8f), dp(12f), dp(8f), dp(12f))
-            })
-            return
-        }
-        docs.forEach { doc ->
-            val isCurrent = currentDocInfo?.docHash == doc.docHash
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedBg(
-                    if (isCurrent) 0xFFEEF2FF.toInt() else Color.WHITE,
-                    10f,
-                    if (isCurrent) COLOR_PRIMARY else COLOR_BORDER,
-                    if (isCurrent) 1.5f else 1f
-                )
-                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8f) }
-                layoutParams = lp
-            }
-            card.addView(TextView(this).apply {
-                text = doc.title
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setTextColor(COLOR_INK)
-                setTypeface(typeface, Typeface.BOLD)
-                maxLines = 2
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            val metaRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(6f), 0, 0)
-            }
-            metaRow.addView(TextView(this).apply {
-                text = "${doc.pageCount} 页 · 上次读至 P.${doc.lastPage + 1}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(COLOR_MUTED)
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            metaRow.addView(TextView(this).apply {
-                text = "删除"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.rgb(220, 38, 38))
-                setPadding(dp(8f), dp(2f), dp(2f), dp(2f))
-                setOnClickListener {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle("删除文献记录？")
-                        .setMessage("将移除《${doc.title}》在书架中的条目及本地索引批注记录（不删除原始 PDF 文件）。")
-                        .setPositiveButton("删除") { _, _ ->
-                            val isDeletingCurrent = currentDocInfo?.docHash == doc.docHash
-                            // 删除当前正在读的文献：先同步停掉所有协程、渲染器、弹窗和页面，绝不留悬空句柄
-                            if (isDeletingCurrent) closeCurrentDocumentImmediately()
-                            uiScope.launch {
-                                withContext(WorkThreads.io) {
-                                    try { db.deleteDoc(doc.docHash) } catch (_: Exception) {}
-                                }
-                                refreshShelfList()
-                                if (isDeletingCurrent) {
-                                    val remaining = withContext(WorkThreads.io) {
-                                        try { db.listDocs() } catch (_: Exception) { emptyList() }
-                                    }
-                                    if (remaining.isNotEmpty()) {
-                                        openExistingDoc(remaining.first())
-                                    } else {
-                                        showEmptyReaderHint("该文献已删除\n点击左上角「☰ 文献」导入新的 PDF")
-                                    }
-                                }
-                                showLightToast("已删除文献记录")
-                            }
+    private fun confirmDeleteDocument(doc: PdfDocInfo) {
+        AlertDialog.Builder(this@MainActivity)
+            .setTitle("删除文献记录？")
+            .setMessage("将移除《${doc.title}》在书架中的条目及本地索引批注记录（不删除原始 PDF 文件）。")
+            .setPositiveButton("删除") { _, _ ->
+                val isDeletingCurrent = currentDocInfo?.docHash == doc.docHash
+                // 删除当前正在读的文献：先同步停掉所有协程、渲染器、弹窗和页面，绝不留悬空句柄
+                if (isDeletingCurrent) closeCurrentDocumentImmediately()
+                uiScope.launch {
+                    withContext(WorkThreads.io) {
+                        try { db.deleteDoc(doc.docHash) } catch (_: Exception) {}
+                    }
+                    refreshShelfList()
+                    if (isDeletingCurrent) {
+                        val remaining = withContext(WorkThreads.io) {
+                            try { db.listDocs() } catch (_: Exception) { emptyList() }
                         }
-                        .setNegativeButton("取消", null)
-                        .show()
+                        if (remaining.isNotEmpty()) {
+                            openExistingDoc(remaining.first())
+                        } else {
+                            showEmptyReaderHint("该文献已删除\n点击左上角「文献库」导入新的 PDF")
+                        }
+                    }
+                    showLightToast("已删除文献记录")
                 }
-            })
-            card.addView(metaRow)
-            card.setOnClickListener {
-                hideLeftShelf()
-                openExistingDoc(doc)
             }
-            leftShelfList.addView(card)
-        }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     /** 立即释放当前文档的所有后台任务、弹窗、渲染器与页面视图（主线程安全执行）。 */
@@ -688,6 +590,8 @@ class MainActivity : Activity() {
         try { pdfDoc?.session?.close() } catch (_: Throwable) {}
         pdfDoc = null
         currentDocInfo = null
+        navigation.bind(null, 0)
+        inspector.reset()
         pageViews.values.forEach { runCatching { it.releaseResources() } }
         pageViews.clear()
         pageOuterContainers.clear()
@@ -712,9 +616,10 @@ class MainActivity : Activity() {
         pendingImagePopup = null
         runCatching { colorBarPopup?.dismiss() }
         colorBarPopup = null
-        runCatching { activeTranslatePopup?.dismiss() }
-        activeTranslatePopup = null
-        activeTranslatePopupPage = null
+        translateJob?.cancel()
+        activeTranslateText = ""
+        pendingTranslateAfterModel = null
+        com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
     }
 
     private fun cancelPendingNoteOpen() {
@@ -732,54 +637,8 @@ class MainActivity : Activity() {
             setPadding(dp(24f), dp(80f), dp(24f), dp(80f))
         }
         pdfPagesColumn.addView(tv)
-        docTitleView.text = "未打开文献"
+        workspace.title.text = "未打开文献"
         updatePageIndicator()
-    }
-
-    private fun makeDivider(): View {
-        return View(this).apply {
-            setBackgroundColor(COLOR_BORDER)
-            layoutParams = LinearLayout.LayoutParams(dp(1f), dp(28f)).apply {
-                setMargins(dp(8f), 0, dp(8f), 0)
-            }
-        }
-    }
-
-    private fun addModeButton(parent: LinearLayout, mode: ToolMode, label: String) {
-        val tv = toolButton(label, primary = false) { toolMode = mode }
-        modeButtons[mode] = tv
-        parent.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)).apply {
-            marginEnd = dp(6f)
-        })
-    }
-
-    /** 圆形图标工具按钮：圆圈内绘制矢量图标，选中时圆圈主题色描边高亮，不显示文字。 */
-    private fun addCircleToolButton(parent: LinearLayout, mode: ToolMode, iconKind: Int) {
-        val iconView = ToolIconView(this, iconKind).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(29f), dp(29f), Gravity.CENTER)
-        }
-        val container = FrameLayout(this).apply {
-            tag = iconView
-            addView(iconView)
-            setOnClickListener { toolMode = mode }
-        }
-        modeButtons[mode] = container
-        parent.addView(container, LinearLayout.LayoutParams(dp(42f), dp(42f)).apply {
-            marginEnd = dp(8f)
-        })
-    }
-
-    private fun toolButton(label: String, primary: Boolean, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            gravity = Gravity.CENTER
-            setPadding(dp(12f), 0, dp(12f), 0)
-            setTypeface(typeface, Typeface.BOLD)
-            setOnClickListener { onClick() }
-        }.also { tv ->
-            applyBtnStyle(tv, primary)
-        }
     }
 
     private fun compactTextBtn(label: String, onClick: () -> Unit): TextView {
@@ -794,41 +653,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyBtnStyle(tv: TextView, active: Boolean) {
-        if (active) {
-            tv.setTextColor(Color.WHITE)
-            tv.background = roundedBg(COLOR_PRIMARY, 9f)
-        } else {
-            tv.setTextColor(COLOR_INK)
-            tv.background = roundedBg(Color.rgb(248, 250, 252), 9f, COLOR_BORDER, 1f)
-        }
-    }
-
-    private fun refreshModeButtonStyles() {
-        modeButtons.forEach { (mode, view) ->
-            val active = mode == toolMode
-            if (view is TextView) {
-                applyBtnStyle(view, active)
-            } else {
-                val bg = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(if (active) Color.rgb(238, 242, 255) else Color.WHITE)
-                    setStroke(dp(if (active) 2.2f else 1.2f), if (active) COLOR_PRIMARY else Color.rgb(203, 213, 225))
-                }
-                view.background = bg
-                (view.tag as? ToolIconView)?.active = active
-            }
-        }
-        penColorDots.forEachIndexed { idx, view ->
-            val selected = PEN_QUICK_COLORS[idx] == currentPenColor
-            val strokeW = if (selected) dp(2.5f) else dp(1f)
-            view.background = roundedBg(PEN_QUICK_COLORS[idx], 20f, if (selected) COLOR_PRIMARY else Color.WHITE, (strokeW / density))
-        }
-    }
-
     private fun applyPenWidth() {
         pageViews.values.forEach { it.penWidthPt = currentPenWidthPt }
-        penWidthLabel?.text = "${"%.1f".format(currentPenWidthPt)}pt"
     }
 
     private fun roundedBg(fill: Int, radiusDp: Float, strokeColor: Int? = null, strokeWidthDp: Float = 0f): GradientDrawable {
@@ -839,14 +665,6 @@ class MainActivity : Activity() {
                 setStroke((strokeWidthDp * density).toInt().coerceAtLeast(1), strokeColor)
             }
         }
-    }
-
-    private fun toggleIndexPanel(forceHide: Boolean = false) {
-        val show = if (forceHide) false else (rightIndexPanel.visibility != View.VISIBLE)
-        rightIndexPanel.visibility = if (show) View.VISIBLE else View.GONE
-        indexToggleView?.text = if (show) "索引 ◂" else "索引 ▸"
-        if (!show) activeNotePopup?.dismiss()
-        if (userZoomFactor == null) resetFitWidth() else applyLayoutAndRenderForScale()
     }
 
     // ==================== 文档打开与页面渲染 ====================
@@ -968,12 +786,16 @@ class MainActivity : Activity() {
                 bundle.savedIndexes.forEach { highlightById[it.indexId] = it }
 
                 val firstSize = pageSizesPt[0] ?: (595.28f to 841.89f)
+                userZoomFactor = null
+                selectedIndexId = null
+                inspector.reset()
+                navigation.bind(bundle.doc, bundle.info.lastPage)
                 val defaultScale = computeFitPxPerPt(firstSize.first)
                 currentPxPerPt = defaultScale
                 currentPageVisible = bundle.info.lastPage
                 lastPageWindowCenter = -1
                 updatePageIndicator()
-                docTitleView.text = bundle.info.title
+                workspace.title.text = bundle.info.title
 
                 // 先只把包含起始页的窗口页挂载出来，立即展示、立即可写可划，不等全部占位页入列
                 pdfPagesColumn.removeAllViews()
@@ -1046,7 +868,8 @@ class MainActivity : Activity() {
             tag = p
             layoutParams = LinearLayout.LayoutParams(wPx, hPx).apply { bottomMargin = dp(18f) }
             // 用细边框代替实时 elevation 阴影，零 GPU 阴影离屏渲染开销
-            background = roundedBg(Color.WHITE, 2f, COLOR_BORDER, 1f)
+            background = roundedBg(Color.WHITE, 9f)
+            clipToOutline = true
             elevation = 0f
         }
         pageOuterContainers[p] = outer
@@ -1070,7 +893,7 @@ class MainActivity : Activity() {
     private fun estimatedOffsetForPage(page: Int): Int {
         val p = page.coerceIn(0, (currentDocInfo?.pageCount ?: 1) - 1)
         val marginBottom = dp(18f)
-        var y = dp(16f)
+        var y = pdfPagesColumn.paddingTop
         for (i in 0 until p) {
             val sizePt = pageSizesPt[i] ?: (595.28f to 841.89f)
             y += (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64) + marginBottom
@@ -1078,14 +901,14 @@ class MainActivity : Activity() {
         return y.coerceAtLeast(0)
     }
 
-    private fun currentCenterPage(): Int {
+    private fun currentCenterPage(lookAhead: Int = dp(120f)): Int {
         val info = currentDocInfo ?: return 0
         val n = info.pageCount
         if (n <= 1) return 0
         // 纯算术估算当前 scrollY 落在哪一页（O(n) 简单加法或近似公式，不碰 View 测量），极快
         val scrollY = pdfScrollView.scrollY
-        val targetY = scrollY + dp(120f)
-        var acc = dp(16f)
+        val targetY = scrollY + lookAhead
+        var acc = pdfPagesColumn.paddingTop
         val mb = dp(18f)
         for (p in 0 until n) {
             val sizePt = pageSizesPt[p] ?: (595.28f to 841.89f)
@@ -1249,16 +1072,12 @@ class MainActivity : Activity() {
     }
 
     private fun computeFitPxPerPt(pageWidthPt: Float): Float {
-        // 用阅读区预计宽度计算适应宽度的 px/pt：屏宽 - 右栏宽 - 左右留白
-        val screenW = resources.displayMetrics.widthPixels
-        val rightPanelW = if (rightIndexPanel.visibility == View.VISIBLE) dp(310f) else 0
-        val availW = (screenW - rightPanelW - dp(40f)).coerceAtLeast(dp(220f))
-        return (availW.toFloat() / pageWidthPt.coerceAtLeast(1f)).coerceIn(0.6f, 4.5f)
+        val width = workspace.viewport.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        return (width.toFloat() / pageWidthPt.coerceAtLeast(1f)).coerceAtMost(6f)
     }
 
     private fun resetFitWidth() {
         userZoomFactor = null
-        zoomLabelView?.text = "适应宽"
         applyLayoutAndRenderForScale()
     }
 
@@ -1266,8 +1085,6 @@ class MainActivity : Activity() {
         val base = userZoomFactor ?: 1f
         val next = (base * multiplier).coerceIn(0.6f, 3.2f)
         userZoomFactor = next
-        val percent = (next * 100f).toInt()
-        zoomLabelView?.text = "$percent%"
         applyLayoutAndRenderForScale()
     }
 
@@ -1279,7 +1096,15 @@ class MainActivity : Activity() {
             val baseFit = computeFitPxPerPt(firstSize.first)
             scale = if (userZoomFactor != null) (baseFit * (userZoomFactor ?: 1f)).coerceIn(0.5f, 6f) else baseFit
         }
+        if (scale == currentPxPerPt) { updatePageIndicator(); return }
+        val page = currentCenterPage(lookAhead = 0)
+        val heightPt = pageSizesPt[page]?.second ?: 841.89f
+        val offset = pdfScrollView.scrollY - estimatedOffsetForPage(page)
+        val restoredOffset = ReaderSizing.scrollAfterResize(offset,
+            (heightPt * currentPxPerPt).toInt(), (heightPt * scale).toInt())
         currentPxPerPt = scale
+        pageRenderJobs.values.forEach { it.cancel() }
+        pageRenderJobs.clear()
 
         // 主线程只按内存中已缓存的尺寸批量更新容器与已挂载页的宽高，不做逐页 IO 切换，也不全量渲染位图
         for (p in 0 until info.pageCount) {
@@ -1301,10 +1126,14 @@ class MainActivity : Activity() {
                 pv.applyScale(scale)
             }
         }
+        pdfPagesColumn.doOnNextLayout {
+            if (currentDocInfo !== info || currentPxPerPt != scale) return@doOnNextLayout
+            pdfScrollView.scrollTo(0, estimatedOffsetForPage(page) + restoredOffset)
+            if (userZoomFactor == null) workspace.viewport.scrollTo(0, 0)
+            syncPageWindow(force = true)
+            inspector.refreshPreview()
+        }
         pdfPagesColumn.requestLayout()
-        // 只渲染当前可见附近的页，其他页等滚过去按需渲染
-        syncPageWindow(force = true)
-        renderNearPages(currentCenterPage())
     }
 
     private fun startBackgroundTextAndBitmapPreload(pageCount: Int, generation: Int) {
@@ -1388,14 +1217,14 @@ class MainActivity : Activity() {
         return pv
     }
 
-    private fun goToPage(page: Int, smooth: Boolean = true, openNote: Boolean = false) {
+    private fun goToPage(page: Int, smooth: Boolean = true, offsetPt: Float = 0f) {
         val info = currentDocInfo ?: return
         val targetPage = page.coerceIn(0, (info.pageCount - 1).coerceAtLeast(0))
         currentPageVisible = targetPage
         updatePageIndicator()
         val outer = ensureOuterInColumn(targetPage)
         ensurePageMounted(targetPage)
-        val scrollTarget = if (outer.top > 0) outer.top else estimatedOffsetForPage(targetPage)
+        val scrollTarget = (if (outer.top > 0) outer.top else estimatedOffsetForPage(targetPage)) + (offsetPt * currentPxPerPt).toInt()
         if (smooth) pdfScrollView.smoothScrollTo(0, scrollTarget) else pdfScrollView.scrollTo(0, scrollTarget)
         uiScope.launch(WorkThreads.io) {
             try { db.updateDocPosition(info.docHash, targetPage, currentPxPerPt) } catch (_: Exception) {}
@@ -1404,177 +1233,62 @@ class MainActivity : Activity() {
     }
 
     private fun updatePageIndicator() {
-        val count = currentDocInfo?.pageCount ?: 1
-        pageIndicatorView?.text = "${currentPageVisible + 1} / ${count.coerceAtLeast(1)}"
+        val count = currentDocInfo?.pageCount ?: 0
+        val label = if (count > 0) "${currentPageVisible + 1} / $count" else ""
+        val zoom = Math.round((userZoomFactor ?: 1f) * 100f)
+        workspace.updatePage(label, zoom)
+        val y = pdfScrollView.scrollY - (pageOuterContainers[currentPageVisible]?.top ?: 0)
+        navigation.update(currentPageVisible, y / currentPxPerPt)
+        inspector.refreshPreview()
     }
 
-    // ==================== 设置面板（收纳缩放、翻页、笔宽、防误触、翻译、导出与加速） ====================
+    // ==================== 阅读设置 ====================
 
     private fun showSettingsDialog() {
-        val scroll = ScrollView(this)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18f), dp(8f), dp(18f), dp(6f))
-            setBackgroundColor(Color.WHITE)
+        val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer)
+        val prefs = getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
+        panel.section("书写与标记")
+        fun penWidth() = "%.1f pt".format(currentPenWidthPt)
+        panel.stepper("笔宽", penWidth()) { direction ->
+            currentPenWidthPt = (currentPenWidthPt + direction * 0.4f).coerceIn(1f, 8f)
+            applyPenWidth()
+            penWidth()
         }
-        scroll.addView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        fun makeLabel(text: String): TextView = TextView(this).apply {
-            this.text = text
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(COLOR_INK)
-            setPadding(0, 0, dp(12f), 0)
+        var highlight = RenderAccelPrefs.getHighlightWidthScale(this)
+        panel.stepper("荧光宽度", "%.1f×".format(highlight)) { direction ->
+            highlight = ((Math.round(highlight * 10) + direction).coerceIn(8, 22)) / 10f
+            RenderAccelPrefs.setHighlightWidthScale(this, highlight)
+            pageViews.values.forEach { it.highlightWidthScale = highlight }
+            "%.1f×".format(highlight)
         }
-
-        fun labelRow(label: String, buildRight: (LinearLayout) -> Unit) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val lpLabel = LinearLayout.LayoutParams(dp(74f), ViewGroup.LayoutParams.WRAP_CONTENT)
-            row.addView(makeLabel(label), lpLabel)
-            val rightBox = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            }
-            buildRight(rightBox)
-            row.addView(rightBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(5f)
-                bottomMargin = dp(5f)
-            })
+        panel.toggle("手指书写", fingerDrawingEnabled) { enabled ->
+            fingerDrawingEnabled = enabled
+            pageViews.values.forEach { it.fingerDrawingEnabled = enabled }
+            prefs.edit().putBoolean("finger_drawing_enabled", enabled).apply()
+        }
+        panel.toggle("停顿成形", shapeHoldEnabled) { enabled ->
+            shapeHoldEnabled = enabled
+            pageViews.values.forEach { it.shapeHoldEnabled = enabled }
+            prefs.edit().putBoolean("shape_hold_enabled", enabled).apply()
         }
 
-        fun stepBtn(text: String, onClick: () -> Unit): TextView {
-            return compactTextBtn(text) { onClick() }.apply {
-                background = roundedBg(Color.rgb(241, 245, 249), 8f)
-                textSize = 14f
-            }
+        panel.section("翻译与性能")
+        val model = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value
+        translateModeToggleView = panel.action("本地翻译模型", hyMtPhaseTag(model.phase)) { showLocalModelDialog() }
+        panel.action("硬件加速与驱动") {
+            panel.dismiss()
+            startActivity(Intent(this, GpuAccelActivity::class.java))
         }
+        val logs = runCatching { CrashLogger.listCrashLogs(this).size }.getOrDefault(0)
+        panel.action("崩溃日志", if (logs > 0) "${logs} 条" else "") { showCrashLogDialog() }
 
-        fun valueText(init: String): TextView = TextView(this).apply {
-            text = init
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTextColor(COLOR_INK)
-            gravity = Gravity.CENTER
-            setPadding(dp(6f), 0, dp(6f), 0)
+        panel.section("文档")
+        panel.action("导出带批注的 PDF") {
+            panel.dismiss()
+            exportPdfWithAnnotations()
         }
-
-        // 缩放：− / 适应宽 / ＋
-        labelRow("缩放") { box ->
-            box.addView(stepBtn("−") { adjustZoom(0.85f) })
-            zoomLabelView = valueText(if (userZoomFactor == null) "适应宽" else "${(userZoomFactor!! * 100f).toInt()}%").apply {
-                setOnClickListener { resetFitWidth() }
-            }
-            box.addView(zoomLabelView, LinearLayout.LayoutParams(0, dp(36f), 1f))
-            box.addView(stepBtn("＋") { adjustZoom(1.18f) })
-        }
-
-        // 翻页：‹ / 1 / N / ›
-        labelRow("翻页") { box ->
-            box.addView(stepBtn("‹") { goToPage((currentPageVisible - 1).coerceAtLeast(0)) })
-            pageIndicatorView = valueText("${currentPageVisible + 1} / ${(currentDocInfo?.pageCount ?: 1).coerceAtLeast(1)}")
-            box.addView(pageIndicatorView, LinearLayout.LayoutParams(0, dp(36f), 1f))
-            box.addView(stepBtn("›") { goToPage(currentPageVisible + 1) })
-        }
-
-        // 笔宽
-        labelRow("笔宽") { box ->
-            box.addView(stepBtn("−") {
-                currentPenWidthPt = (currentPenWidthPt - 0.4f).coerceIn(1.0f, 8f)
-                applyPenWidth()
-            })
-            penWidthLabel = valueText("${"%.1f".format(currentPenWidthPt)}pt")
-            box.addView(penWidthLabel, LinearLayout.LayoutParams(0, dp(36f), 1f))
-            box.addView(stepBtn("＋") {
-                currentPenWidthPt = (currentPenWidthPt + 0.4f).coerceIn(1.0f, 8f)
-                applyPenWidth()
-            })
-        }
-
-        // 荧光宽度
-        var hlScale = RenderAccelPrefs.getHighlightWidthScale(this)
-        labelRow("荧光宽") { box ->
-            val hlLabel = valueText(String.format(java.util.Locale.US, "%.1fx", hlScale))
-            box.addView(stepBtn("−") {
-                hlScale = ((hlScale - 0.1f) * 10f).toInt() / 10f
-                hlScale = hlScale.coerceIn(0.8f, 2.2f)
-                hlLabel.text = String.format(java.util.Locale.US, "%.1fx", hlScale)
-                RenderAccelPrefs.setHighlightWidthScale(this, hlScale)
-                pageViews.values.forEach { it.highlightWidthScale = hlScale }
-            })
-            box.addView(hlLabel, LinearLayout.LayoutParams(0, dp(36f), 1f))
-            box.addView(stepBtn("＋") {
-                hlScale = ((hlScale + 0.1f) * 10f).toInt() / 10f
-                hlScale = hlScale.coerceIn(0.8f, 2.2f)
-                hlLabel.text = String.format(java.util.Locale.US, "%.1fx", hlScale)
-                RenderAccelPrefs.setHighlightWidthScale(this, hlScale)
-                pageViews.values.forEach { it.highlightWidthScale = hlScale }
-            })
-        }
-
-        // 手指书写开关（无冗长说明）
-        labelRow("手指书写") { box ->
-            box.addView(Switch(this).apply {
-                isChecked = fingerDrawingEnabled
-                setOnCheckedChangeListener { _, isChecked ->
-                    fingerDrawingEnabled = isChecked
-                    pageViews.values.forEach { it.fingerDrawingEnabled = isChecked }
-                    getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
-                        .putBoolean("finger_drawing_enabled", isChecked).apply()
-                }
-            })
-        }
-
-        // 停顿成形开关
-        labelRow("停顿成形") { box ->
-            box.addView(Switch(this).apply {
-                isChecked = shapeHoldEnabled
-                setOnCheckedChangeListener { _, isChecked ->
-                    shapeHoldEnabled = isChecked
-                    pageViews.values.forEach { it.shapeHoldEnabled = isChecked }
-                    getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE).edit()
-                        .putBoolean("shape_hold_enabled", isChecked).apply()
-                }
-            })
-        }
-
-        // 翻译（统一走腾讯混元本地离线模型；API 暂不启用、不暴露入口）
-        labelRow("翻译") { box ->
-            translateModeToggleView = compactTextBtn("混元本地") { showLocalModelDialog() }.apply {
-                background = roundedBg(Color.rgb(238, 242, 255), 8f)
-                setTextColor(COLOR_PRIMARY)
-            }
-            box.addView(translateModeToggleView)
-            box.addView(compactTextBtn("权重") { showLocalModelDialog() }.apply {
-                background = roundedBg(Color.rgb(241, 245, 249), 8f)
-            })
-        }
-
-        // 底部 4 个短工具按钮：索引 / 导出 / 加速 / 日志
-        val toolRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8f), 0, dp(2f))
-        }
-        indexToggleView = compactTextBtn("索引") { toggleIndexPanel() }.apply { background = roundedBg(COLOR_PRIMARY, 8f); setTextColor(Color.WHITE) }
-        val exportBtn = compactTextBtn("导出") { exportPdfWithAnnotations() }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) }
-        val accelBtn = compactTextBtn("加速") { startActivity(Intent(this, GpuAccelActivity::class.java)) }.apply { background = roundedBg(Color.rgb(241, 245, 249), 8f) }
-        val crashCount = try { CrashLogger.listCrashLogs(this).size } catch (_: Throwable) { 0 }
-        val crashBtn = compactTextBtn("日志") { showCrashLogDialog() }.apply {
-            background = roundedBg(Color.rgb(241, 245, 249), 8f)
-            if (crashCount > 0) setTextColor(Color.rgb(220, 38, 38))
-        }
-        for (b in listOf(indexToggleView!!, exportBtn, accelBtn, crashBtn)) {
-            toolRow.addView(b, LinearLayout.LayoutParams(0, dp(36f), 1f).apply { marginEnd = dp(8f) })
-        }
-        root.addView(toolRow)
-
-        AlertDialog.Builder(this)
-            .setTitle("设置")
-            .setView(scroll)
-            .setPositiveButton("完成", null)
-            .show()
+        panel.setOnDismissListener { translateModeToggleView = null }
+        panel.show()
     }
 
     private fun renderNearPages(centerPage: Int) {
@@ -1602,6 +1316,7 @@ class MainActivity : Activity() {
                     if (isActive && currentDocInfo?.docHash == hash && !bmp.isRecycled) {
                         bitmapCache.put(cacheKey, bmp)
                         pageViews[p]?.setRenderedBitmap(bmp)
+                        if (p == currentPageVisible) inspector.refreshPreview()
                     } else if (!bmp.isRecycled) {
                         bmp.recycle()
                     }
@@ -1623,14 +1338,15 @@ class MainActivity : Activity() {
         override fun onHighlightClicked(item: InkIndex, anchorInPageView: RectF) {
             // 点击高亮只更新选中态颜色（不重建侧栏 View 树），并直接打开笔记浮窗
             selectedIndexId = item.indexId
-            updateSidebarSelectionStyles()
+            inspector.showTab(0)
+            inspector.select(item)
             val pv = pageViews[item.pageIndex] ?: ensurePageMounted(item.pageIndex) ?: return
             val stored = highlightById[item.indexId] ?: return
             openNotePopupFor(stored, pv, getAnchorRectInPage(stored, pv) ?: anchorInPageView)
         }
 
         override fun onTranslateRequested(pageView: PdfPageView, text: String, anchorInPageView: RectF) {
-            startTranslateInPage(text, pageView, anchorInPageView)
+            startTranslate(text)
         }
 
         override fun onFreeInkChanged(pageIndex: Int, strokes: List<InkStroke>) {
@@ -1639,6 +1355,7 @@ class MainActivity : Activity() {
             pageStrokeCache[pageIndex] = snapshot.toMutableList()
             // 高频落笔/擦除只提交到后台去抖合并队列，不再每笔都全量 JSON 编码并写 SQLite
             inkSaveQueue.submit(pageIndex, PendingInk(info.docHash, snapshot))
+            inspector.refreshPreview()
         }
 
         override fun onPalmRejected() {
@@ -1688,7 +1405,7 @@ class MainActivity : Activity() {
         val bar = ColorBarPopup(anchorView)
         colorBarPopup = bar
         try {
-            bar.show(anchorScreenRect) { pickedColor ->
+            bar.show(anchorScreenRect, target.color) { pickedColor ->
                 if (highlightById[target.indexId] == null) return@show
                 val cur = highlightById[target.indexId] ?: target
                 cur.color = pickedColor
@@ -1719,220 +1436,17 @@ class MainActivity : Activity() {
 
     // ==================== 右侧索引栏与双向回溯 ====================
 
-    /** 单张索引卡片的轻量 View 引用持有器：跨刷新复用实例，只更新变化的字段。 */
-    private class SidebarCardHolder(
-        val root: LinearLayout,
-        val colorBar: View,
-        val titleTv: TextView,
-        val badgeTv: TextView,
-        val quoteTv: TextView,
-        val summaryTv: TextView
-    ) {
-        var currentIndexId: String = ""
-        var boundSelected: Boolean? = null
-        var boundColor: Int? = null
-    }
-
     private fun refreshIndexSidebar(highlightId: String? = null) {
         if (highlightId != null) selectedIndexId = highlightId
         val items = highlightById.values.sortedWith(compareBy<InkIndex> { it.pageIndex }.thenBy { it.quads.firstOrNull()?.top ?: 0f })
-        val countText = "批注索引（${items.size}）· 带✏️笔记 ${items.count { it.hasAnyNote() }}"
-        if (indexCountView.text.toString() != countText) indexCountView.text = countText
-
-        if (items.isEmpty()) {
-            sidebarHolders.values.forEach { runCatching { indexListColumn.removeView(it.root) } }
-            sidebarHolders.clear()
-            pageCardViews.clear()
-            sidebarHolderOrder.clear()
-            val empty = sidebarEmptyView ?: TextView(this).apply {
-                text = "还没有荧光索引\n\n切换到荧光笔，在论文文字上划过：\n1. 划过显示淡灰色预览\n2. 松手变黄并弹出选色条\n3. 点击黄色高亮写入你的想法"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(COLOR_MUTED)
-                setLineSpacing(dp(3f).toFloat(), 1f)
-                setPadding(dp(8f), dp(12f), dp(8f), dp(12f))
-            }.also { sidebarEmptyView = it }
-            if (empty.parent !== indexListColumn) {
-                indexListColumn.removeAllViews()
-                indexListColumn.addView(empty)
-            }
-            return
-        }
-
-        val empty = sidebarEmptyView
-        if (empty != null && empty.parent === indexListColumn) {
-            indexListColumn.removeView(empty)
-        }
-
-        val incomingIds = items.map { it.indexId }
-        val plan = SidebarDiff.plan(sidebarHolderOrder, incomingIds)
-
-        plan.toRemoveIds.forEach { id ->
-            sidebarHolders.remove(id)?.let { holder -> runCatching { indexListColumn.removeView(holder.root) } }
-            pageCardViews.remove(id)
-        }
-
-        items.forEach { item ->
-            val holder = sidebarHolders[item.indexId] ?: buildSidebarCardHolder(item).also { sidebarHolders[item.indexId] = it }
-            bindSidebarCard(holder, item, isSelected = item.indexId == selectedIndexId)
-            pageCardViews[item.indexId] = holder.root
-        }
-
-        if (plan.needsReorder) {
-            // 仅当顺序真的发生变化时才重排容器（View 实例全部复用，不重新创建）
-            indexListColumn.removeAllViews()
-            for (id in plan.newOrder) {
-                sidebarHolders[id]?.let { indexListColumn.addView(it.root) }
-            }
-        }
-        sidebarHolderOrder = plan.newOrder.toMutableList()
-    }
-
-    private fun updateSidebarSelectionStyles() {
-        for ((id, holder) in sidebarHolders) {
-            val selected = id == selectedIndexId
-            if (holder.boundSelected != selected) {
-                holder.boundSelected = selected
-                holder.root.background = roundedBg(
-                    if (selected) 0xFFEEF2FF.toInt() else Color.WHITE,
-                    10f,
-                    if (selected) COLOR_PRIMARY else COLOR_BORDER,
-                    if (selected) 1.6f else 1f
-                )
-            }
-        }
-    }
-
-    private fun buildSidebarCardHolder(item: InkIndex): SidebarCardHolder {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(9f)
-            }
-            elevation = 0f
-        }
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val colorBar = View(this)
-        topRow.addView(colorBar, LinearLayout.LayoutParams(dp(5f), dp(18f)).apply { marginEnd = dp(7f) })
-        val titleTv = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(COLOR_INK)
-        }
-        topRow.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val badgeTv = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
-        }
-        topRow.addView(badgeTv)
-        card.addView(topRow)
-
-        val quoteTv = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.rgb(55, 65, 81))
-            maxLines = 3
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
-            background = roundedBg(Color.rgb(249, 250, 251), 6f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(7f)
-            }
-        }
-        card.addView(quoteTv)
-
-        val summaryTv = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 4
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(6f), 0, dp(4f))
-        }
-        card.addView(summaryTv)
-
-        val holder = SidebarCardHolder(card, colorBar, titleTv, badgeTv, quoteTv, summaryTv)
-        holder.currentIndexId = item.indexId
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(0, dp(2f), 0, 0)
-        }
-        btnRow.addView(compactTextBtn("换色") {
-            val cur = highlightById[holder.currentIndexId] ?: return@compactTextBtn
-            val pv = ensurePageMounted(cur.pageIndex)
-            val loc = IntArray(2).also { pv?.getLocationOnScreen(it) }
-            val q = cur.quads.firstOrNull()
-            val sr = if (pv != null && q != null) Rect(
-                (loc[0] + q.left * pv.getScalePxPerPt()).toInt(),
-                (loc[1] + q.top * pv.getScalePxPerPt()).toInt(),
-                (loc[0] + q.right * pv.getScalePxPerPt()).toInt(),
-                (loc[1] + q.bottom * pv.getScalePxPerPt()).toInt()
-            ) else Rect(200, 200, 300, 240)
-            showColorBarFor(cur, sr)
-        })
-        btnRow.addView(compactTextBtn("翻译") {
-            val cur = highlightById[holder.currentIndexId] ?: return@compactTextBtn
-            startTranslate(cur.quotedText, pageViews[cur.pageIndex], cur.quads.firstOrNull())
-        })
-        btnRow.addView(compactTextBtn("定位回溯") {
-            val cur = highlightById[holder.currentIndexId] ?: return@compactTextBtn
-            jumpToIndex(cur, openNote = true)
-        })
-        card.addView(btnRow)
-
-        card.setOnClickListener {
-            val cur = highlightById[holder.currentIndexId] ?: return@setOnClickListener
-            jumpToIndex(cur, openNote = true)
-        }
-        return holder
-    }
-
-    private fun bindSidebarCard(holder: SidebarCardHolder, item: InkIndex, isSelected: Boolean) {
-        holder.currentIndexId = item.indexId
-        if (holder.boundSelected != isSelected) {
-            holder.boundSelected = isSelected
-            holder.root.background = roundedBg(
-                if (isSelected) 0xFFEEF2FF.toInt() else Color.WHITE,
-                10f,
-                if (isSelected) COLOR_PRIMARY else COLOR_BORDER,
-                if (isSelected) 1.6f else 1f
-            )
-        }
-        if (holder.boundColor != item.color) {
-            holder.boundColor = item.color
-            holder.colorBar.setBackgroundColor(item.color)
-        }
-        val titleText = "#${item.seqNo}  ·  P.${item.pageIndex + 1}"
-        if (holder.titleTv.text.toString() != titleText) holder.titleTv.text = titleText
-
-        if (item.hasAnyNote()) {
-            val badgeText = "✏️ 有笔记 · ${item.lastFormat.label}"
-            if (holder.badgeTv.text.toString() != badgeText) holder.badgeTv.text = badgeText
-            holder.badgeTv.setTextColor(COLOR_PRIMARY)
-            holder.badgeTv.background = roundedBg(0xFFE0E7FF.toInt(), 8f)
-        } else {
-            if (holder.badgeTv.text.toString() != "纯荧光标注") holder.badgeTv.text = "纯荧光标注"
-            holder.badgeTv.setTextColor(COLOR_MUTED)
-            holder.badgeTv.background = roundedBg(Color.rgb(248, 250, 252), 8f)
-        }
-        val quoteText = "“${item.quotedText}”"
-        if (holder.quoteTv.text.toString() != quoteText) holder.quoteTv.text = quoteText
-        val summaryText = if (item.hasAnyNote()) item.notePreview() else "点击写笔记：你的看法 / 总结 / 疑问…"
-        if (holder.summaryTv.text.toString() != summaryText) holder.summaryTv.text = summaryText
-        holder.summaryTv.setTextColor(if (item.hasAnyNote()) COLOR_INK else COLOR_MUTED)
+        inspector.bind(items, selectedIndexId)
+        inspector.refreshPreview()
     }
 
     /** 索引 -> PDF 双向回溯：跳页滚动、闪烁定位框、打开批注浮窗、选中侧栏卡。 */
     private fun jumpToIndex(item: InkIndex, openNote: Boolean) {
         selectedIndexId = item.indexId
-        updateSidebarSelectionStyles()
-        if (rightIndexPanel.visibility != View.VISIBLE) {
-            rightIndexPanel.visibility = View.VISIBLE
-            indexToggleView?.text = "索引 ◂"
-            if (userZoomFactor == null) applyLayoutAndRenderForScale()
-        }
+        inspector.select(item)
         val pv = ensurePageMounted(item.pageIndex) ?: return
         currentPageVisible = item.pageIndex
         updatePageIndicator()
@@ -1963,15 +1477,6 @@ class MainActivity : Activity() {
             mainHandler.postDelayed(r, 360L)
         }
 
-        // 右侧索引列表同步滚动到选中卡片
-        val cardView = pageCardViews[item.indexId]
-        cardView?.post {
-            var p = cardView.parent
-            while (p != null) {
-                if (p is ScrollView) { p.smoothScrollTo(0, (cardView.top - dp(30f)).coerceAtLeast(0)); break }
-                p = p.parent
-            }
-        }
     }
 
     // ==================== 批注小浮窗与图片选择对接 ====================
@@ -2002,7 +1507,8 @@ class MainActivity : Activity() {
             activeNotePopupIndexId = item.indexId
             popup.show(item, anchorInPage)
             selectedIndexId = item.indexId
-            updateSidebarSelectionStyles()
+            inspector.showTab(0)
+            inspector.select(item)
         } catch (t: Throwable) {
             CrashLogger.record(applicationContext, Thread.currentThread(), t)
             showLightToast("打开笔记浮窗异常：${t.message ?: ""}")
@@ -2045,8 +1551,7 @@ class MainActivity : Activity() {
         }
 
         override fun onTranslateText(text: String) {
-            val pv = activeNotePopupPage ?: pageViews[currentPageVisible]
-            startTranslate(text, pv, null)
+            startTranslate(text)
         }
 
         override fun onDismissed(index: InkIndex) {
@@ -2070,53 +1575,22 @@ class MainActivity : Activity() {
         }
     }
 
-    // ==================== 翻译流程（本地 / API） ====================
+    // ==================== 右栏本地翻译 ====================
 
-    private fun buildTranslateCallbacks(): TranslatePopup.Callbacks {
-        return object : TranslatePopup.Callbacks {
-            override fun onModeChanged(newMode: TranslateMode) {
-                // 模式切换按钮已隐藏（统一走本地混元），此回调保留仅为兼容接口签名
-            }
-            override fun onDismissed() {
-                // 关闭翻译浮窗时中止当前后台推理（不阻塞主线程，原生原子标志毫秒级打断）
-                translateJob?.cancel()
-                com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
-            }
-        }
-    }
-
-    private fun startTranslate(text: String, hostPageView: PdfPageView?, anchorQuad: RectF?) {
-        val pv = hostPageView ?: pageViews[currentPageVisible] ?: return
-        val anchorRect: RectF = if (anchorQuad != null) {
-            val s = pv.getScalePxPerPt()
-            RectF(anchorQuad.left * s, anchorQuad.top * s, anchorQuad.right * s, anchorQuad.bottom * s)
-        } else {
-            val svLoc = IntArray(2).also { pdfScrollView.getLocationOnScreen(it) }
-            val pvLoc = IntArray(2).also { pv.getLocationOnScreen(it) }
-            val offsetY = (svLoc[1] + dp(90f) - pvLoc[1]).coerceIn(dp(40f), (pv.height - dp(200f)).coerceAtLeast(dp(60f)))
-            RectF(pv.width * 0.15f, offsetY.toFloat(), pv.width * 0.85f, (offsetY + dp(40f)).toFloat())
-        }
-        startTranslateInPage(text, pv, anchorRect)
-    }
-
-    private fun startTranslateInPage(text: String, pv: PdfPageView, anchorInPageView: RectF) {
+    private fun startTranslate(text: String) {
         activeTranslateText = text
-        if (activeTranslatePopup != null && activeTranslatePopupPage !== pv) {
-            activeTranslatePopup?.dismiss()
-            activeTranslatePopup = null
-        }
-        activeTranslatePopupPage = pv
-        if (activeTranslatePopup == null) {
-            activeTranslatePopup = TranslatePopup(this, pv, buildTranslateCallbacks())
-        }
-        activeTranslatePopup?.showLoading(text, anchorInPageView)
+        workspace.showInspector()
+        inspector.showTab(1)
         launchTranslation(text)
     }
 
     private fun launchTranslation(text: String) {
         val clean = text.trim()
+        val pane = inspector.translation
+        pendingTranslateAfterModel = null
+        pane.show(text, "", "混元模型准备中…")
         if (clean.isEmpty()) {
-            activeTranslatePopup?.showError(text, "没有可翻译的文字")
+            pane.show(text, "", "没有可翻译的文字")
             return
         }
         // 连续划词抢占：立即取消上一段未完成的推理，优先响应最新选中的文字，绝不排队积压
@@ -2131,23 +1605,23 @@ class MainActivity : Activity() {
                     onStatus = { msg ->
                         mainHandler.post {
                             if (activeTranslateText == text && isActive) {
-                                activeTranslatePopup?.updateLoadingMessage(msg)
+                                pane.show(text, "", msg)
                             }
                         }
                     },
                     onPartial = { partial ->
                         mainHandler.post {
-                            if (activeTranslateText == text && activeTranslatePopup?.isShowing() == true) {
-                                activeTranslatePopup?.showStreaming(text, partial)
+                            if (activeTranslateText == text && isActive) {
+                                pane.show(text, partial, "混元本地 · 翻译中")
                             }
                         }
                     }
                 )
                 if (activeTranslateText == text && isActive) {
-                    activeTranslatePopup?.showResult(text, result, engineLabel)
+                    pane.show(text, result, engineLabel)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
-                // 用户关闭弹窗或新划词抢占，属正常流程，不显示错误
+                // 切换文档或新划词抢占，属正常流程，不显示错误
             } catch (t: Throwable) {
                 if (!isActive) return@launch
                 if (activeTranslateText == text) {
@@ -2155,11 +1629,11 @@ class MainActivity : Activity() {
                     when (t) {
                         is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException,
                         is com.guzifeng.oppowrite.translate.hymt.HyMtIncompatibleModelException -> {
-                            activeTranslatePopup?.showError(text, "需安装混元本地权重，请在弹出的窗口中下载或选择已有文件")
+                            pane.show(text, "", "需安装混元本地权重，请在弹出的窗口中下载或选择已有文件")
                             pendingTranslateAfterModel = text
                             showLocalModelDialog(autoOpen = true)
                         }
-                        else -> activeTranslatePopup?.showError(text, detail)
+                        else -> pane.show(text, "", detail)
                     }
                 }
             }
