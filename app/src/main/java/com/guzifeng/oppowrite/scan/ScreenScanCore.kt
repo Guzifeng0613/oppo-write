@@ -91,8 +91,9 @@ object ScreenScanCore {
     }
 
     /** 按阅读习惯排序：双栏先左栏自上而下，再右栏自上而下；单栏按行聚类后从左到右 */
-    fun orderReadingFlow(blocks: List<ScreenBlock>, screenWidth: Int): List<ScreenBlock> {
-        val split = detectColumnSplitX(blocks, screenWidth)
+    fun orderReadingFlow(blocks: List<ScreenBlock>, screenWidth: Int, leftEdge: Int = 0): List<ScreenBlock> {
+        val local = if (leftEdge == 0) blocks else blocks.map { it.copy(left = it.left - leftEdge, right = it.right - leftEdge) }
+        val split = detectColumnSplitX(local, screenWidth)?.plus(leftEdge)
         if (split != null) {
             val band = (screenWidth * 0.045).toInt().coerceAtLeast(24)
             val (left, rest) = blocks.partition { it.right <= split + band / 2 }

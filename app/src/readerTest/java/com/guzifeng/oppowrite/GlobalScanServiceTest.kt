@@ -4,6 +4,8 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -14,6 +16,11 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import com.guzifeng.oppowrite.scan.GlobalScanOverlayService
+import com.guzifeng.oppowrite.scan.AreaCapture
+import com.guzifeng.oppowrite.scan.AreaScanOverlay
+import com.guzifeng.oppowrite.scan.ScanArea
+import com.guzifeng.oppowrite.scan.ScanTarget
+import com.guzifeng.oppowrite.scan.ScreenScanCore.ScreenBlock
 import com.guzifeng.oppowrite.scan.ScreenScanAccessibilityService
 import com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
 import com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode
@@ -41,6 +48,53 @@ class GlobalScanServiceTest {
         text = "Visible paragraph"
         setBoundsInScreen(Rect(80, 100, 500, 150))
         isVisibleToUser = true
+    }
+
+    @Test fun cropUsesScreenOffsetsWithoutReturningTheRestOfTheWindow() {
+        val bitmap = Bitmap.createBitmap(400, 500, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.WHITE)
+        bitmap.setPixel(40, 60, Color.BLUE)
+        val frame = ScanArea(100, 330, 300, 580)
+        val area = ScanArea(120, 360, 210, 430)
+        val crop = AreaCapture.crop(bitmap, frame, area)
+        assertEquals(180, crop.width)
+        assertEquals(140, crop.height)
+        assertEquals(Color.BLUE, crop.getPixel(0, 0))
+        assertTrue(runCatching { AreaCapture.crop(bitmap, frame, area.copy(left = 0)) }.isFailure)
+        crop.recycle()
+        assertFalse(bitmap.isRecycled)
+        bitmap.recycle()
+    }
+
+    @Test fun cancelAndSecondStrokeCannotTriggerAnUnrequestedCapture() {
+        val frame = ScanArea(25, 40, 925, 830)
+        val captures = mutableListOf<ScanArea>()
+        val selected = mutableListOf<String>()
+        val overlay = AreaScanOverlay(app, ScanTarget("reader", 1, frame, frame),
+            { captures.add(it) }, { selected.add(it) }, {})
+        val surface = overlay.getChildAt(0)
+        fun touch(action: Int, x: Float, y: Float) {
+            val ev = MotionEvent.obtain(0, 0, action, x, y, 0)
+            surface.dispatchTouchEvent(ev)
+            ev.recycle()
+        }
+        touch(MotionEvent.ACTION_DOWN, 30f, 50f)
+        touch(MotionEvent.ACTION_MOVE, 200f, 140f)
+        touch(MotionEvent.ACTION_CANCEL, 210f, 150f)
+        assertTrue(captures.isEmpty())
+        repeat(2) {
+            touch(MotionEvent.ACTION_DOWN, 500f, 360f)
+            touch(MotionEvent.ACTION_UP, 65f, 110f)
+        }
+        assertEquals(listOf(ScanArea(65, 110, 500, 360)), captures)
+        overlay.showWords(listOf(ScreenBlock("first", 81, 130, 150, 155),
+            ScreenBlock("second", 165, 130, 240, 155)), "test")
+        touch(MotionEvent.ACTION_DOWN, 88f, 140f)
+        touch(MotionEvent.ACTION_CANCEL, 181f, 140f)
+        assertTrue(selected.isEmpty())
+        touch(MotionEvent.ACTION_DOWN, 227f, 149f)
+        touch(MotionEvent.ACTION_UP, 130f, 144f)
+        assertEquals(listOf("first second"), selected)
     }
 
     @Test fun serviceIsProtectedAndSkipsPrivateOrInvisibleText() {

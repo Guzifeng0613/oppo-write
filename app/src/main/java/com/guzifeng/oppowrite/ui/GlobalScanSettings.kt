@@ -24,7 +24,7 @@ internal class GlobalScanSettings(private val host: View, private val scope: Cor
         if (active?.isShowing == true) return
         val panel = ReadingPreferences(context, host, "全局扫译")
         panel.section("悬浮翻译球")
-        val help = "在其他应用点「译」翻译本屏可读文字，长按可勾选段落。仅在主动操作时读取。使用 Qwen-MT 时，待译文字会发送至阿里云百炼，可能产生费用。"
+        val help = "点「译」翻译本屏可读文字，长按勾选段落。拖动顶部三点移动译文窗，拖动右下角调整大小，双击三点复位。使用 Qwen-MT 时，待译文字会发送至阿里云百炼，可能产生费用。"
         val status = panel.statusNote(help)
         val toggle = panel.action("全局扫译悬浮球") {
             try {
@@ -40,6 +40,19 @@ internal class GlobalScanSettings(private val host: View, private val scope: Cor
                 status.text = "无法切换悬浮球，请检查系统权限后重试。"
             }
         }
+        val prefs = context.getSharedPreferences("scan_window", android.content.Context.MODE_PRIVATE)
+        var size = prefs.getInt("ball", 50)
+        panel.stepper("悬浮球大小", "$size dp") { direction ->
+            size = (size + direction * 4).coerceIn(40, 84)
+            prefs.edit().putInt("ball", size).apply()
+            if (GlobalScanOverlayService.running.value) runCatching { GlobalScanOverlayService.startOverlay(context) }
+            "$size dp"
+        }
+        panel.section("图片型 PDF")
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            panel.toggle("框选英文 OCR", prefs.getBoolean("ocr", true)) { prefs.edit().putBoolean("ocr", it).apply() }
+            panel.statusNote("文字层不可用时，用笔或手指拖出矩形。仅识别框内英文，截图不落盘。点灰色词块、连续滑选或点「翻译选区」开始翻译。")
+        } else panel.statusNote("框选截图需要 Android 11 或更高版本。")
         panel.section("权限管理")
         val overlay = panel.action("悬浮窗权限") {
             val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))

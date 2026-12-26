@@ -7,3 +7,6 @@ local.properties
 .kotlin/
 .DS_Store
 app/src/test/resources/com/
+__pycache__/
+tools/ocr/*.pt
+tools/ocr/*.tmp

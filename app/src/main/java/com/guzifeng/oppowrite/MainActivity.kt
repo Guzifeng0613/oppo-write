@@ -38,6 +38,8 @@ import com.guzifeng.oppowrite.pdf.ReadingFlowCore
 import com.guzifeng.oppowrite.gpu.GpuAccelActivity
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
 import com.guzifeng.oppowrite.scan.GlobalScanOverlayService
+import com.guzifeng.oppowrite.scan.ReaderScanSource
+import com.guzifeng.oppowrite.scan.ScanArea
 import com.guzifeng.oppowrite.stylus.OppoDoubleClickReceiver
 import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
 import com.guzifeng.oppowrite.translate.ApiSettings
@@ -316,11 +318,13 @@ class MainActivity : Activity() {
     }
 
     private fun handleScanShortcut(request: Intent) {
-        if (!request.getBooleanExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS, false)) return
+        val local = request.getBooleanExtra(GlobalScanOverlayService.EXTRA_OPEN_LOCAL_MODEL, false)
+        if (!local && !request.getBooleanExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS, false)) return
         request.removeExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS)
+        request.removeExtra(GlobalScanOverlayService.EXTRA_OPEN_LOCAL_MODEL)
         preferencesPanel?.dismiss()
         scanSettings.close()
-        showTranslationSettings()
+        if (local) showLocalModelDialog() else showTranslationSettings()
     }
 
     private fun openExternalPdf(request: Intent): Boolean {
@@ -331,7 +335,13 @@ class MainActivity : Activity() {
         return true
     }
 
+    private val readerScan = { area: ScanArea? ->
+        if (shelfOpen || pdfDoc == null || !hasWindowFocus() || activeNoteEditor != null || workspace.drawerOpen) null
+        else ReaderScanSource.read(workspace.viewport, pageViews.values, pageTextCache, area)
+    }
+
     override fun onPause() {
+        if (ReaderScanSource.active === readerScan) ReaderScanSource.active = null
         activeNoteEditor?.saveDraft()
         rememberReadingPosition()
         inkSaveQueue.flushAllNowAsync()
@@ -2282,6 +2292,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        ReaderScanSource.active = readerScan
         ensureDailySnapshot()
         scanSettings.refreshPermissions()
         updatePageIndicator()

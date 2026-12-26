@@ -25,6 +25,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.guzifeng.oppowrite.MainActivity
 import com.guzifeng.oppowrite.translate.TranslationManager
+import com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException
+import com.guzifeng.oppowrite.translate.hymt.HyMtIncompatibleModelException
+import com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine
 import com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
 import com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
 import com.guzifeng.oppowrite.translate.qwenmt.QwenMtMissingKeyException
@@ -59,6 +62,7 @@ class GlobalScanOverlayService : Service() {
         private const val NOTIF_ID = 4107
 
         const val EXTRA_OPEN_TRANSLATION_SETTINGS = "open_qwenmt_settings"
+        const val EXTRA_OPEN_LOCAL_MODEL = "open_hymt_model"
         private val isRunning = MutableStateFlow(false)
         val running = isRunning.asStateFlow()
 
@@ -77,6 +81,8 @@ class GlobalScanOverlayService : Service() {
     private var ballView: View? = null
     private var cardView: LinearLayout? = null
     private var panelView: View? = null
+    private var cardControls: OverlayControls? = null
+    private var pickerControls: OverlayControls? = null
 
     private var engineBadgeTv: TextView? = null
     private var statusTv: TextView? = null
@@ -97,7 +103,8 @@ class GlobalScanOverlayService : Service() {
             text = label
             textSize = 12f
             gravity = Gravity.CENTER
-            setPadding(dp(10f), 0, dp(10f), 0)
+            setPadding(dp(4f), 0, dp(4f), 0)
+            setSingleLine()
             setTextColor(if (accent) Color.WHITE else Glass.ink)
             background = surface(if (accent) Glass.blue else Glass.soft, 8)
             isClickable = true
@@ -162,17 +169,20 @@ class GlobalScanOverlayService : Service() {
         return dm.widthPixels to dm.heightPixels
     }
 
+    private fun ballSize() = dp(getSharedPreferences("scan_window", MODE_PRIVATE)
+        .getInt("ball", 50).coerceIn(40, 84).toFloat())
+
     @SuppressLint("ClickableViewAccessibility")
     private fun showFloatingBall() {
-        if (ballView != null) return
-        val size = dp(50f)
+        if (ballView != null) { clampBallToScreen(); return }
+        val size = ballSize()
         val ball = TextView(this).apply {
             text = "译"
             textSize = 17f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = surface(Glass.blue, 25, Glass.soft)
+            background = surface(Glass.blue, 48, Glass.soft)
             elevation = dp(6f).toFloat()
             contentDescription = "点按翻译本屏，长按选择段落"
             setOnClickListener { scanScreen(selectBlocks = false) }
@@ -241,7 +251,7 @@ class GlobalScanOverlayService : Service() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             frost(16, overlay = true)
-            setPadding(dp(14f), dp(10f), dp(14f), dp(12f))
+            setPadding(dp(12f), 0, dp(12f), dp(10f))
         }
 
         // 顶部可拖动标题栏
@@ -266,9 +276,14 @@ class GlobalScanOverlayService : Service() {
             isClickable = true
             setOnClickListener { toggleEngineAndRetranslate() }
         }
-        if (cardWidth >= dp(420f)) header.addView(titleTv)
+        header.addView(titleTv)
+        header.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            titleTv.visibility = if (v.width >= dp(370f)) View.VISIBLE else View.GONE
+        }
+        engineBadgeTv?.apply { setSingleLine(); maxWidth = dp(96f); ellipsize = android.text.TextUtils.TruncateAt.END }
         header.addView(engineBadgeTv)
         header.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        val areaBtn = smallBtn("框选") { scanScreen(selectBlocks = false, rectangle = true) }
         val pickerBtn = smallBtn("选块") { scanScreen(selectBlocks = true) }
         val originBtn = smallBtn("原文") { toggleOriginView() }
         val closeBtn = smallBtn("收起") {
@@ -277,28 +292,19 @@ class GlobalScanOverlayService : Service() {
             translateJob?.cancel()
             removePanel()
         }
-        header.addView(pickerBtn, LinearLayout.LayoutParams(dp(52f), dp(30f)).apply { marginStart = dp(6f) })
-        header.addView(originBtn, LinearLayout.LayoutParams(dp(52f), dp(30f)).apply { marginStart = dp(6f) })
-        header.addView(closeBtn, LinearLayout.LayoutParams(dp(52f), dp(30f)).apply { marginStart = dp(6f) })
-
-        @SuppressLint("ClickableViewAccessibility")
-        var dX = 0f; var dY = 0f; var sX = 0; var sY = 0
-        header.setOnTouchListener { _, ev ->
-            val lp = cardView?.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { dX = ev.rawX; dY = ev.rawY; sX = lp.x; sY = lp.y; true }
-                MotionEvent.ACTION_MOVE -> {
-                    lp.x = (sX + (ev.rawX - dX).roundToInt()).coerceIn(-cardWidth + dp(80f), sw - dp(80f))
-                    lp.y = (sY + (ev.rawY - dY).roundToInt()).coerceIn(0, sh - dp(60f))
-                    try { cardView?.let { wm.updateViewLayout(it, lp) } } catch (_: Exception) {}
-                    true
-                }
-                else -> false
-            }
+        for (button in listOf(areaBtn, pickerBtn, originBtn, closeBtn)) {
+            header.addView(button, LinearLayout.LayoutParams(dp(43f), dp(34f)).apply { marginStart = dp(4f) })
+        }
+        header.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            val available = (v.width - dp(190f) - if (titleTv.visibility == View.VISIBLE) dp(75f) else 0)
+                .coerceIn(dp(66f), dp(112f))
+            engineBadgeTv?.let { if (it.maxWidth != available) it.maxWidth = available }
         }
         root.addView(header)
 
         statusTv = TextView(this).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             textSize = 12f
             setTextColor(Color.rgb(100, 116, 139))
             setPadding(0, dp(6f), 0, dp(4f))
@@ -328,8 +334,7 @@ class GlobalScanOverlayService : Service() {
             addView(originTv)
             addView(resultTv)
         })
-        val maxCardBodyH = (sh * 0.36f).toInt()
-        root.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxCardBodyH))
+        root.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -348,16 +353,14 @@ class GlobalScanOverlayService : Service() {
         val rescanBtn = smallBtn("重扫本屏") { scanScreen(selectBlocks = false) }
         val retransBtn = smallBtn("重翻") { if (lastSourceText.isNotBlank()) runTranslate(lastSourceText) }
         keyBtn = smallBtn("去填 API Key", accent = true) { openKeySettingsInApp() }.apply { visibility = View.GONE }
-        bottomRow.addView(copyBtn, LinearLayout.LayoutParams(dp(92f), dp(36f)))
-        bottomRow.addView(retransBtn, LinearLayout.LayoutParams(dp(64f), dp(36f)).apply { marginStart = dp(8f) })
-        bottomRow.addView(rescanBtn, LinearLayout.LayoutParams(dp(86f), dp(36f)).apply { marginStart = dp(8f) })
+        bottomRow.addView(copyBtn, LinearLayout.LayoutParams(0, dp(38f), 1.35f))
+        bottomRow.addView(retransBtn, LinearLayout.LayoutParams(0, dp(38f), 1f).apply { marginStart = dp(6f) })
+        bottomRow.addView(rescanBtn, LinearLayout.LayoutParams(0, dp(38f), 1.35f).apply { marginStart = dp(6f) })
         root.addView(bottomRow)
         root.addView(keyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36f)).apply { topMargin = dp(6f) })
 
-        val lp = baseLp(cardWidth, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            x = 0
-            y = ((sh - maxCardBodyH - dp(180f)) / 2).coerceAtLeast(0)
-        }
+        val lp = baseLp(cardWidth, minOf(dp(580f), (sh * .58f).toInt()))
+        cardControls = OverlayControls(wm, root, lp, "card", ::screenSize).apply { install(bottomRow, header) }
         try {
             wm.addView(root, lp)
             cardView = root
@@ -404,7 +407,7 @@ class GlobalScanOverlayService : Service() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             frost(16, overlay = true)
-            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            setPadding(dp(14f), 0, dp(14f), dp(12f))
         }
         box.addView(TextView(this).apply {
             text = "勾选要翻译的段落（已按阅读顺序排列）"
@@ -473,7 +476,8 @@ class GlobalScanOverlayService : Service() {
         }, LinearLayout.LayoutParams(0, dp(40f), 1f))
         box.addView(bottomRow)
 
-        val lp = baseLp(cardW, cardH, Gravity.CENTER).apply { x = 0; y = 0 }
+        val lp = baseLp(cardW, cardH)
+        pickerControls = OverlayControls(wm, box, lp, "picker", ::screenSize).apply { install(bottomRow) }
         try {
             wm.addView(box, lp)
             panelView = box
@@ -489,6 +493,7 @@ class GlobalScanOverlayService : Service() {
             try { wm.removeView(it) } catch (_: Exception) {}
         }
         panelView = null
+        pickerControls = null
     }
 
     private fun ensureAccessibilityReady(): Boolean {
@@ -505,21 +510,17 @@ class GlobalScanOverlayService : Service() {
         return true
     }
 
-    private fun fetchScreenBlocks(): List<ScreenScanCore.ScreenBlock> {
-        val svc = ScreenScanAccessibilityService.instance
-            ?: return emptyList()
-        val sh = screenSize().second
-        val sbHeight = if (Build.VERSION.SDK_INT >= 23) {
-            val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (id > 0) resources.getDimensionPixelSize(id) else 0
-        } else 0
-        return svc.collectScreenBlocks(sbHeight).filter { it.top < sh }
-    }
 
-    private fun scanScreen(selectBlocks: Boolean) {
+    private val recognizer = lazy { LocalScreenOcr(applicationContext) }
+    private val ocr get() = recognizer.value
+    private var areaPicker: AreaScanOverlay? = null
+    private var areaWindow: WindowManager? = null
+
+    private fun scanScreen(selectBlocks: Boolean, rectangle: Boolean = false) {
         scanJob?.cancel()
         translateJob?.cancel()
         removePanel()
+        removeAreaPicker()
         ensureResultCard()
         if (cardView == null) return
         clampBallToScreen()
@@ -530,23 +531,117 @@ class GlobalScanOverlayService : Service() {
         engineBadgeTv?.text = currentEngineBadge()
         keyBtn?.visibility = View.GONE
         keyBtn?.text = "去填 API Key"
-
         if (!ensureAccessibilityReady()) return
-        statusTv?.text = "正在后台读取当前屏幕文字…"
+        val service = ScreenScanAccessibilityService.instance
+        if (service == null) {
+            statusTv?.text = "无障碍服务正在连接，请稍后重试"
+            return
+        }
+        statusTv?.text = "正在读取当前窗口…"
         scanJob = serviceScope.launch {
-            val blocks = withContext(Dispatchers.IO) { fetchScreenBlocks() }
-            if (selectBlocks) {
-                openBlockPickerWithBlocks(blocks)
-                return@launch
+            try {
+                val page = service.readPage()
+                val target = page.target
+                when {
+                    page.message != null -> statusTv?.text = page.message
+                    target == null -> statusTv?.text = "未找到可读取的窗口"
+                    rectangle || page.blocks.isEmpty() -> openAreaPicker(target)
+                    selectBlocks -> openBlockPickerWithBlocks(page.blocks)
+                    else -> runTranslate(ScreenScanCore.mergeToTranslationText(page.blocks, screenSize().first))
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                statusTv?.text = "无法读取当前窗口，请切回文档后重试"
             }
-            val (sw, _) = screenSize()
-            val merged = ScreenScanCore.mergeToTranslationText(blocks, sw)
-            if (merged.isBlank()) {
-                statusTv?.text = "未读取到可翻译的屏幕文字（无障碍节点为空）"
-                resultTv?.text = "当前应用可能没有向无障碍开放文字（例如自绘 PDF 画布）。\n· 可在该 App 内先上下滑动一下再点悬浮球重试；\n· 在本阅读器内阅读 PDF 时，直接用划词翻译识别最准。"
-                return@launch
+        }
+    }
+
+    private fun openAreaPicker(target: ScanTarget) {
+        if (Build.VERSION.SDK_INT < 30) {
+            statusTv?.text = "此页未提供文字，框选 OCR 需要 Android 11 或更高版本"
+            return
+        }
+        if (!getSharedPreferences("scan_window", MODE_PRIVATE).getBoolean("ocr", true)) {
+            statusTv?.text = "此页未提供文字，请在全局扫译设置中开启框选 OCR"
+            return
+        }
+        // A full-screen TYPE_APPLICATION_OVERLAY removes the document from the accessibility
+        // window list. Use the bound service's overlay token so the original remains inspectable.
+        val reader = ScreenScanAccessibilityService.instance ?: run {
+            statusTv?.text = "无障碍服务未连接，请重试"
+            return
+        }
+        val manager = reader.getSystemService(WINDOW_SERVICE) as WindowManager
+        val overlay = AreaScanOverlay(reader, target, ::recognizeArea, { text ->
+            removeAreaPicker()
+            ensureResultCard()
+            runTranslate(text)
+        }, {
+            scanJob?.cancel()
+            removeAreaPicker()
+        })
+        val lp = baseLp(-1, -1, Gravity.TOP or Gravity.LEFT).apply {
+            type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            setFitInsetsTypes(0)
+        }
+        try {
+            manager.addView(overlay, lp)
+            areaWindow = manager
+            areaPicker = overlay
+            cardView?.visibility = View.GONE
+            ballView?.visibility = View.INVISIBLE
+            serviceScope.launch(Dispatchers.Default) { runCatching { ocr.prepare() } }
+        } catch (_: RuntimeException) {
+            statusTv?.text = "无法显示框选工具，请检查悬浮窗权限"
+        }
+    }
+
+    private fun removeAreaPicker() {
+        areaPicker?.let { runCatching { areaWindow?.removeView(it) } }
+        areaPicker = null
+        areaWindow = null
+        ballView?.visibility = View.VISIBLE
+    }
+
+    private fun recognizeArea(area: ScanArea) {
+        val overlay = areaPicker ?: return
+        scanJob?.cancel()
+        scanJob = serviceScope.launch {
+            try {
+                val reader = ScreenScanAccessibilityService.instance ?: error("请检查无障碍服务")
+                // The application may have changed while the stylus was moving. Never capture another window.
+                val current = reader.readPage(area)
+                val target = checkNotNull(current.target) { current.message ?: "窗口已切换，请重新扫译" }
+                check(target == overlay.target) { "窗口已变化，请退出后重新扫译" }
+                val direct = current.blocks.filter { area.covers(it) || area.overlapsText(it) }
+                if (direct.isNotEmpty()) {
+                    overlay.showWords(ScreenScanCore.orderReadingFlow(direct, screenSize().first), "文字层")
+                    return@launch
+                }
+                // Give the display compositor time to remove the selection outline on display capture.
+                if (Build.VERSION.SDK_INT < 34 || target.windowId < 0) {
+                    repeat(2) { kotlinx.coroutines.android.awaitFrame() }
+                }
+                val start = android.os.SystemClock.elapsedRealtime()
+                val bitmap = AreaCapture.capture(reader, target, area)
+                val captureMs = android.os.SystemClock.elapsedRealtime() - start
+                try {
+                    overlay.progress()
+                    val result = withContext(Dispatchers.Default) { ocr.recognize(bitmap, area) }
+                    if (areaPicker !== overlay) return@launch
+                    overlay.showWords(result.words, "截图 $captureMs ms  ·  识别 ${result.ms} ms")
+                } finally {
+                    bitmap.recycle()
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (areaPicker === overlay) {
+                    val detail = e.message?.takeIf { s -> s.length < 80 && s.any { it in '一'..'龥' } }
+                    overlay.reset(detail ?: "无法识别选区，请检查截图权限或重新框选")
+                }
             }
-            runTranslate(merged)
         }
     }
 
@@ -554,8 +649,10 @@ class GlobalScanOverlayService : Service() {
         val b = ballView ?: return
         val lp = b.layoutParams as? WindowManager.LayoutParams ?: return
         val (sw, sh) = screenSize()
-        val bw = lp.width.coerceAtLeast(dp(48f))
-        val bh = lp.height.coerceAtLeast(dp(48f))
+        val bw = ballSize()
+        val bh = bw
+        lp.width = bw
+        lp.height = bh
         lp.x = lp.x.coerceIn(0, (sw - bw).coerceAtLeast(0))
         lp.y = lp.y.coerceIn(0, (sh - bh).coerceAtLeast(0))
         try { wm.updateViewLayout(b, lp) } catch (_: Exception) {}
@@ -604,6 +701,12 @@ class GlobalScanOverlayService : Service() {
                         keyBtn?.text = "去填 API Key"
                         keyBtn?.setOnClickListener { openKeySettingsInApp() }
                         keyBtn?.visibility = View.VISIBLE
+                    } else if (t is HyMtModelNotFoundException || t is HyMtIncompatibleModelException) {
+                        statusTv?.text = "混元本地模型尚未就绪"
+                        resultTv?.text = HyMtLocalEngine.friendlyError(t)
+                        keyBtn?.text = "下载或导入混元模型"
+                        keyBtn?.setOnClickListener { openKeySettingsInApp(EXTRA_OPEN_LOCAL_MODEL) }
+                        keyBtn?.visibility = View.VISIBLE
                     } else {
                         statusTv?.text = "翻译失败"
                         resultTv?.text = t.message ?: "未知错误，请检查网络或本地模型状态后重试。"
@@ -613,11 +716,11 @@ class GlobalScanOverlayService : Service() {
         }
     }
 
-    private fun openKeySettingsInApp() {
+    private fun openKeySettingsInApp(shortcut: String = EXTRA_OPEN_TRANSLATION_SETTINGS) {
         try {
             val i = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra(EXTRA_OPEN_TRANSLATION_SETTINGS, true)
+                putExtra(shortcut, true)
             }
             startActivity(i)
             cardView?.visibility = View.GONE
@@ -632,13 +735,29 @@ class GlobalScanOverlayService : Service() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (areaPicker != null) {
+            scanJob?.cancel()
+            removeAreaPicker()
+        }
+        clampBallToScreen()
+        cardControls?.reflow()
+        pickerControls?.reflow()
+    }
+
     override fun onDestroy() {
         scanJob?.cancel()
         translateJob?.cancel()
+        serviceScope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
+            if (recognizer.isInitialized()) ocr.close()
+        }
         serviceScope.cancel()
+        removeAreaPicker()
         removePanel()
         cardView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         cardView = null
+        cardControls = null
         ballView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         ballView = null
         isRunning.value = false

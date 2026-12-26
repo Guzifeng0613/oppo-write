@@ -53,6 +53,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // PDFBox-Android：用于 API < 37 设备/模拟器的字符级文本坐标提取，以及导出 PDF 标准高亮批注写回
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Bundled Latin recognizer. Image-only PDFs must work without Play Services or a model download.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    // Small word-level CNN for stylus selections. Uses the packaged CPU runtime on both supported ABIs.
+    implementation("com.google.ai.edge.litert:litert:1.4.1")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
@@ -80,7 +84,7 @@ if (providers.gradleProperty("readerTests").isPresent) {
     val offlineSdk = providers.gradleProperty("readerSdkDir").orNull
     tasks.withType<Test>().configureEach {
         maxHeapSize = "520m"
-        jvmArgs("-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC")
+        jvmArgs("-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC", "-XX:+ExitOnOutOfMemoryError")
         testJava?.let { executable = it }
         offlineSdk?.let {
             systemProperty("robolectric.dependency.dir", it)

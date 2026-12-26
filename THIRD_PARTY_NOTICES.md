@@ -50,6 +50,12 @@
 - License: MIT License（Copyright (c) 2023-2024 The ggml authors）
 - 随附 llama.cpp 自定义 C++ 桥接源码见 `native/hymt_bridge.cpp`。
 
+## 选区英文识别
+
+- [Google ML Kit Text Recognition v2](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) 使用随 APK 安装的拉丁文字识别组件 `com.google.mlkit:text-recognition:16.0.1`，用于本机复核。
+- [Google AI Edge LiteRT](https://github.com/google-ai-edge/LiteRT) 使用 `com.google.ai.edge.litert:litert:1.4.1` 运行本项目的英文识别网络。
+- `inkindex_latin.tflite` 使用本地合成字形训练，源代码与生成步骤见 [tools/ocr](tools/ocr/README.md)。应用不打包训练时使用的系统字体。
+
 ## Lucide / Feather
 
 [Lucide Static 0.468.0](https://lucide.dev/) 图标已转换为 Android VectorDrawable，并调整描边。
