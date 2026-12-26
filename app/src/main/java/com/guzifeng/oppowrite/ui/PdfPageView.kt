@@ -130,6 +130,7 @@ class PdfPageView @JvmOverloads constructor(
     var crossPageCoordinator: CrossPageCoordinator? = null
 
     private val previewBridgeRectsPx = ArrayList<RectF>()
+    private val previewBridgePolysPx = ArrayList<FloatArray>()
     private var strokeTouchedText: Boolean = false
 
     /** 供跨页协调器调用：把轨迹点（本页 pt 坐标）识别为候选文本块，不入库。 */
@@ -150,18 +151,22 @@ class PdfPageView @JvmOverloads constructor(
         } catch (_: Exception) { null }
         previewRectsPx.clear()
         previewBridgeRectsPx.clear()
+        previewBridgePolysPx.clear()
         if (block != null) {
             val rectPx = block.rectsPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) }
             previewRectsPx.addAll(rectPx)
             val bridgesPt = ReadingFlowCore.bridgeRectsForQuads(block.rectsPt, model.chars)
-            previewBridgeRectsPx.addAll(bridgesPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
+            previewBridgePolysPx.addAll(flowBridgePolysForPts(block.rectsPt, s))
         }
-        overlayView.setPreviewRects(previewRectsPx, previewBridgeRectsPx)
+        overlayView.setPreviewBridgePolys(previewBridgePolysPx)
+        overlayView.setPreviewRects(previewRectsPx, emptyList())
     }
 
     fun clearExternalPreview() {
         previewRectsPx.clear()
         previewBridgeRectsPx.clear()
+        previewBridgePolysPx.clear()
+        overlayView.setPreviewBridgePolys(emptyList())
         overlayView.setPreviewRects(emptyList(), emptyList())
     }
 
@@ -359,6 +364,8 @@ class PdfPageView @JvmOverloads constructor(
         trackPointsPx.clear()
         previewRectsPx.clear()
         previewBridgeRectsPx.clear()
+        previewBridgePolysPx.clear()
+        overlayView.setPreviewBridgePolys(emptyList())
         overlayView.setPreviewRects(emptyList(), emptyList())
         crossPageCoordinator?.onCrossPageDragCleared(this)
     }
@@ -507,7 +514,10 @@ class PdfPageView @JvmOverloads constructor(
                 pendingClickIndex = null
                 previewRectsPx.clear()
                 previewBridgeRectsPx.clear()
-                overlayView.setPreviewRects(emptyList(), emptyList())
+        previewBridgePolysPx.clear()
+            previewBridgePolysPx.clear()
+                overlayView.setPreviewBridgePolys(emptyList())
+        overlayView.setPreviewRects(emptyList(), emptyList())
                 val totalDist = hypot(event.x - downX, event.y - downY)
                 // 轻点已有高亮（手写笔或手指）都直接打开笔记浮窗
                 if (clickCandidate != null && totalDist < 12f * density && event.actionMasked != MotionEvent.ACTION_CANCEL) {
@@ -545,6 +555,18 @@ class PdfPageView @JvmOverloads constructor(
         return true
     }
 
+    private fun flowBridgePolysForPts(quads: List<RectF>, s: Float): List<FloatArray> {
+        if (quads.size < 2) return emptyList()
+        val model = pageText
+        val polys = ReadingFlowCore.flowBridgePolysForRowBoxes(
+            quads.map { floatArrayOf(it.left, it.top, it.right, it.bottom) },
+            model?.chars?.map { floatArrayOf(it.left, it.top, it.right, it.bottom, it.index.toFloat()) } ?: emptyList()
+        )
+        val scaled = ArrayList<FloatArray>(polys.size)
+        for (poly in polys) scaled.add(floatArrayOf(poly[0] * s, poly[1] * s, poly[2] * s, poly[3] * s, poly[4] * s, poly[5] * s, poly[6] * s, poly[7] * s))
+        return scaled
+    }
+
     private fun findOuterScrollView(): android.widget.ScrollView? {
         var p = parent
         while (p != null) {
@@ -560,7 +582,10 @@ class PdfPageView @JvmOverloads constructor(
         if (model == null || trackPointsPx.size < 2) {
             previewRectsPx.clear()
             previewBridgeRectsPx.clear()
-            overlayView.setPreviewRects(emptyList(), emptyList())
+        previewBridgePolysPx.clear()
+            previewBridgePolysPx.clear()
+            overlayView.setPreviewBridgePolys(emptyList())
+        overlayView.setPreviewRects(emptyList(), emptyList())
             return
         }
         // 与松手后使用完全相同的识别核心：预览灰线与最终荧光形状 100% 一致，跨行不断线
@@ -570,13 +595,15 @@ class PdfPageView @JvmOverloads constructor(
         } catch (_: Exception) { null }
         previewRectsPx.clear()
         previewBridgeRectsPx.clear()
+        previewBridgePolysPx.clear()
         if (block != null) {
             val s = currentScalePxPerPt
             previewRectsPx.addAll(block.rectsPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
             val bridgesPt = ReadingFlowCore.bridgeRectsForQuads(block.rectsPt, model.chars)
-            previewBridgeRectsPx.addAll(bridgesPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
+            previewBridgePolysPx.addAll(flowBridgePolysForPts(block.rectsPt, s))
         }
-        overlayView.setPreviewRects(previewRectsPx, previewBridgeRectsPx)
+        overlayView.setPreviewBridgePolys(previewBridgePolysPx)
+        overlayView.setPreviewRects(previewRectsPx, emptyList())
     }
 
     private fun handleCompletedSelection(pointsPt: List<PointF>) {
@@ -717,6 +744,24 @@ class PdfPageView @JvmOverloads constructor(
 
         private var previewList: List<RectF> = emptyList()
         private var previewBridgeList: List<RectF> = emptyList()
+        private var previewBridgePolyList: List<FloatArray> = emptyList()
+        private val bridgePath = android.graphics.Path()
+
+        fun setPreviewBridgePolys(polys: List<FloatArray>) {
+            previewBridgePolyList = polys.toList()
+            invalidate()
+        }
+
+        private fun drawBridgePoly(canvas: Canvas, poly: FloatArray, paint: android.graphics.Paint) {
+            if (poly.size < 8) return
+            bridgePath.reset()
+            bridgePath.moveTo(poly[0], poly[1])
+            bridgePath.lineTo(poly[2], poly[3])
+            bridgePath.lineTo(poly[4], poly[5])
+            bridgePath.lineTo(poly[6], poly[7])
+            bridgePath.close()
+            canvas.drawPath(bridgePath, paint)
+        }
 
         fun setPreviewRects(rects: List<RectF>, bridgeRects: List<RectF> = emptyList()) {
             previewList = rects
@@ -749,18 +794,17 @@ class PdfPageView @JvmOverloads constructor(
                     }
                 }
                 // 阅读流相邻行之间无缝桥接：荧光带顺着阅读习惯延续到下一行，而不是断成一截截
-                val model = pageText
-                if (item.quads.size >= 2 && model != null) {
-                    val bridges = ReadingFlowCore.bridgeRectsForQuads(item.quads, model.chars)
-                    for (br in bridges) {
-                        val r = RectF(br.left * s, br.top * s, br.right * s, br.bottom * s)
-                        if (r.width() > 0.5f && r.height() > 0f) canvas.drawRect(r, fillPaint)
-                    }
+                if (item.quads.size >= 2) {
+                    val polys = flowBridgePolysForPts(item.quads, s)
+                    for (poly in polys) drawBridgePoly(canvas, poly, fillPaint)
                 }
             }
 
             // 2. 划过过程中的淡灰色预览块（提示正在标记，松手后才变默认黄）
             // 先画行间桥接再画行主体，使灰色预览连成一条完整带（无切断接缝的内框线）
+            for (poly in previewBridgePolyList) {
+                drawBridgePoly(canvas, poly, previewPaint)
+            }
             for (br in previewBridgeList) {
                 val r = withThickness(br)
                 if (r.width() > 0.5f) canvas.drawRect(r, previewPaint)
