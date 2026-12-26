@@ -2,9 +2,14 @@
 
 ## 当前阅读流程
 
-`last-main` 的实际操作和截图见 [阅读指南](docs/READER_UI.md)。`ReaderRepository` 统一处理文献库和外部应用打开的文件，`IndexDatabase` 保存分级目录、阅读位置、笔迹和批注。应用将数据库写入放在串行调度器 `WorkThreads.storage` 上，切换文档前先提交待写笔迹。
+`last-main` 的操作和截图见 [阅读指南](docs/READER_UI.md)、[Zotero 迁移](docs/ZOTERO.md) 和 [全局扫译](docs/GLOBAL_SCAN.md)。
 
-`PdfPageView` 松笔后只保留临时灰色选区，`ColorBarPopup` 直接呈现五个色点和翻译入口。只有选择颜色才调用 `commitSelection`。再次点高亮或索引卡片时，`ReaderInspector` 挂载 `NoteEditor`，新笔记默认富文本。横屏宽窗口使用停靠侧栏，竖屏和窄窗口使用覆盖式抽屉。
+- `LibraryShelf` 是独立文库。目录树、标签路径、保存的搜索和文献筛选使用 `LibraryCatalog`。条目的主目录、多目录归属、题录、关联及回收站存储于 SQLite。常规文库写入走 `WorkThreads.storage`，切换文档前先提交待写笔迹。
+- `ZoteroSource` 只访问用户选择的文件或目录。RDF 图、富文本、附加文件和 PDF 批注先在本地准备，再由 `ZoteroWriter` 以一次事务合并。原始文件摘要与阅读副本摘要分开管理。没有 PDF 的题录或独立笔记以零页条目保存，由 `LibraryNotes` 打开。
+- `LibraryArchive` 保存逻辑记录、原件和附件。恢复先逐个校验文件，再生成还原前快照，由 `ArchiveRecords` 在事务内替换数据。每日任务和打开应用时的补做共用 `LibrarySnapshots`。密钥、模型和可重建缓存不进入整库 ZIP。
+- `ReaderRepository` 打开 PDF 并绑定 `ReaderIndex`。尺寸、内嵌书签、逐页推断的标题和可搜索正文按内容摘要缓存。逐字坐标仅保留有限页数。`ReaderPageLayout` 按页适宽，阅读位置和纸面笔迹用 PDF 点表示。`PdfRaster` 单独限制位图分辨率。
+- `PdfPageView` 普通划词松笔后显示临时选区，`ColorBarPopup` 提供八色和翻译。竖直下划直接提交灰色标记。点击已保存的高亮或索引卡片进入 `NoteEditor`。`PageInkDrawing` 复用笔迹路径，左右预览通过同一张可叠加批注的位图绘制。
+- 全局扫译先通过无障碍读取文字。用户主动框选且选区没有可读文本时，`AreaCapture` 在内存中截取指定矩形，本机 OCR 返回可点选词框。仅在用户选择翻译后向所选引擎传递文字。
 
 ## 早期并行开发记录
 

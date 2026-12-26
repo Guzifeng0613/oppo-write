@@ -1,14 +1,24 @@
 # 从 Zotero 迁移文库
 
+## 先用示例试一次
+
+下载[八色阅读练习 ZIP](examples/Zotero-Reading-Example.zip)，在「文献库 → 导入 Zotero → 选择 RDF 或 ZIP」选择原压缩包。示例按 Zotero RDF 的结构制作，所有内容都可以在本地查看和编辑。
+
+首次导入会创建「示例文库 → 精读练习」两级目录。点开 *Eight questions for a research paper*，可在正文看到八色荧光和一个手写对勾。点右侧「我的八色阅读笔记」可对照摘录，查看笔记插图。另有一条独立笔记「精读后的三个问题」，以及原始批注 PDF 和问题清单 CSV 两个附件。
+
+![在 Android 15 上打开示例 PDF 与同色富文本摘录](ui/zotero-colors.png)
+
 ## 在电脑上准备
 
 1. 在 Zotero 中导出文库、分类或所选条目，格式选 **Zotero RDF**。勾选「导出笔记」和「导出文件」。如需迁移 PDF 批注，请同时选择在 PDF 中包含批注。参见 [Zotero 导出说明](https://www.zotero.org/support/kb/exporting)。
 2. 保留原目录结构。通常一份 `.rdf` 文件和一个 `files` 目录位于同一层。可以把整个目录复制到平板，也可以将这两项一起压缩为 ZIP。
 3. 在平板文库中选择目标目录，点 **导入 Zotero**。选「选择导出文件夹」，授权刚才的目录。压缩包和单独的 RDF 使用「选择 RDF 或 ZIP」。也可从文库设置进入。
 
-![文库中的目录、笔记、条目信息和关联文献](ui/zotero-library.png)
+![选择 Zotero 文件夹、RDF 或 ZIP](ui/zotero-picker.png)
 
 ## 导入后如何使用
+
+![文库中的目录、笔记、条目信息和关联文献](ui/zotero-library.png)
 
 - 选择论文即可阅读。点条目信息里的「笔记与附件」可查看、编辑或新增笔记，点击附加文件可另存到指定目录。单独的笔记也能打开，无需占位 PDF。
 - 读入目录层级、多目录归属、手动与自动标签、双向关联。题录含条目类型、作者顺序、日期、出版物、卷期、页码、DOI、摘要、URL、出版信息等。译者、丛书编辑、丛书编号等附加信息保存在备注里。[Zotero RDF 导出器](https://github.com/zotero/translators/blob/master/Zotero%20RDF.js) 定义了可供迁移的字段。
@@ -20,7 +30,7 @@
 
 ## 荧光和手写
 
-阅读器与富文本颜色选择器共用 [Zotero Reader 的八种标注色](https://github.com/zotero/reader/blob/master/src/common/defines.js)。依次为黄 `#FFD400`、红 `#FF6666`、绿 `#5FB236`、蓝 `#2EA8E5`、紫 `#A28AE5`、品红 `#E56EEE`、橙 `#F19837`、灰 `#AAAAAA`。已保存的自定义颜色保持原值。
+阅读器与富文本颜色选择器共用 [Zotero Reader 的八种标注色](https://github.com/zotero/reader/blob/master/src/common/defines.js)。依次为黄 `#FFD400`、红 `#FF6666`、绿 `#5FB236`、蓝 `#2EA8E5`、紫 `#A28AE5`、品红 `#E56EEE`、橙 `#F19837`、灰 `#AAAAAA`。正文、页面预览和富文本笔记中的高亮显示同一透明度。编辑与备份时保留原始 RGB 色值。
 
 [Zotero 默认把阅读器批注保存在自己的数据库中](https://www.zotero.org/support/kb/annotations_in_database)。只有实际导出的信息才能还原。应用会读取可转换的 PDF Highlight、Ink 和 Text 批注，也会从笔记摘录的标注信息中读取颜色和坐标。没有坐标时尝试按文字唯一定位。印刷页码与 PDF 页序可能不同，只有 PDF 自带的页码映射与标签一一对应时才会限定页码。只在笔记中存在的普通背景色会保留在笔记里。未找到或有歧义的摘录不会猜测位置。图像 PDF 若没有文字层和坐标，无法靠摘录文字定位。
 
