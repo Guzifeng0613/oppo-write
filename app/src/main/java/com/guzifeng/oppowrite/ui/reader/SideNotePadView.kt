@@ -55,6 +55,48 @@ class SideNotePadView @JvmOverloads constructor(
          * 纯 Kotlin 等比适配：把归一化笔画按各自 refAspect 还原到统一等比坐标空间后，
          * 等比缩放居中映射回目标画布的 0..1 归一化空间（绝不横向/纵向拉伸变形）。
          */
+        /** 纯 Float 坐标等比映射核心（不依赖 Android PointF，JVM 单测可验证真实几何数值）。 */
+        fun fitNormalizedCoords(
+            coordsList: List<List<FloatArray>>,
+            refAspects: List<Float>,
+            targetAspect: Float,
+            padRatio: Float = 0.06f
+        ): List<List<FloatArray>> {
+            if (coordsList.isEmpty()) return emptyList()
+            val safeAspect = if (targetAspect > 0.05f && targetAspect.isFinite()) targetAspect else 1.6f
+            val uxLists = ArrayList<List<FloatArray>>(coordsList.size)
+            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            for (i in coordsList.indices) {
+                val ar = refAspects.getOrElse(i) { 0f }.let { if (it > 0.05f && it.isFinite()) it else safeAspect }
+                val mapped = coordsList[i].map { p -> floatArrayOf(p[0] * ar, p[1]) }
+                for (p in mapped) {
+                    if (p[0] < minX) minX = p[0]
+                    if (p[1] < minY) minY = p[1]
+                    if (p[0] > maxX) maxX = p[0]
+                    if (p[1] > maxY) maxY = p[1]
+                }
+                uxLists.add(mapped)
+            }
+            val spanX = (maxX - minX).coerceAtLeast(1e-4f)
+            val spanY = (maxY - minY).coerceAtLeast(1e-4f)
+            // 目标画布像素宽 W = safeAspect * H，故 nx 方向的等效物理跨度为 spanX，ny 方向物理跨度为 spanY
+            val fitScale = minOf(1f, (0.90f * safeAspect) / spanX, 0.90f / spanY)
+            val finalSpanX = spanX * fitScale
+            val finalSpanY = spanY * fitScale
+            val centerUx = (minX + maxX) * 0.5f
+            val centerUy = (minY + maxY) * 0.5f
+            // 平移居中（不放大原笔迹物理尺寸），坐标转回目标画布归一化 x（需除以 safeAspect）与 y
+            val mappedList = ArrayList<List<FloatArray>>(uxLists.size)
+            for (strokeU in uxLists) {
+                mappedList.add(strokeU.map { c ->
+                    floatArrayOf(((c[0] - centerUx) * fitScale + 0.5f * safeAspect) / safeAspect, (c[1] - centerUy) * fitScale + 0.5f)
+                })
+            }
+            @Suppress("UNUSED_VARIABLE") val fsx = finalSpanX; val fsy = finalSpanY
+            return mappedList
+        }
+
         fun fitStrokesIntoBoard(
             list: List<InkStroke>,
             targetAspect: Float,
@@ -62,47 +104,10 @@ class SideNotePadView @JvmOverloads constructor(
         ): List<InkStroke> {
             if (list.isEmpty()) return emptyList()
             val safeAspect = if (targetAspect > 0.05f && targetAspect.isFinite()) targetAspect else 1.6f
-            val uxLists = ArrayList<List<PointF>>(list.size)
-            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-            for (s in list) {
-                val ar = if (s.refAspect > 0.05f && s.refAspect.isFinite()) s.refAspect else safeAspect
-                val mapped = s.points.map { p -> PointF(p.x * ar, p.y) }
-                for (p in mapped) {
-                    if (p.x < minX) minX = p.x
-                    if (p.y < minY) minY = p.y
-                    if (p.x > maxX) maxX = p.x
-                    if (p.y > maxY) maxY = p.y
-                }
-                uxLists.add(mapped)
-            }
-            val spanX = (maxX - minX).coerceAtLeast(1e-4f)
-            val spanY = (maxY - minY).coerceAtLeast(1e-4f)
-            val usable = (1f - padRatio * 2f).coerceIn(0.2f, 0.95f)
-            val boxAspect = spanX / spanY
-            // 目标画布宽高比 safeAspect：横向占 useW（占画布宽比例），纵向占 useH（占画布高比例），物理像素等比要求 useW/useH == (spanX/spanY)/safeAspect... 
-            // 物理像素宽 = useW*W = useW*(safeAspect*H_ref)，物理像素高 = useH*H_ref
-            // 等比要求 (useW*safeAspect)/useH == spanX/spanY -> useW/useH == boxAspect/safeAspect
-            val ratioWH = boxAspect / safeAspect
-            val useW: Float
-            val useH: Float
-            if (ratioWH >= 1f) {
-                useW = usable
-                useH = (usable / ratioWH).coerceIn(0.001f, usable)
-            } else {
-                useH = usable
-                useW = (usable * ratioWH).coerceIn(0.001f, usable)
-            }
-            val kx = useW / spanX
-            val ky = useH / spanY
-            val offX = (1f - useW) * 0.5f - minX * kx
-            val offY = (1f - useH) * 0.5f - minY * ky
+            val coordsList = list.map { s -> s.points.map { floatArrayOf(it.x, it.y) } }
+            val mapped = fitNormalizedCoords(coordsList, list.map { it.refAspect }, safeAspect, padRatio)
             return list.mapIndexed { idx, s ->
-                val newPts = s.points.mapIndexed { pi, _ ->
-                    val ux = uxLists[idx][pi].x
-                    val uy = uxLists[idx][pi].y
-                    PointF(ux * kx + offX, uy * ky + offY)
-                }.toMutableList()
+                val newPts = mapped[idx].map { PointF(it[0], it[1]) }.toMutableList()
                 InkStroke(s.color, s.widthPt, newPts, isNormalized = true, refAspect = safeAspect)
             }
         }
@@ -143,7 +148,7 @@ class SideNotePadView @JvmOverloads constructor(
     private var currentColor: Int = penColor
     private var currentWidth: Float = strokeWidth
 
-    private var activePointerId: Int = INVALID_POINTER_ID
+    private var activePointerId: Int = -1
     private var activeSequenceEraser: Boolean = false
     private var rejectingTouchSequence: Boolean = false
     private var eraseDirty: Boolean = false
@@ -246,7 +251,7 @@ class SideNotePadView @JvmOverloads constructor(
     private fun cancelActiveInternal() {
         currentPoints.clear()
         currentPath.reset()
-        activePointerId = INVALID_POINTER_ID
+        activePointerId = -1
         activeSequenceEraser = false
         eraseDirty = false
     }
@@ -343,7 +348,7 @@ class SideNotePadView @JvmOverloads constructor(
 
         // 遵循项目统一原则：非系统 FLAG_CANCELED 的普通 CANCEL 保底提交已写笔迹，绝不凭空吞字
         if (action == MotionEvent.ACTION_CANCEL) {
-            if (!isEraser && activePointerId != INVALID_POINTER_ID && activeSequenceEraser.not()) {
+            if (!isEraser && activePointerId != -1 && activeSequenceEraser.not()) {
                 if (TouchRoutingPolicy.shouldCommitStrokeOnCancel(hasFlagCanceled = false, hasActiveStroke = currentPoints.isNotEmpty())) {
                     commitCurrentStroke()
                 } else {
@@ -378,7 +383,7 @@ class SideNotePadView @JvmOverloads constructor(
                 val idx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
                 val tool = event.getToolType(idx)
                 // 笔尖书写中落下第二根手指：忽略该手指，不打断当前笔迹
-                if (activePointerId != INVALID_POINTER_ID) return true
+                if (activePointerId != -1) return true
                 if (!rejectingTouchSequence && (isPalm(event, idx) || palmGuard.shouldRejectTouch(event, idx, w, h))) {
                     rejectingTouchSequence = true
                     parent?.requestDisallowInterceptTouchEvent(true)
@@ -387,7 +392,7 @@ class SideNotePadView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (activePointerId == INVALID_POINTER_ID) return true
+                if (activePointerId == -1) return true
                 val idx = event.findPointerIndex(activePointerId)
                 if (idx < 0) return true
                 if (activeSequenceEraser) {
@@ -414,7 +419,7 @@ class SideNotePadView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val upIdx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
-                if (activePointerId != INVALID_POINTER_ID && event.getPointerId(upIdx) == activePointerId) {
+                if (activePointerId != -1 && event.getPointerId(upIdx) == activePointerId) {
                     finishActiveSequence()
                     parent?.requestDisallowInterceptTouchEvent(false)
                 }
@@ -451,7 +456,7 @@ class SideNotePadView @JvmOverloads constructor(
     }
 
     private fun finishActiveSequence() {
-        if (activePointerId == INVALID_POINTER_ID) return
+        if (activePointerId == -1) return
         if (activeSequenceEraser) {
             if (eraseDirty) onInkChanged?.invoke()
             cancelActiveInternal()
@@ -459,7 +464,7 @@ class SideNotePadView @JvmOverloads constructor(
         } else {
             commitCurrentStroke()
             currentPath.reset()
-            activePointerId = INVALID_POINTER_ID
+            activePointerId = -1
             invalidate()
         }
     }
@@ -509,7 +514,7 @@ class SideNotePadView @JvmOverloads constructor(
             }
         }
 
-        if (activePointerId != INVALID_POINTER_ID && !activeSequenceEraser) {
+        if (activePointerId != -1 && !activeSequenceEraser) {
             strokePaint.color = currentColor
             strokePaint.strokeWidth = (currentWidth * resources.displayMetrics.density * 0.9f).coerceAtLeast(1.2f)
             if (currentPoints.size == 1) {

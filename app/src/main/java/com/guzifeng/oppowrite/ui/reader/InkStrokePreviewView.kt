@@ -86,7 +86,7 @@ class InkStrokePreviewView(context: Context) : View(context) {
         val availH = (h - pad * 2f).coerceAtLeast(1f)
         val density = resources.displayMetrics.density
 
-        val mappedList = ArrayList<Array<FloatArray>>(valid.size)
+        val mappedList = ArrayList<FloatArray>(valid.size)
         var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
 
