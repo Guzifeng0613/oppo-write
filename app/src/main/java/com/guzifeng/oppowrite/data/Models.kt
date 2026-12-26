@@ -125,9 +125,11 @@ data class InkStroke(
     val color: Int,
     val widthPt: Float,
     val points: MutableList<PointF>,
-    val isNormalized: Boolean = false
+    val isNormalized: Boolean = false,
+    /** 归一化笔迹书写时的画布宽高比（w/h）；0f 表示旧数据未记录。用于等比缩放防止预览/重编拉伸变形。 */
+    val refAspect: Float = 0f
 ) {
-    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized)
+    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized, refAspect)
 }
 
 /** 荧光索引（一条划词高亮及其多格式批注）。 */

@@ -48,6 +48,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                 o.put("c", s.color)
                 o.put("w", s.widthPt.toDouble())
                 o.put("n", s.isNormalized)
+                o.put("ar", s.refAspect.toDouble())
                 val pa = JSONArray()
                 s.points.forEach { p -> pa.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble())) }
                 o.put("pts", pa)
@@ -68,7 +69,7 @@ class IndexDatabase private constructor(context: Context) : SQLiteOpenHelper(con
                     val p = pa.getJSONArray(j)
                     pts.add(PointF(p.getDouble(0).toFloat(), p.getDouble(1).toFloat()))
                 }
-                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false)))
+                out.add(InkStroke(o.getInt("c"), o.getDouble("w").toFloat(), pts, o.optBoolean("n", false), o.optDouble("ar", 0.0).toFloat()))
             }
             return out
         }
