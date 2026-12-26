@@ -67,35 +67,66 @@ object WorkThreads {
         private val writer: suspend (pageIndex: Int, payload: T) -> Unit
     ) {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-        private val latestPayload = ConcurrentHashMap<Int, T>()
-        private val jobs = ConcurrentHashMap<Int, Job>()
+        private val lock = Any()
+        private val latestPayload = HashMap<Int, T>()
+        private val jobs = HashMap<Int, Job>()
 
         fun submit(pageIndex: Int, payload: T) {
-            latestPayload[pageIndex] = payload
-            jobs[pageIndex]?.cancel()
-            jobs[pageIndex] = scope.launch {
-                delay(debounceMs)
-                val data = latestPayload.remove(pageIndex)
-                jobs.remove(pageIndex)
-                if (data != null) runCatching { writer(pageIndex, data) }
+            synchronized(lock) {
+                latestPayload[pageIndex] = payload
+                jobs[pageIndex]?.cancel()
+                jobs[pageIndex] = scope.launch {
+                    delay(debounceMs)
+                    val data: T?
+                    synchronized(lock) {
+                        data = latestPayload.remove(pageIndex)
+                        jobs.remove(pageIndex)
+                    }
+                    if (data != null) runCatching { writer(pageIndex, data) }
+                }
             }
         }
 
-        /** 切页/删除文档/退出前立即同步刷完所有待写数据，保证绝不丢笔画。 */
+        /** 切页/删除文档/退出前立即同步刷完所有待写数据（在调用协程上下文执行）。 */
         suspend fun flushAll() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            val snapshot = latestPayload.toMap()
-            latestPayload.clear()
+            val snapshot: Map<Int, T>
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                snapshot = latestPayload.toMap()
+                latestPayload.clear()
+            }
             for ((page, data) in snapshot) {
-                runCatching { withContext(kotlinx.coroutines.Dispatchers.IO) { writer(page, data) } }
+                runCatching { withContext(Dispatchers.IO) { writer(page, data) } }
+            }
+        }
+
+        /**
+         * 立即异步刷盘所有待写数据：在队列自身的独立 IO 串行协程作用域执行，
+         * 不受 Activity uiScope.cancel() 影响（关文档/退后台/onDestroy 最后一笔绝不丢字），
+         * payload 自带 docHash，即使随后打开新文档也不会写串库。
+         */
+        fun flushAllNowAsync(): Job {
+            val snapshot: Map<Int, T>
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                snapshot = latestPayload.toMap()
+                latestPayload.clear()
+            }
+            return scope.launch {
+                for ((page, data) in snapshot) {
+                    runCatching { writer(page, data) }
+                }
             }
         }
 
         fun clearPending() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            latestPayload.clear()
+            synchronized(lock) {
+                jobs.values.forEach { it.cancel() }
+                jobs.clear()
+                latestPayload.clear()
+            }
         }
     }
 }

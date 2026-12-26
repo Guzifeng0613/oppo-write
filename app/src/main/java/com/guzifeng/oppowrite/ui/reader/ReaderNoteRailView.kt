@@ -106,6 +106,9 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
     private var tags: List<NoteTag> = emptyList()
 
     private var editingIndexId: String? = null
+    private var savingNote: Boolean = false
+    private var lastListSignature: String = ""
+    private var previewListDirty: Boolean = false
 
     private var filterMode: NoteClassifier.NoteFilter = NoteClassifier.NoteFilter.ALL
     private var filterPageIndex: Int? = null
@@ -562,35 +565,70 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
 
     // ==================== 书写与保存 ====================
 
+    private fun setSavingState(active: Boolean) {
+        savingNote = active
+        saveInkBtn.isEnabled = !active
+        saveRichBtn.isEnabled = !active
+        saveInkBtn.alpha = if (active) 0.75f else 1f
+        saveRichBtn.alpha = if (active) 0.75f else 1f
+        val label = if (active) "正在保存…" else if (editingIndexId != null) "保存修改" else "保存"
+        saveInkBtn.text = label
+        saveRichBtn.text = label
+    }
+
     private fun submitHandwriting() {
+        if (savingNote) return
         val strokes = padView.getStrokes()
-        val targetId = editingIndexId
-        if (targetId == null && strokes.isEmpty()) {
-            Toast.makeText(context, "先在上方书写内容再保存", Toast.LENGTH_SHORT).show()
+        if (strokes.isEmpty()) {
+            val msg = if (editingIndexId != null) "手写内容已为空，未保存。如需删除这条笔记，请点卡片上的删除按钮。" else "先在上方手写板书写内容再保存"
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
             return
         }
+        val targetId = editingIndexId
+        setSavingState(true)
         callback?.onSaveNote(NoteFormat.INK, strokes, "", "", writeTagId, targetId)
     }
 
     private fun submitRichText() {
+        if (savingNote) return
         val plain = richEdit.text?.toString()?.trim() ?: ""
-        val targetId = editingIndexId
-        if (targetId == null && plain.isEmpty()) {
-            Toast.makeText(context, "先输入笔记内容再保存", Toast.LENGTH_SHORT).show()
+        if (plain.isEmpty()) {
+            val msg = if (editingIndexId != null) "笔记内容为空，未保存。如需删除这条笔记，请点卡片上的删除按钮。" else "先输入笔记内容再保存"
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
             return
         }
+        val targetId = editingIndexId
         val html = Html.toHtml(richEdit.text, Html.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
+        setSavingState(true)
         callback?.onSaveNote(NoteFormat.RICH, emptyList(), html, plain, writeTagId, targetId)
     }
 
     /** 由外部在持久化成功后调用：重置输入框并跳到预览页高亮刚保存的笔记。 */
     fun onSaveSuccess(savedIndexId: String) {
+        setSavingState(false)
         resetWriteState()
         switchToTab(write = false)
         highlightCardId = savedIndexId
         selectedCardId = savedIndexId
-        refreshPreviewList()
+        refreshPreviewList(force = true)
         scrollToCard(savedIndexId)
+    }
+
+    /** 保存失败：保留用户输入内容不丢失、恢复按钮可用，并弹出明确结果对话框支持一键重试（绝不只依赖 Toast）。 */
+    fun onSaveFailure(message: String) {
+        setSavingState(false)
+        try {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("保存未完成")
+                .setMessage(message)
+                .setPositiveButton("重试") { _, _ ->
+                    if (writeSubSeg.getSelectedIndex() == 1) submitRichText() else submitHandwriting()
+                }
+                .setNegativeButton("暂不保存", null)
+                .show()
+        } catch (_: Throwable) {
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun resetWriteState() {
@@ -612,10 +650,12 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
         writeTagId = tagId
         val isInk = NoteClassifier.isHandwriting(item)
         if (isInk) {
+            richEdit.setText("")
             writeSubSeg.setSelectedIndex(0, notify = true)
             padView.setStrokes(item.inkStrokes)
             setEraserMode(false)
         } else {
+            padView.clearAll()
             writeSubSeg.setSelectedIndex(1, notify = true)
             val html = item.noteRichHtml
             val spanned = if (html.isNotBlank()) Html.fromHtml(html, Html.FROM_HTML_MODE_COMPACT) else SpannableStringBuilder(item.noteText)
@@ -659,12 +699,27 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
         tagNameFn = { id -> tagNameOf(id) }
         val totalNotes = allItems.size
         topSeg.setBadge(1, totalNotes.toString())
-        refreshPreviewList()
+        // 数据签名比对：内容未变化时只更新徽标，绝不 removeAllViews 重建全部卡片（消除书写/划词时主线程卡顿）
+        val sigBuilder = StringBuilder()
+        for (it in allItems) {
+            sigBuilder.append(it.indexId).append(':').append(it.modifiedAt).append(':').append(it.pageIndex)
+                .append(':').append(it.lastFormat.key).append(':').append(tagLookup(it.indexId) ?: "").append(',')
+        }
+        for (t in tags) sigBuilder.append("T:").append(t.id).append(':').append(t.name).append(':').append(t.color)
+        val sig = sigBuilder.toString()
+        if (sig == lastListSignature) return
+        lastListSignature = sig
+        if (!isPreviewShowing()) {
+            previewListDirty = true
+            return
+        }
+        refreshPreviewList(force = true)
     }
 
     fun switchToTab(write: Boolean) {
         topSeg.setSelectedIndex(if (write) 0 else 1, notify = false)
         showSubPage(!write)
+        if (!write && previewListDirty) refreshPreviewList(force = true)
     }
 
     fun isPreviewShowing(): Boolean = previewBox.visibility == VISIBLE
@@ -769,7 +824,12 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
         }
     }
 
-    private fun refreshPreviewList() {
+    private fun refreshPreviewList(force: Boolean = false) {
+        if (!force && !isPreviewShowing()) {
+            previewListDirty = true
+            return
+        }
+        previewListDirty = false
         previewListColumn.removeAllViews()
         val list = currentFilteredItems()
         countTv.text = "共 ${list.size} 条"
@@ -812,8 +872,9 @@ class ReaderNoteRailView(context: android.content.Context) : FrameLayout(context
             }
 
             val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val pureHighlightRef = !isInk && !NoteClassifier.hasRichNote(item)
             val badge = TextView(context).apply {
-                text = if (isInk) "手写" else "富文本"
+                text = if (isInk) "手写" else if (pureHighlightRef) "原文" else "富文本"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTypeface(typeface, Typeface.BOLD)
                 setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
