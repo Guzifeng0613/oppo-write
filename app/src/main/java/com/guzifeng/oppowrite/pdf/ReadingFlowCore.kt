@@ -151,7 +151,17 @@ object ReadingFlowCore {
                 meanYs.add(cy)
             }
         }
-        return lines.indices.sortedBy { meanYs[it] }.map { r ->
+        val rowsMinX = lines.map { l -> l.minOf { it.x } }
+        val rowsMaxX = lines.map { l -> l.maxOf { it.x } }
+        val globalLeft = rowsMinX.minOrNull() ?: 0f
+        val globalRight = rowsMaxX.maxOrNull() ?: 1f
+        val midX = (globalLeft + globalRight) * 0.5f
+        val spanX = (globalRight - globalLeft).coerceAtLeast(1f)
+        val lineCol = lines.indices.map { r ->
+            val centerX = (rowsMinX[r] + rowsMaxX[r]) * 0.5f
+            if (rowsMaxX[r] - rowsMinX[r] < spanX * 0.42f && centerX > midX + spanX * 0.06f) 1 else 0
+        }
+        return lines.indices.sortedWith(compareBy({ lineCol[it] }, { meanYs[it] })).map { r ->
             val rowChars = lines[r].sortedBy { it.x }.map { it.ch.toString() }.joinToString("").replace(Regex("\\s+"), " ").trim()
             rowChars
         }.filter { it.isNotEmpty() }

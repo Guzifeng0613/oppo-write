@@ -71,4 +71,26 @@ class ReadingFlowCoreTest {
         val skipRow = listOf(floatArrayOf(50f, 100f, 350f, 112f), floatArrayOf(50f, 140f, 280f, 152f))
         assertTrue(ReadingFlowCore.bridgeRectsPure(skipRow, listOf(true)).isEmpty())
     }
+
+
+    @Test
+    fun twoColumnPage_detectsSeam() {
+        val leftRows = (0 until 10).flatMap { makeRows(28, 0, 100f + it * 22f, lineH = 14f, left = 50f, charW = 7.5f) }
+        val rightRows = (0 until 10).flatMap { makeRows(28, 0, 100f + it * 22f, lineH = 14f, left = 310f, charW = 7.5f) }
+        val boxes = leftRows + rightRows
+        val split = StrokeTextCore.detectColumnSplitX(boxes)
+        assertNotNull("应检测到双栏中缝", split)
+        assertTrue(split!! > 250f && split < 320f)
+    }
+
+    @Test
+    fun crossColumnBottomLeftToTopRightOrdersLeftTailBeforeRightHeadInRects() {
+        val leftRows = (0 until 10).flatMap { makeRows(28, 0, 100f + it * 22f, lineH = 14f, left = 50f, charW = 7.5f) }
+        val rightRows = (0 until 10).flatMap { makeRows(28, 0, 100f + it * 22f, lineH = 14f, left = 310f, charW = 7.5f) }
+        val boxes = leftRows + rightRows
+        val pts = listOf(floatArrayOf(120f, 305f), floatArrayOf(240f, 305f), floatArrayOf(315f, 107f), floatArrayOf(430f, 107f))
+        val res = StrokeTextCore.recognizeCore(boxes, pts, brushWidthPt = 12f)!!
+        assertEquals(2, res.lineRects.size)
+        assertTrue("左栏末行包络应排在右栏首行之前（阅读顺序）", res.lineRects[0][1] > res.lineRects[1][1])
+    }
 }

@@ -141,7 +141,8 @@ object StrokeTextCore {
             val centerY: Float,
             val selectedIndices: Set<Int>,
             val minHitX: Float,
-            val maxHitX: Float
+            val maxHitX: Float,
+            val pathLenInBand: Float = 0f
         )
 
         val rowSpans = ArrayList<RowSpan>()
@@ -171,6 +172,19 @@ object StrokeTextCore {
                 val xB = ax + dx * endT
                 strokeMinX = min(strokeMinX, min(xA, xB) - halfBrush * 0.12f)
                 strokeMaxX = max(strokeMaxX, max(xA, xB) + halfBrush * 0.12f)
+            }
+            var pathLenInBand = 0f
+            for (seg in 0 until strokePoints.size - 1) {
+                val ax = strokePoints[seg][0]; val ay = strokePoints[seg][1]
+                val bx = strokePoints[seg + 1][0]; val by = strokePoints[seg + 1][1]
+                val dx = bx - ax; val dy = by - ay
+                if (kotlin.math.abs(dy) < 1e-5f) {
+                    if (ay >= yTop && ay <= yBot) pathLenInBand += kotlin.math.abs(dx)
+                } else {
+                    val tA = ((yTop - ay) / dy).coerceIn(0f, 1f)
+                    val tB = ((yBot - ay) / dy).coerceIn(0f, 1f)
+                    if (tB > tA) pathLenInBand += (tB - tA) * kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                }
             }
             val hitMinX = bandHits.minOf { boxes[it].centerX }
             val hitMaxX = bandHits.maxOf { boxes[it].centerX }
@@ -202,22 +216,32 @@ object StrokeTextCore {
                     centerY = bandMean,
                     selectedIndices = selected,
                     minHitX = loBound,
-                    maxHitX = hiBound
+                    maxHitX = hiBound,
+                    pathLenInBand = pathLenInBand
                 )
             )
         }
         if (rowSpans.isEmpty()) return null
-        rowSpans.sortBy { it.centerY }
+        // 检测页面分栏中缝（双栏 PDF）：使「左栏末行 -> 右栏首行」按先左栏后右栏的阅读顺序排列
+        val splitX: Float? = detectColumnSplitX(boxes)
+        val spanCol: Map<Int, Int> = rowSpans.associate { sp ->
+            val cx = (sp.minHitX + sp.maxHitX) * 0.5f
+            sp.bandIdx to (if (splitX != null && cx > splitX) 1 else 0)
+        }
+        val orderedSpans = rowSpans.sortedWith(compareBy({ spanCol[it.bandIdx] ?: 0 }, { it.centerY }))
 
         // —— 第二步：保留笔画实际划过的所有连续相邻行（修复旧版只取 bestGroup 导致跨行后半段被丢弃的 bug）——
         // 行内横向跨度已按各自行带精确求交，斜跨多行也不会把未划区域拉通；过滤掉距离主线很远且命中极少的孤立噪点行。
-        val sortedSpans = rowSpans.sortedBy { it.centerY }
+        val sortedSpans = orderedSpans
         val anchorHits = sortedSpans.maxOf { it.directCount }
         val keptSpans = ArrayList<RowSpan>()
         for (sp in sortedSpans) {
             val isIsolatedNoise = sp.selectedIndices.size < 3 && sp.directCount <= maxOf(1, (anchorHits * 0.12f).toInt()) &&
                 sortedSpans.any { other -> other !== sp && kotlin.math.abs(other.centerY - sp.centerY) > bandAvgH[sp.bandIdx] * 4.5f }
-            if (!isIsolatedNoise) keptSpans.add(sp)
+            // 斜向跨行/跨栏连线中途擦过无关行：若该行的带内笔迹停留长度很短（< 3.2 倍字高）且非整页首尾起止行，视为路过噪点剔除
+            val isPassThrough = sp.pathLenInBand < bandAvgH[sp.bandIdx] * 3.2f && sp.directCount < 6 &&
+                sortedSpans.size >= 2 && sp.bandIdx != sortedSpans.first().bandIdx && sp.bandIdx != sortedSpans.last().bandIdx
+            if (!isIsolatedNoise && !isPassThrough) keptSpans.add(sp)
         }
         if (keptSpans.isEmpty()) return null
 
@@ -231,7 +255,7 @@ object StrokeTextCore {
 
         // 按视觉行（从上到下）每行生成 1 条连续包络矩形（保持 lineRects 数量为视觉行数，行间桥接由绘制层无缝连接）
         val rowGroups = LinkedHashMap<Int, MutableList<Int>>()
-        for (sp in keptSpans.sortedBy { it.centerY }) {
+        for (sp in keptSpans) {
             val list = rowGroups.getOrPut(sp.bandIdx) { ArrayList() }
             for (idx in sp.selectedIndices) if (!list.contains(idx)) list.add(idx)
         }
@@ -246,6 +270,37 @@ object StrokeTextCore {
         }
         if (lineRects.isEmpty()) return null
         return PureMatchResult(from, to, lineRects, ArrayList(allSelected))
+    }
+
+
+    /**
+     * 纯数值分栏中缝检测：若页面水平中部存在贯穿多条视觉行的少字窄缝，返回中缝 X 坐标；否则返回 null（单栏）。
+     */
+    fun detectColumnSplitX(boxes: List<PtBox>): Float? {
+        if (boxes.size < 40) return null
+        val minL = boxes.minOf { it.left }
+        val maxR = boxes.maxOf { it.right }
+        val pageSpan = maxR - minL
+        if (pageSpan < 200f) return null
+        var bestX: Float? = null
+        var bestScore = 0f
+        for (frac in 10..22) {
+            val x = minL + pageSpan * (frac * 0.02f)
+            val centerFrac = (x - minL) / pageSpan
+            if (centerFrac < 0.36f || centerFrac > 0.64f) continue
+            val bandHalf = pageSpan * 0.025f
+            val rowsNearSeam = boxes.filter { it.centerX in (x - bandHalf)..(x + bandHalf) }
+                .map { (it.centerY / 6f).toInt() }.toSet().size
+            val leftCount = boxes.count { it.right < x - bandHalf }
+            val rightCount = boxes.count { it.left > x + bandHalf }
+            if (leftCount < 25 || rightCount < 25) continue
+            val score = (leftCount + rightCount).toFloat() / (rowsNearSeam * 18f + 4f)
+            if (score > bestScore && score > 2.2f) {
+                bestScore = score
+                bestX = x
+            }
+        }
+        return bestX
     }
 
     private fun scoreCluster(range: IntRange, boxes: List<PtBox>, directSet: Set<Int>, strokePoints: List<FloatArray>, halfBrush: Float): Int {

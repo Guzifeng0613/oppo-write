@@ -133,36 +133,19 @@ class MainActivity : Activity() {
             val srcLoc = IntArray(2).also { source.getLocationOnScreen(it) }
             val dstLoc = IntArray(2).also { target.getLocationOnScreen(it) }
             val srcW = source.width.coerceAtLeast(1)
-            val srcH = source.height.coerceAtLeast(1)
-            // 只取源页最后 40% 段尾部与超出边界的轨迹点，避免把整页横向位移强加到下一页
-            val tailStart = (localPointsPx.size * 0.5f).toInt().coerceAtMost(maxOf(0, localPointsPx.size - 2))
-            val tail = localPointsPx.subList(tailStart, localPointsPx.size)
-            val mapped = ArrayList<PointF>()
-            for (p in tail) {
+            val scaleRatio = if (target.width > 0) target.width.toFloat() / srcW else 1f
+            // 只保留真实落在目标页内部的轨迹点，排除页间灰缝，绝不误伤邻页页眉
+            val realInside = ArrayList<PointF>()
+            for (p in localPointsPx) {
                 val screenX = srcLoc[0] + p.x
                 val screenY = srcLoc[1] + p.y
-                val lx = screenX - dstLoc[0]
+                val lx = (screenX - dstLoc[0]) * scaleRatio
                 val ly = screenY - dstLoc[1]
-                // 映射到目标页时按目标页宽度等比例换算 x（兼容缩放一致），并裁剪到目标页有效可视区域内
-                val scaleRatio = if (target.width > 0) target.width.toFloat() / srcW else 1f
-                val tx = (lx * scaleRatio).coerceIn(4f, target.width.coerceAtLeast(8) - 4f)
-                val ty = ly.coerceIn(0f, target.height.coerceAtLeast(1).toFloat())
-                mapped.add(PointF(tx, ty))
-            }
-            // 若轨迹刚越过页缝、在目标页内落点很少，补齐从页顶/页底进入目标页的入射点以稳定命中第一行/最后一行
-            val outside = localPointsPx.filter { it.y < -4f || it.y > source.height + 4f }
-            if (outside.size >= 2 && mapped.size >= 2) {
-                val extra = outside.takeLast(8).map { p ->
-                    val sx = srcLoc[0] + p.x
-                    val sy = srcLoc[1] + p.y
-                    val lx = (sx - dstLoc[0]) * (if (target.width > 0) target.width.toFloat() / srcW else 1f)
-                    val ly = sy - dstLoc[1]
-                    PointF(lx.coerceIn(4f, target.width.coerceAtLeast(8) - 4f), ly.coerceIn(0f, target.height.coerceAtLeast(1).toFloat()))
+                if (lx in 0f..target.width.toFloat() && ly > 1f && ly < target.height - 1f) {
+                    realInside.add(PointF(lx, ly))
                 }
-                mapped.clear()
-                mapped.addAll(extra)
             }
-            return mapped
+            return realInside
         }
 
         override fun onCrossPageDragOutside(source: PdfPageView, localPointsPx: List<PointF>, isFinished: Boolean): Boolean {
@@ -206,10 +189,7 @@ class MainActivity : Activity() {
 
             if (toolMode == ToolMode.TRANSLATE) {
                 // 跨页自动换行拼接成完整连续句子一次翻译
-                val parts = listOfNotNull(
-                    srcBlock?.quotedText?.takeIf { it.isNotBlank() },
-                    dstBlock?.quotedText?.takeIf { it.isNotBlank() }
-                )
+                val parts = if (dirDown) listOfNotNull(srcBlock?.quotedText?.takeIf { it.isNotBlank() }, dstBlock?.quotedText?.takeIf { it.isNotBlank() }) else listOfNotNull(dstBlock?.quotedText?.takeIf { it.isNotBlank() }, srcBlock?.quotedText?.takeIf { it.isNotBlank() })
                 val mergedText = ReadingFlowCore.joinWrappedLines(parts)
                 val anchorInSource = if (srcBlock != null) {
                     unionPtListRectInView(srcBlock.rectsPt, srcScale)
@@ -223,7 +203,8 @@ class MainActivity : Activity() {
 
             // 荧光模式：按页拆分为独立 InkIndex（各自 pageIndex/quads 精确可回溯），作为同一跨页批次统一配色、只弹一次选色条
             val drafts = ArrayList<Pair<InkIndex, android.graphics.Rect>>()
-            for ((pv, blk) in listOf(source to srcBlock, targetPv to dstBlock)) {
+            val orderedPairs = if (dirDown) listOf(source to srcBlock, targetPv to dstBlock) else listOf(targetPv to dstBlock, source to srcBlock)
+            for ((pv, blk) in orderedPairs) {
                 if (blk == null || blk.quotedText.isBlank() || blk.rectsPt.isEmpty()) continue
                 val model = try { getPageTextModelQuiet(pv.pageIndex) } catch (_: Throwable) { null }
                 val txt = model?.text; val prefix = if (txt != null) txt.take(blk.fromIndex.coerceIn(0, txt.length)).takeLast(24) else ""
