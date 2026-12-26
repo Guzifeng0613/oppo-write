@@ -32,3 +32,48 @@ internal fun PdfDoc.readOutline(): List<Chapter> = session.lock.withLock {
     visit(first, 0)
     result
 }
+
+private val numberedHeading = Regex("""^(\d{1,2}(?:\.\d{1,2}){0,4})[.、]?\s+\p{L}.*""")
+private val chapterHeading = Regex("""^(第[零一二三四五六七八九十百千0-9]+[章节篇部]|Chapter\s+\d+).*""", RegexOption.IGNORE_CASE)
+private val commonHeading = Regex(
+    """Abstract|Introduction|Methods?|Results?|Discussion|Conclusions?|References|Acknowledg(e)?ments?|摘要|引言|绪论|研究方法|结果|讨论|结论|参考文献|致谢""",
+    RegexOption.IGNORE_CASE
+)
+
+/** Fallback only for PDFs without bookmarks. Use line positions from the selection text layer. */
+internal fun inferChapters(page: Int, model: com.guzifeng.oppowrite.data.PageTextModel): List<Chapter> {
+    val result = mutableListOf<Chapter>()
+    val line = StringBuilder()
+    var top = 0f
+    var center = 0f
+    var height = 0f
+    fun finish() {
+        val text = line.toString().trim()
+        line.clear()
+        if (text.length !in 2..88 || text.last() in ".。；;!?！？" || "..." in text) return
+        val number = numberedHeading.matchEntire(text)?.groupValues?.get(1)
+        val depth = when {
+            number != null -> number.count { it == '.' }
+            commonHeading.matches(text) -> 0
+            chapterHeading.matches(text) -> if (text.substringBefore(" ").contains('节')) 1 else 0
+            else -> return
+        }
+        result.add(Chapter(text, page, depth, (top - 10f).coerceAtLeast(0f)))
+    }
+    for (c in model.chars) {
+        if (c.ch.isWhitespace()) {
+            if (line.isNotEmpty() && line.last() != ' ') line.append(' ')
+            continue
+        }
+        val y = (c.top + c.bottom) / 2f
+        if (line.isNotEmpty() && kotlin.math.abs(y - center) > height * .65f) finish()
+        if (line.isEmpty()) {
+            top = c.top
+            center = y
+            height = (c.bottom - c.top).coerceAtLeast(2f)
+        }
+        line.append(c.ch)
+    }
+    finish()
+    return result
+}

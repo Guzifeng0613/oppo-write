@@ -36,8 +36,10 @@ class EngineInstrumentedTest {
         val doc = PdfEngine.open(pdfFile)
         assertEquals("演示 PDF 应为 4 页", 4, doc.pageCount)
 
-        val hash1 = PdfEngine.computeSha256(pdfFile)
-        assertEquals(64, hash1.length)
+        val contentHash = PdfEngine.computeSha256(pdfFile)
+        assertEquals(64, contentHash.length)
+        // A fixture must never delete annotations for a document in the user's library.
+        val hash1 = "instrumentation-$contentHash"
 
         // 2. 渲染第 1 页并检查像素确实画出了文字（非纯白）
         val wTarget = 1000
@@ -109,7 +111,7 @@ class EngineInstrumentedTest {
         assertFalse("未写笔记的高亮 hasAnyNote 必须为 false（不显示小笔图标）", item.hasAnyNote())
         db.upsertIndex(item)
 
-        // 分别写入 5 种格式的批注，验证互不覆盖
+        // 分别写入文本和 Markdown 批注，验证互不覆盖
         item.noteText = "这篇论文的核心贡献是用自注意力取代循环结构。"
         item.lastFormat = NoteFormat.TEXT
         db.upsertIndex(item)
@@ -132,7 +134,12 @@ class EngineInstrumentedTest {
 
         // 6. 导出 PDF 并验证写入了标准 /Highlight 注释（一一对应）
         val outFile = File(context.filesDir, "exports/it_export_test.pdf")
-        PdfEngine.exportAnnotatedPdf(context, PdfEngine.open(pdfFile), listOf(item), emptyMap(), outFile)
+        val exportDoc = PdfEngine.open(pdfFile)
+        try {
+            PdfEngine.exportAnnotatedPdf(context, exportDoc, listOf(item), emptyMap(), outFile)
+        } finally {
+            PdfEngine.closeDoc(exportDoc)
+        }
         assertTrue(outFile.exists() && outFile.length() > 1000)
 
         PDDocument.load(outFile).use { exported ->

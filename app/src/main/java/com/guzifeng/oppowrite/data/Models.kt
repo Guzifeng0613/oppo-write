@@ -152,6 +152,12 @@ data class InkIndex(
     var lastFormat: NoteFormat = NoteFormat.TEXT,
     var modifiedAt: Long = System.currentTimeMillis()
 ) {
+    fun snapshot() = copy(
+        imagePaths = imagePaths.toMutableList(),
+        inkStrokes = inkStrokes.map { it.copyDeep() }.toMutableList(),
+        quads = quads.map { RectF(it) }
+    )
+
     /** 只有写过任意笔记内容才返回 true —— 用于决定是否在高亮旁绘制小笔图标！ */
     fun hasAnyNote(): Boolean {
         return noteText.isNotBlank() ||
@@ -161,9 +167,16 @@ data class InkIndex(
             inkStrokes.isNotEmpty()
     }
 
+    /** Html.toHtml encodes CJK characters as numeric character references. */
+    fun richText(): String {
+        if (noteRichHtml.isBlank()) return ""
+        return android.text.Html.fromHtml(noteRichHtml, android.text.Html.FROM_HTML_MODE_COMPACT)
+            ?.toString()?.trim() ?: noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
+    }
+
     /** 右侧索引栏显示的批注摘要。 */
     fun notePreview(includeIcon: Boolean = true): String {
-        val stripRich = noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
+        val stripRich = richText()
         val candidates = listOf(
             lastFormat to when (lastFormat) {
                 NoteFormat.TEXT -> noteText.trim()
@@ -198,7 +211,10 @@ data class PdfDocInfo(
     val pageCount: Int,
     var lastPage: Int = 0,
     var lastScale: Float = 1.0f,
-    var updatedAt: Long = System.currentTimeMillis()
+    var updatedAt: Long = System.currentTimeMillis(),
+    val zoomFactor: Float = 1f,
+    val offsetPt: Float = 0f,
+    val folderId: Long = 0
 )
 
 /** 荧光笔覆盖识别出的一个连续文字块。 */

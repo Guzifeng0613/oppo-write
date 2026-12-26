@@ -70,3 +70,22 @@ androidComponents {
         }
     }
 }
+
+// Optional host suite for the native Android 17 reader. No test renderer ships in the APK.
+if (providers.gradleProperty("readerTests").isPresent) {
+    android.sourceSets.getByName("test").java.srcDir("src/readerTest/java")
+    android.testOptions.unitTests.isIncludeAndroidResources = true
+    dependencies { testImplementation("org.robolectric:robolectric:4.18.1") }
+    val testJava = providers.gradleProperty("readerTestJava").orNull
+    val offlineSdk = providers.gradleProperty("readerSdkDir").orNull
+    tasks.withType<Test>().configureEach {
+        maxHeapSize = "520m"
+        jvmArgs("-XX:ActiveProcessorCount=2", "-XX:+UseSerialGC")
+        testJava?.let { executable = it }
+        offlineSdk?.let {
+            systemProperty("robolectric.dependency.dir", it)
+            systemProperty("robolectric.offline", "true")
+        }
+        testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+    }
+}

@@ -8,68 +8,61 @@
 
 ## 阅读界面
 
-[查看横竖屏预览与操作指南](docs/READER_UI.md)
+[查看分级文献库、横竖屏预览和操作指南](docs/READER_UI.md)
 
-横屏宽窗口默认显示目录、正文和笔记三栏。竖屏和窄分屏以文档为主，两侧工具按需滑出。点文档标题可翻页与缩放，右栏可以切换笔记、翻译和整页预览。
+打开应用进入文献库，选中目录后导入 PDF，或点「演示论文」开始阅读。横屏宽窗口默认显示左侧目录、中间正文和右侧笔记。竖屏和窄分屏以文档为主，侧栏按需滑出。
+
+**划过文字 → 松笔保留淡灰选区 → 点颜色立即高亮 → 再点高亮写笔记**。只需查词时，在淡灰选区上点「翻译」即可，文档中不会多出一条高亮。
+
+![松笔时的淡灰选区和五个色点](docs/ui/selection.png)
 
 ## 功能特性
-1. **手写笔与防误触（无震动反馈）**
-   - 三层防误触：笔落笔/悬停后冷却窗拦截手指、掌宽（`touchMajor` 换算 mm）阈值识别、书写中途手掌落下触发 `ACTION_CANCEL` 撤回并丢弃误触段。
-   - 笔身双击切「圆珠笔 ↔ 橡皮擦」：监听 ColorOS 官方广播 `com.oplus.ipemanager.action.PENCIL_DOUBLE_CLICK`（Manifest 声明 `com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK`），并兼容厂商 KeyEvent `718` 与笔尾 `TOOL_TYPE_ERASER`；**不接入任何震动 SDK、无需 `AUTH_CODE`**。
-2. **圆珠笔与停顿成形**
-   - 无压感等宽圆珠笔（中点二次贝塞尔平滑），工具栏圆珠笔右侧紧挨 **黑 / 红 / 蓝三色圆点一键快选**（双击切回圆珠笔时记忆上次颜色），笔宽可调。
-   - 停顿 **500ms** 自动成形：快速画直线、平滑曲线（贝塞尔拟合），书写移动中自动取消成形计时。
-3. **PDF 快速打开与文字层提取**
-   - 系统原生 `android.graphics.pdf.PdfRenderer` 渲染位图（邻页预渲染缓存）+ PDFBox 懒加载文本会话。
-   - Android 17（API 37+）优先调用系统 `PdfRenderer.Page.getTextContents()`；低版本自动回退 PDFBox 字符级精确框提取，统一左上原点 pt 坐标。
-4. **荧光笔划词交互（严格按需求）**
-   - 划动过程中显示**淡灰色半透明预览**（标识“已标记选区”）；
-   - 松手变为**默认黄色荧光**，同时弹出 **5 色选色条**（琥珀黄 / 薄荷绿 / 天空蓝 / 蜜桃粉 / 薰衣紫）可一键改色；
-   - **没写笔记的高亮只显示荧光本身，不画任何小方框、编号或小图标**；**只有写入过任意一种笔记后，才在高亮第一行右端外侧显示一枚小铅笔图标**。
-5. **小浮窗批注与五种独立格式**
-   - 点击荧光区或小笔图标，在旁弹出 `NotePopup` 小浮窗，支持 **文本 / 富文本 / Markdown / 图片 / 手写** 五种格式标签切换，**五种格式分字段独立存储互不覆盖**，浮窗内也可一键「翻译原文」。
-6. **索引列表与双向回溯（一一对应防丢失）**
-   - 笔记栏显示编号、页码、颜色、引文和笔记摘要，支持筛选有笔记的条目和仅高亮的条目。
-   - 数据与 PDF 文件内容 **SHA-256 `docHash`** 绑定，附字符区间 + 文本哈希 + 前后缀文本锚点自愈（同内容重新导入文件路径变化也能找回）。
-   - 点索引卡 → 滚动回对应页对应高亮、闪烁高亮外框并自动弹出该条笔记小浮窗；点 PDF 高亮 → 同步选中侧栏对应索引卡并弹出笔记浮窗。
-7. **导出与本地翻译**
-   - 导出标准 PDF `/Highlight` 批注（带 QuadPoints 和 `/Contents` 笔记内容）+ 自由手写笔画矢量墨迹，通过系统分享面板导出。
-   - 阅读界面使用腾讯混元 Hy-MT1.5 本地翻译。可在阅读设置中管理模型，划词后从右栏查看并复制译文。
 
-## Git Worktree 并发模块分工与分支
-本项目采用 git worktree 并行开发后由主控总装合并（三个模块分支也已推送远端供审阅）：
+- **本地文献库**支持多级目录、移动、标题搜索、阅读进度和从其他应用打开 PDF。根据文件内容识别重复导入，SQLite 保存笔记、批注、纸面笔迹和阅读位置。
+- **PDF 阅读**使用系统 PdfRenderer 和邻页缓存。优先读取内嵌书签，无书签时尝试从文字层提取章节。划词优先使用 PDFBox 字符框，API 37 上可回退至系统文字接口。无文字层的扫描件支持页面浏览和自由书写。
+- **选区与高亮**支持柠檬黄、薄荷绿、天空蓝、樱花粉和薰衣草紫。取消或翻译会清除临时选区。仅有高亮时保留色块，添加笔记后显示小铅笔。点击索引卡片会定位原文并打开编辑区。
+- **笔记**以富文本和手写为主，更多菜单保留纯文本、Markdown 和图片。各格式独立保存，横屏在右栏编辑，竖屏在覆盖式抽屉内编辑。
+- **纸面批注**支持黑、红、蓝等宽圆珠笔、可调笔宽、停顿成形、橡皮擦和防误触。支持 OPPO Pencil 双击广播、按键 718 和笔尾橡皮事件。
+- **本地翻译**通过混元 Hy-MT1.5 模型运行。首次使用需按提示导入或下载权重。右栏显示原文和可复制的译文。
+- **导出**生成含标准 PDF `/Highlight` 和 `/Ink` 批注的文件，通过系统分享。图片和笔记手写画布在 PDF 中以数量摘要表示。
 
-| 分支 | Worktree 职责 | 核心文件 | 状态 |
-| --- | --- | --- | --- |
-| `feat/stylus-ink` | 手写笔适配、防误触、圆珠笔/荧光/橡皮笔迹、停顿成形、手写板 View | `stylus/PalmRejectionGuard.kt`、`stylus/PenToolSwitcher.kt`、`ink/*`、`ui/InkPadView.kt`、`StylusInkTest.kt` | 已合并至 `main` |
-| `feat/pdf-engine` | PDF 打开渲染、双路文本层字符框提取、笔迹命中文字块、演示论文生成、PDF 批注导出 | `pdf/PdfEngine.kt`、`pdf/TextRecognition.kt`、`pdf/DemoPdfGenerator.kt`、`PdfEngineTest.kt` | 已合并至 `main` |
-| `feat/notes-translate` | 选色条、五种格式笔记浮窗、Markdown 渲染、手写批注画布、翻译面板、本地词典 + API 翻译 | `ui/popup/*`、`translate/Translator.kt`、`NotesTranslateTest.kt` | 已合并至 `main` |
-| `main`（主控） | 共享数据契约 `Models.kt` / `IndexDatabase.kt`、`PdfPageView.kt` 三层叠加、`MainActivity.kt` 总装、Manifest/权限/导出与仪器测试 | 整合层全部文件 | `main` 主干 |
+## 分支与代码
+
+`last-main` 基于 `UI-main`，包含 `main` 的原生阅读、手写、翻译和驱动模块。应用使用本地 Kotlin 与 SQLite，无需部署文献服务器。
+
+| 功能 | 核心代码 |
+| --- | --- |
+| 文献导入、去重、存储 | `data/ReaderRepository.kt`、`data/IndexDatabase.kt`、`data/Folder.kt` |
+| PDF 渲染、目录与导出 | `pdf/PdfEngine.kt`、`pdf/PdfOutline.kt`、`pdf/PdfAnnotations.kt` |
+| 文献库与自适应阅读 | `ui/LibraryShelf.kt`、`ui/ReaderWorkspace.kt`、`ui/ReaderNavigation.kt`、`ui/ReaderInspector.kt` |
+| 划词、选色与编辑 | `ui/PdfPageView.kt`、`ui/popup/ColorBarPopup.kt`、`ui/popup/NoteEditor.kt` |
+| 手写、翻译与硬件 | `stylus/`、`ink/`、`translate/hymt/`、`gpu/` |
 
 ## 构建与测试
-- 环境：JDK 17，Android SDK `platforms;android-37`，Build-Tools `36.0.0`，Gradle `8.14`，AGP `8.13.2`，Kotlin `2.2.20`。
-- 本地 JVM 单元测试（24 项全部通过，覆盖防误触/切换/几何成形/划词命中/短语优先离线翻译/Markdown 渲染/多格式独立性）：
-  ```bash
-  ./gradlew :app:testDebugUnitTest
-  ```
-- 打包 Debug APK：
-  ```bash
-  ./gradlew :app:assembleDebug
-  # 产物：app/build/outputs/apk/debug/app-debug.apk
-  ```
-- 模拟器 / 真机仪器测试（需在已连接 `adb devices` 的设备上运行，验证 PDFBox 真字体环境、演示论文生成渲染、文本层字符框坐标、真实行划词识别、SQLite 五格式持久化、标准 `/Highlight` PDF 导出）：
-  ```bash
-  ./gradlew :app:connectedDebugAndroidTest
-  # 或安装两个 APK 后：
-  adb shell am instrument -w -r com.guzifeng.oppowrite.test/androidx.test.runner.AndroidJUnitRunner
-  ```
 
-## 模拟器与 OPPO 真机差异说明（重要）
-- 模拟器（AOSP Android 14 / API 34）没有 ColorOS `ipemanager` 系统服务：
-  - **文字层提取**在模拟器上走 PDFBox 分支，到 **OPPO Pad 5 Pro（Android 17）真机**上会自动切换到系统原生 `getTextContents()` 快路径；
-  - **双击笔身广播**在 OPPO 真机上由系统广播发出（App 已声明接收权限与 IntentFilter）；在普通模拟器里可用广播或 KeyEvent 718 模拟验证 App 内切换逻辑（需发送方持对应权限或走调试入口）；
-  - **Pencil 3 Pro 压感**：产品需求明确**圆珠笔不需要压感（等宽）**，因此未依赖压感曲线；防误触掌宽和笔优先级在真机 Pencil 上效果最佳。
-- 首次打开 App 若书架为空，会自动生成一篇 4 页 A4 英文论文《Attention Is All You Need: Efficient Transformer Architectures for Long Sequence Transduction》供立即体验全部手写、荧光、批注、回溯与翻译功能；也可点左上角「文献库」导入本机任意文字型 PDF。
+使用 JDK 17、Android SDK 37、Build-Tools 36.0.0 和 Gradle 8.14.3。项目使用 AGP 8.13.2 和 Kotlin 2.2.20。
+
+```bash
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+```
+
+调试安装包位于 `app/build/outputs/apk/debug/app-debug.apk`。附加的 Android 17 主机测试使用 Robolectric 和 JDK 21。下面的命令分批执行，适合内存较小的机器。将 `JAVA21_HOME` 指向 JDK 21 的安装目录。
+
+```bash
+run_reader_tests() {
+    gradle -PreaderTests -PreaderTestJava="$JAVA21_HOME/bin/java" :app:testDebugUnitTest "$@"
+}
+run_reader_tests --tests '*ReaderStorageTest*'
+run_reader_tests --tests '*ReaderFlowTest.rich*' --tests '*ReaderFlowTest.folder*'
+run_reader_tests --tests '*ReaderFlowTest.translate*' --tests '*ReaderFlowTest.portrait*'
+run_reader_tests --tests '*ReaderFlowTest.highlight*' --tests '*ReaderFlowTest.panel*'
+run_reader_tests --tests '*ReaderFlowTest.settings*' --tests '*ReaderFlowTest.every*'
+run_reader_tests --tests '*ReaderFlowTest.later*' --tests '*ReaderFlowTest.recolour*'
+```
+
+主机测试通过 PDFBox 绘制实际 PDF，截图写到 `app/build/reports/reader/`。该测试代码仅在启用 `-PreaderTests` 时编译，不进入 APK。已准备 Robolectric 离线依赖时，可加 `-PreaderSdkDir=/path/to/jars`。
+
+设备测试使用独立测试设备和横屏宽窗口，连接后运行 `gradle :app:connectedDebugAndroidTest`。系统 PdfRenderer、实体笔双击与手掌触控、模型实际推理和 Vulkan 探测需要在兼容设备上另行验证。
 
 ## 开源许可与致谢
 本项目代码以 MIT License 开源。手写笔适配、防误触与 PDF 批注思路参考了多个优秀开源项目（OTactNote / Xnotes、PenPad 等，MIT 许可证）。详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

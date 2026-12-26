@@ -29,25 +29,40 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import com.guzifeng.oppowrite.R
 import com.guzifeng.oppowrite.data.PdfDocInfo
+import android.app.AlertDialog
+import android.widget.ScrollView
+import com.guzifeng.oppowrite.data.Folder
+import com.guzifeng.oppowrite.data.FolderTree
+import com.guzifeng.oppowrite.data.LibraryEdit
 
-/** A floating library. The activity owns the document lifecycle and delete confirmation. */
+/** Full-window library. Keep the selection when returning from a document. */
 internal class LibraryShelf(
     context: Context,
     onImport: () -> Unit,
     onDemo: () -> Unit,
     private val onOpen: (PdfDocInfo) -> Unit,
     private val onDelete: (PdfDocInfo) -> Unit,
+    private val onEdit: (LibraryEdit) -> Unit,
     onClose: () -> Unit
 ) : FrameLayout(context) {
-    private val panel = LinearLayout(context)
+    private val panel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; frost() }
+    private val rail = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; frost() }
+    private val treeList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val search = EditText(context)
     private val list = ListView(context)
-    private val section = context.caption("最近阅读", 14f, bold = true)
+    private val section = context.caption("全部文献", 20f, bold = true)
     private val total = context.caption("", 13f, Glass.muted)
-    private val empty = context.caption("", 14f, Glass.muted)
+    private val empty = context.caption("", 15f, Glass.muted)
+    private val close = context.icon(R.drawable.ic_x, "返回阅读", onClose)
+    private val chooser = context.icon(R.drawable.ic_panel_left, "切换目录") { chooseFolder() }
+    private val create = context.icon(R.drawable.ic_plus, "新建目录") { nameFolder(null, importFolder) }
+    private val manage = context.icon(R.drawable.ic_ellipsis, "目录操作") { folderMenu() }
     private var documents: List<PdfDocInfo> = emptyList()
     private var results: List<PdfDocInfo> = emptyList()
+    private var tree = FolderTree(emptyList())
     private var current: String? = null
+    private var selected = -1L
+    val importFolder get() = selected.coerceAtLeast(0)
     private var keyboard = 0
 
     private val rows = object : BaseAdapter() {
@@ -61,29 +76,45 @@ internal class LibraryShelf(
         }
     }
 
+    private fun px(dp: Int) = context.px(dp)
+    private fun row() = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    private fun flex() = RowParams(0, MATCH_PARENT, 1f)
+    private fun ripple(fill: Int, radius: Int, border: Int = Color.TRANSPARENT) = RippleDrawable(
+        ColorStateList.valueOf(0x24215aab), context.surface(fill, radius, border), null
+    )
+
     init {
         visibility = GONE
-        setBackgroundColor(0x40203551)
-        setOnClickListener { onClose() }
-        panel.apply {
-            orientation = LinearLayout.VERTICAL
-            isClickable = true
-            isFocusableInTouchMode = true
-            frost(26, overlay = true)
-            setPadding(px(16), px(10), px(16), px(10))
-        }
-        ViewCompat.setAccessibilityPaneTitle(panel, "文献库")
-        addView(panel, LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.START))
-        panel.addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(4), 0, 0, 0)
-            addView(context.caption("文献库", 23f, bold = true), RowParams(0, WRAP_CONTENT, 1f))
-            addView(context.icon(R.drawable.ic_x, "关闭文献库", onClose), px(48), px(48))
-        }, MATCH_PARENT, px(56))
+        isClickable = true
+        setBackgroundResource(R.drawable.reader_backdrop)
+        addView(rail)
+        addView(panel)
+        rail.setPadding(px(12), px(14), px(12), px(12))
+        panel.setPadding(px(14), px(12), px(14), px(10))
+        panel.isFocusableInTouchMode = true
+        ViewCompat.setAccessibilityPaneTitle(this, "文献库")
+        rail.addView(context.caption("文献库", 24f, bold = true).apply {
+            setPadding(px(12), 0, 0, 0)
+        }, MATCH_PARENT, px(54))
+        rail.addView(ScrollView(context).apply { addView(treeList) }, RowParams(MATCH_PARENT, 0, 1f))
+        rail.addView(row().apply {
+            addView(context.icon(R.drawable.ic_plus, "新建一级目录") { nameFolder(null, 0) }, px(46), px(46))
+            addView(context.caption("新建一级目录", 14f, Glass.blue), flex())
+            setOnClickListener { nameFolder(null, 0) }
+        }, MATCH_PARENT, px(48))
 
-        val clear = context.icon(R.drawable.ic_x, "清空搜索") { search.text.clear() }.apply {
-            visibility = GONE
-        }
+        panel.addView(row().apply {
+            addView(chooser, px(42), px(46))
+            section.setSingleLine()
+            section.ellipsize = TextUtils.TruncateAt.END
+            section.setPadding(px(6), 0, 0, 0)
+            addView(section, flex())
+            addView(create, px(42), px(46))
+            addView(manage, px(42), px(46))
+            addView(close, px(42), px(46))
+        }, MATCH_PARENT, px(52))
+
+        val clear = context.icon(R.drawable.ic_x, "清空搜索") { search.text.clear() }.apply { visibility = GONE }
         search.apply {
             hint = "搜索文献标题"
             textSize = 15f
@@ -107,111 +138,153 @@ internal class LibraryShelf(
             doAfterTextChanged {
                 clear.visibility = if (it.isNullOrEmpty()) GONE else VISIBLE
                 filter()
-                list.setSelection(0)
             }
         }
-        panel.addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
+        panel.addView(row().apply {
             background = context.surface(0x11345888, 15, Glass.line)
-            addView(search, RowParams(0, MATCH_PARENT, 1f))
+            addView(search, flex())
             addView(clear, px(48), px(48))
         }, RowParams(MATCH_PARENT, px(48)).apply { topMargin = px(6); bottomMargin = px(12) })
 
-        // Keep actions reachable by scrolling even in a short split-screen window with IME.
         val header = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        header.addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(LinearLayout(context).apply {
+        fun button(label: String, primary: Boolean, action: () -> Unit) =
+            context.caption(label, 15f, if (primary) Color.WHITE else Glass.blue, true).apply {
                 gravity = Gravity.CENTER
-                background = ripple(Glass.blue, 15)
-                addView(ImageView(context).apply {
-                    setImageResource(R.drawable.ic_plus)
-                    setColorFilter(Color.WHITE)
-                }, px(19), px(19))
-                addView(context.caption("导入 PDF", 15f, Color.WHITE, true).apply { setPadding(px(6), 0, 0, 0) })
                 isFocusable = true
-                setOnClickListener { onImport() }
-            }, RowParams(0, MATCH_PARENT, 1.2f))
-            addView(context.caption("演示论文", 15f, Glass.blue, true).apply {
-                gravity = Gravity.CENTER
-                background = ripple(Glass.soft, 15)
-                isFocusable = true
-                setOnClickListener { onDemo() }
-            }, RowParams(0, MATCH_PARENT, 1f).apply { marginStart = px(10) })
+                background = ripple(if (primary) Glass.blue else Glass.soft, 15)
+                setOnClickListener { endSearch(); action() }
+            }
+        header.addView(row().apply {
+            addView(button("导入 PDF", true, onImport), flex())
+            addView(button("演示论文", false, onDemo), flex().apply { marginStart = px(10) })
         }, MATCH_PARENT, px(48))
-        header.addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(4), px(8), px(4), 0)
-            addView(section, RowParams(0, WRAP_CONTENT, 1f))
+        header.addView(row().apply {
+            setPadding(px(6), 0, px(6), 0)
+            addView(context.caption("最近阅读", 14f, bold = true), flex())
             addView(total)
-        }, MATCH_PARENT, px(50))
+        }, MATCH_PARENT, px(46))
         empty.gravity = Gravity.CENTER
-        empty.setPadding(px(12), px(30), px(12), px(30))
+        empty.setPadding(px(12), px(36), px(12), px(30))
         header.addView(empty, MATCH_PARENT, WRAP_CONTENT)
-        list.apply {
-            divider = ColorDrawable(Color.TRANSPARENT)
-            dividerHeight = px(8)
-            isVerticalScrollBarEnabled = false
-            addHeaderView(header, null, false)
-            adapter = rows
-        }
+        list.divider = ColorDrawable(Color.TRANSPARENT)
+        list.dividerHeight = px(8)
+        list.addHeaderView(header, null, false)
+        list.adapter = rows
         panel.addView(list, RowParams(MATCH_PARENT, 0, 1f))
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-            val bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
-            val ime = (insets.getInsets(WindowInsetsCompat.Type.ime()).bottom - bottom).coerceAtLeast(0)
-            if (keyboard != ime) {
-                keyboard = ime
-                requestLayout()
-            }
+            val ime = (insets.getInsets(WindowInsetsCompat.Type.ime()).bottom -
+                insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom).coerceAtLeast(0)
+            if (keyboard != ime) { keyboard = ime; requestLayout() }
             insets
         }
     }
 
-    private fun px(dp: Int) = context.px(dp)
-
-    private fun ripple(fill: Int, radius: Int, border: Int = Color.TRANSPARENT) = RippleDrawable(
-        ColorStateList.valueOf(0x24215aab), context.surface(fill, radius, border), null
-    )
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
-        val sizes = ReaderSizing.calculate(w, h, resources.displayMetrics.density)
-        val gap = sizes.gutter
-        val lp = panel.layoutParams as LayoutParams
-        lp.width = sizes.shelf
-        lp.height = (h - keyboard - 2 * gap).coerceAtLeast(0)
-        lp.setMargins(gap, gap, gap, gap)
+        val gap = ReaderSizing.calculate(w, h, resources.displayMetrics.density).gutter
+        val wide = w >= px(670)
+        val side = if (wide) (w * .26f).toInt().coerceIn(px(210), px(360)) else 0
+        rail.visibility = if (wide) VISIBLE else GONE
+        chooser.visibility = if (wide) GONE else VISIBLE
+        fun position(view: View, x: Int, width: Int) {
+            val lp = view.layoutParams as LayoutParams
+            lp.width = width.coerceAtLeast(0)
+            lp.height = (h - keyboard - 2 * gap).coerceAtLeast(0)
+            lp.setMargins(x, gap, gap, gap)
+        }
+        position(rail, gap, side)
+        val start = if (wide) side + 2 * gap else gap
+        position(panel, start, w - start - gap)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
-    fun bind(docs: List<PdfDocInfo>, currentHash: String?) {
+    fun bind(docs: List<PdfDocInfo>, currentHash: String?, folders: List<Folder>) {
         documents = docs
         current = currentHash
+        tree = FolderTree(folders)
+        select(if (selected > 0 && folders.none { it.id == selected }) -1 else selected)
+        close.visibility = if (current == null) GONE else VISIBLE
+    }
+
+    private fun select(id: Long) {
+        selected = id
+        treeList.removeAllViews()
+        fun entry(key: Long, text: String, level: Int = 0) {
+            val active = key == selected
+            if (active) section.text = text
+            treeList.addView(context.caption(text, 15f, if (active) Glass.blue else Glass.ink, active).apply {
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(px(12 + 14 * level.coerceAtMost(6)), 0, px(6), 0)
+                isSelected = active
+                background = ripple(if (active) Glass.soft else Color.TRANSPARENT, 14)
+                setOnClickListener { select(key) }
+            }, MATCH_PARENT, px(48))
+        }
+        entry(-1, "全部文献")
+        entry(0, "未分类")
+        treeList.addView(context.caption("我的目录", 13f, Glass.muted, true).apply {
+            setPadding(px(12), 0, 0, 0)
+        }, MATCH_PARENT, px(46))
+        tree.entries.forEach { entry(it.folder.id, it.folder.name, it.level) }
+        manage.visibility = if (id > 0) VISIBLE else GONE
+        create.contentDescription = if (id > 0) "新建子目录" else "新建目录"
+        create.tooltipText = create.contentDescription
         filter()
+    }
+
+    private fun chooseFolder(doc: PdfDocInfo? = null) {
+        val ids = buildList {
+            if (doc == null) add(-1L to "全部文献")
+            add(0L to "未分类")
+            tree.entries.forEach { add(it.folder.id to it.path) }
+        }
+        AlertDialog.Builder(context).setTitle(if (doc == null) "选择目录" else "移动到目录")
+            .setItems(ids.map { it.second }.toTypedArray()) { _, index ->
+                val id = ids[index].first
+                if (doc == null) select(id) else onEdit(LibraryEdit.Move(doc.docHash, id))
+            }.show()
+    }
+
+    private fun nameFolder(folder: Folder?, parent: Long) {
+        val field = EditText(context).apply { hint = "目录名称"; setSingleLine(); setText(folder?.name.orEmpty()) }
+        AlertDialog.Builder(context)
+            .setTitle(if (folder != null) "重命名" else if (parent == 0L) "新建目录" else "新建子目录")
+            .setView(field).setPositiveButton("保存") { _, _ ->
+                onEdit(LibraryEdit.Name(folder?.id, parent, field.text.toString()))
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun folderMenu() {
+        val folder = tree.entries.firstOrNull { it.folder.id == selected }?.folder ?: return
+        PopupMenu(context, manage).apply {
+            menu.add("重命名").setOnMenuItemClickListener { nameFolder(folder, folder.parent); true }
+            menu.add("删除目录").setOnMenuItemClickListener {
+                AlertDialog.Builder(context).setTitle("删除「${folder.name}」？")
+                    .setMessage("文献和笔记将保留，文献移至上级目录或未分类。")
+                    .setPositiveButton("删除") { _, _ -> onEdit(LibraryEdit.Delete(folder.id)) }
+                    .setNegativeButton("取消", null).show()
+                true
+            }
+            show()
+        }
     }
 
     private fun filter() {
         val query = search.text.toString().trim()
-        results = if (query.isEmpty()) documents else documents.filter { it.title.contains(query, ignoreCase = true) }
-        section.text = if (query.isEmpty()) "最近阅读" else "搜索结果"
+        results = tree.select(selected, documents).filter { it.title.contains(query, ignoreCase = true) }
         total.text = "${results.size} 篇"
         empty.visibility = if (results.isEmpty()) VISIBLE else GONE
-        empty.text = if (query.isEmpty()) "导入第一篇 PDF，开始阅读" else "没有找到匹配的文献"
+        empty.text = if (query.isEmpty()) "从这里导入 PDF，或打开演示论文" else "没有找到匹配的文献"
         rows.notifyDataSetChanged()
+        list.setSelection(0)
     }
 
     fun open() {
-        animate().cancel()
-        panel.animate().cancel()
         visibility = VISIBLE
         panel.requestFocus()
         search.text.clear()
-        list.setSelection(0)
-        alpha = 0f
-        panel.translationX = -px(30).toFloat()
-        animate().alpha(1f).setDuration(160).start()
-        panel.animate().translationX(0f).setDuration(210).start()
     }
 
     private fun endSearch() {
@@ -221,10 +294,8 @@ internal class LibraryShelf(
     }
 
     fun close() {
-        if (visibility != VISIBLE) return
         endSearch()
-        panel.animate().translationX(-px(24).toFloat()).setDuration(140).start()
-        animate().alpha(0f).setDuration(140).withEndAction { visibility = GONE }.start()
+        visibility = GONE
     }
 
     private inner class DocumentRow : LinearLayout(this@LibraryShelf.context) {
@@ -255,7 +326,7 @@ internal class LibraryShelf(
             }
             bar.progressTintList = ColorStateList.valueOf(Glass.blue)
             addView(LinearLayout(context).apply {
-                orientation = VERTICAL
+                orientation = LinearLayout.VERTICAL
                 addView(title, MATCH_PARENT, WRAP_CONTENT)
                 addView(details, MATCH_PARENT, WRAP_CONTENT)
                 addView(bar, MATCH_PARENT, px(4))
@@ -282,6 +353,7 @@ internal class LibraryShelf(
             val selection = doc
             PopupMenu(context, more).apply {
                 menu.add("继续阅读").setOnMenuItemClickListener { onOpen(selection); true }
+                menu.add("移动到目录").setOnMenuItemClickListener { chooseFolder(selection); true }
                 menu.add("删除记录").setOnMenuItemClickListener { onDelete(selection); true }
                 show()
             }

@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -37,6 +38,8 @@ internal class ReaderInspector(
         isVerticalScrollBarEnabled = false
         addView(column)
     }
+    val editor = FrameLayout(context)
+    var onLeaveEditor: () -> Unit = {}
     private val notes = LinearLayout(context).apply { orientation = VERTICAL }
     private val empty = context.caption("", 14f, Glass.muted).apply {
         gravity = Gravity.CENTER
@@ -84,13 +87,15 @@ internal class ReaderInspector(
             addView(context.icon(R.drawable.ic_chevron_right, "预览下一页") { jump(1) }, context.px(48), context.px(48))
         }, MATCH_PARENT, context.px(60))
         preview.addView(previewImage, LayoutParams(MATCH_PARENT, 0, 1f))
-        for (pane in listOf(notes, translation, preview)) addView(pane, LayoutParams(MATCH_PARENT, 0, 1f))
+        for (pane in listOf(notes, editor, translation, preview)) addView(pane, LayoutParams(MATCH_PARENT, 0, 1f))
         showTab(0)
     }
 
     fun showTab(index: Int) {
+        if (index != 0 && editor.childCount > 0) onLeaveEditor()
         if (tabs.selected != index) tabs.select(index)
-        notes.visibility = if (index == 0) VISIBLE else GONE
+        notes.visibility = if (index == 0 && editor.childCount == 0) VISIBLE else GONE
+        editor.visibility = if (index == 0 && editor.childCount > 0) VISIBLE else GONE
         translation.visibility = if (index == 1) VISIBLE else GONE
         preview.visibility = if (index == 2) VISIBLE else GONE
         if (index == 2) refreshPreview()
@@ -168,7 +173,7 @@ internal class ReaderInspector(
             empty.text = when (filterIndex) {
                 1 -> "暂无笔记\n轻点高亮，写下想法"
                 2 -> "暂无单独的高亮"
-                else -> "还没有批注\n用荧光笔划过文字，轻点高亮写笔记"
+                else -> "还没有批注\n划过文字后点选颜色，再轻点高亮写笔记"
             }
             column.removeAllViews()
             column.addView(empty, MATCH_PARENT, WRAP_CONTENT)

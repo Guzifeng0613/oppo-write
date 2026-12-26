@@ -1,0 +1,547 @@
+package com.guzifeng.oppowrite
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.PopupWindow
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.view.descendants
+import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.data.PdfDocInfo
+import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
+import com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine
+import com.guzifeng.oppowrite.ui.PdfPageView
+import com.guzifeng.oppowrite.ui.ReaderWorkspace
+import com.guzifeng.oppowrite.ui.popup.ColorBarPopup
+import com.guzifeng.oppowrite.ui.popup.InkNoteCanvas
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowToast
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37], qualifiers = "zh-rCN-w1280dp-h900dp-land-mdpi",
+    shadows = [ReaderPdfShadow::class, PageShadow::class])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ReaderFlowTest {
+    private lateinit var controller: ActivityController<MainActivity>
+    private val activity get() = controller.get()
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val db get() = IndexDatabase.get(app)
+    private val root get() = activity.window.decorView as ViewGroup
+    private val workspace get() = root.descendants.filterIsInstance<ReaderWorkspace>().single()
+    private val scroll get() = workspace.viewport.getChildAt(0) as ScrollView
+    private val page get() = root.descendants.filterIsInstance<PdfPageView>().first { it.pageIndex == 0 }
+    private val info get() = field(activity, "currentDocInfo") as PdfDocInfo?
+
+    private fun field(obj: Any, name: String) = obj.javaClass.getDeclaredField(name).apply {
+        isAccessible = true
+    }.get(obj)
+
+    private fun popup(field: String): ViewGroup {
+        val popup = field(activity, field) ?: error("Missing $field")
+        return (field(popup, "popup") as PopupWindow).contentView as ViewGroup
+    }
+
+    @Before fun isolateDb() {
+        // A Robolectric test has its own Android application and private directory.
+        IndexDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
+    }
+
+    @After fun close() {
+        if (::controller.isInitialized && !activity.isDestroyed) controller.pause().stop().destroy()
+        idle(100)
+    }
+
+    private fun idle(ms: Long = 150) {
+        shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+    }
+
+    private fun await(message: String, ready: () -> Boolean) {
+        repeat(240) {
+            idle(40)
+            if (ready()) return
+            Thread.sleep(25)
+        }
+        error("$message. Last toast: ${ShadowToast.getTextOfLatestToast()}")
+    }
+
+    private fun start(intent: Intent = Intent()) {
+        controller = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        if (intent.action != Intent.ACTION_VIEW) click("演示论文")
+        await("open and render PDF") {
+            info != null && page.hasPageText() && field(page, "renderedBitmap") != null
+        }
+        idle(350)
+    }
+
+    private fun click(label: String, container: ViewGroup = root) {
+        val view = container.descendants.firstOrNull { v ->
+            v.isShown && (v.contentDescription == label || (v is TextView && v.text.toString() == label))
+        } ?: error("Missing $label")
+        val button = generateSequence(view) { it.parent as? View }.first { it.isClickable }
+        if (button is android.widget.ListView) {
+            val pos = button.getPositionForView(view)
+            assertTrue(button.performItemClick(button.getChildAt(pos - button.firstVisiblePosition), pos, button.getItemIdAtPosition(pos)))
+        } else assertTrue(button.performClick())
+        idle(300)
+    }
+
+    private fun stroke(view: View, x: Float, y: Float, end: Float, tool: Int = MotionEvent.TOOL_TYPE_STYLUS) {
+        val down = SystemClock.uptimeMillis()
+        val props = MotionEvent.PointerProperties().apply { id = 0; toolType = tool }
+        for (i in 0..16) {
+            val coords = MotionEvent.PointerCoords().apply {
+                this.x = x + (end - x) * i / 16
+                this.y = y
+                pressure = 1f
+                touchMajor = 4f
+            }
+            val action = when (i) {
+                0 -> MotionEvent.ACTION_DOWN
+                16 -> MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val event = MotionEvent.obtain(down, down + i * 12L, action, 1, arrayOf(props), arrayOf(coords),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+            try { assertTrue("unhandled event $action", view.dispatchTouchEvent(event)) }
+            finally { event.recycle() }
+        }
+        idle(30)
+    }
+
+    private fun selectText() {
+        val model = field(page, "pageText") as com.guzifeng.oppowrite.data.PageTextModel
+        val phrase = "The dominant sequence"
+        val start = model.text.indexOf(phrase)
+        assertTrue(start >= 0)
+        val rect = model.quadsForRange(start, start + phrase.length).first()
+        val s = page.getScalePxPerPt()
+        stroke(page, rect.left * s, rect.centerY() * s, rect.right * s)
+    }
+
+    private fun hasPendingSelection(): Boolean {
+        val overlay = requireNotNull(field(page, "overlayView"))
+        return (field(overlay, "previewList") as List<*>).isNotEmpty()
+    }
+
+    private fun highlight(color: Int = 1) {
+        selectText()
+        assertTrue(page.getHighlightsOnPage().isEmpty())
+        assertTrue(db.getIndexes(info!!.docHash).isEmpty())
+        assertTrue(hasPendingSelection())
+        val palette = popup("colorBarPopup")
+        if (color == 0 && workspace.docked) screenshot("selection")
+        val labels = palette.descendants.filterIsInstance<TextView>().map { it.text.toString() }.toList()
+        assertTrue("翻译" in labels && "笔记" !in labels && "高亮" !in labels)
+        click(ColorBarPopup.COLOR_NAMES[color], palette)
+        assertFalse(hasPendingSelection())
+        val saved = page.getHighlightsOnPage().single()
+        assertTrue(saved.quotedText, saved.quotedText.contains("dominant sequence"))
+        assertEquals(ColorBarPopup.PALETTE[color], saved.color)
+        assertEquals(0, (workspace.inspector as com.guzifeng.oppowrite.ui.ReaderInspector).editor.childCount)
+    }
+
+    private fun tapHighlight() {
+        val rect = page.getHighlightsOnPage().single().quads.first()
+        val s = page.getScalePxPerPt()
+        stroke(page, rect.centerX() * s, rect.centerY() * s, rect.centerX() * s)
+        idle(350)
+    }
+
+    @Test fun highlightInkImmediateExportAndErase() {
+        start()
+        highlight()
+        click("红色圆珠笔")
+        stroke(page, 80f, 125f, 245f)
+        assertEquals(1, page.inkPadView.strokes.size)
+        click("导出批注 PDF")
+        await("export") { ShadowDialog.getLatestDialog()?.isShowing == true }
+        val output = File(app.filesDir, "exports").listFiles()!!.single()
+        PDDocument.load(output).use { pdf ->
+            val items = pdf.getPage(0).annotations
+            assertTrue(items.filterIsInstance<PDAnnotationTextMarkup>().single().quadPoints.size >= 8)
+            val ink = items.single { it.subtype == "Ink" } as PDAnnotationMarkup
+            assertNotNull(ink.normalAppearanceStream)
+            assertTrue(ink.inkList.single().size > 2)
+            assertEquals(2.2f, ink.borderStyle.width, .01f)
+            assertEquals(220 / 255f, ink.color.components.first(), .01f)
+            assertEquals(80f / page.getScalePxPerPt(), ink.inkList[0][0], 1f)
+        }
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        idle(350)
+        val chooser = shadowOf(activity).nextStartedActivity ?: error("share: ${ShadowToast.getTextOfLatestToast()}")
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        val share = chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)!!
+        assertEquals(Intent.ACTION_SEND, share.action)
+        assertEquals("application/pdf", share.type)
+        assertEquals("content", share.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.scheme)
+        click("橡皮擦")
+        stroke(page, 110f, 125f, 215f)
+        assertTrue(page.inkPadView.strokes.isEmpty())
+        val hash = info!!.docHash
+        controller.pause().stop().destroy()
+        start()
+        assertEquals(hash, info!!.docHash)
+        assertTrue(page.inkPadView.strokes.isEmpty())
+        assertEquals(ColorBarPopup.PALETTE[1], page.getHighlightsOnPage().single().color)
+    }
+
+    @Test fun panelChangesAndResizeKeepReadingAnchor() {
+        start()
+        val width = workspace.viewport.width
+        assertTrue(workspace.docked)
+        click("目录与页面")
+        assertTrue(workspace.viewport.width > width)
+        click("目录与页面")
+        click("页面")
+        await("thumbnail") { (workspace.navigation as ViewGroup).descendants.filterIsInstance<ImageView>().any { it.drawable != null && it.height > 100 } }
+        click("目录")
+        click("预览")
+        assertTrue((workspace.inspector as ViewGroup).descendants.filterIsInstance<ImageView>()
+            .any { it.contentDescription == "当前页预览" && it.drawable != null })
+        click("笔记")
+        click("放大")
+        assertTrue(page.width > width)
+        click("适应宽度")
+        scroll.scrollTo(0, 260)
+        idle()
+        val before = scroll.scrollY / page.getScalePxPerPt()
+        workspace.layoutParams = FrameLayout.LayoutParams(660, 860)
+        idle(500)
+        assertFalse(workspace.docked)
+        assertEquals(before, scroll.scrollY / page.getScalePxPerPt(), 2f)
+        val portraitWidth = workspace.viewport.width
+        click("笔记、翻译与预览")
+        assertTrue(workspace.drawerOpen)
+        assertEquals(portraitWidth, workspace.viewport.width)
+        stroke(workspace, 325f, 410f, 620f, MotionEvent.TOOL_TYPE_FINGER)
+        idle(300)
+        assertFalse(workspace.drawerOpen)
+        click("目录与页面")
+        click("2. Related Work")
+        idle(600)
+        assertFalse(workspace.drawerOpen)
+        assertTrue(scroll.scrollY >= page.height)
+    }
+
+    private fun screenshot(name: String) {
+        idle(350)
+        val out = File("build/reports/reader", "$name.png")
+        out.parentFile!!.mkdirs()
+        val bmp = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        root.draw(canvas)
+        if (name == "selection") {
+            val palette = popup("colorBarPopup")
+            val xy = IntArray(2).also(palette::getLocationOnScreen)
+            canvas.translate(xy[0].toFloat(), xy[1].toFloat())
+            palette.draw(canvas)
+        }
+        out.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bmp.recycle()
+    }
+
+    private fun chooseExtra(index: Int) {
+        click("图片与其他格式")
+        val menu = org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu()
+        assertTrue(menu.menu.performIdentifierAction(menu.menu.getItem(index).itemId, 0))
+        menu.dismiss()
+        idle()
+    }
+
+    private fun editor() = root.descendants.filterIsInstance<EditText>().single { it.isShown }
+
+    @Test fun richAndInkNotesSurviveReopenAndDelete() {
+        start()
+        highlight(0)
+        tapHighlight()
+        val id = info!!.docHash
+        assertTrue(editor().hint.contains("富文本"))
+        editor().apply {
+            setText("注意力机制让序列中不同位置直接建立联系。")
+            setSelection(0, 5)
+        }
+        click("加粗")
+        screenshot("reading")
+        click("手写")
+        click("蓝色")
+        val canvas = root.descendants.filterIsInstance<InkNoteCanvas>().single()
+        assertTrue(canvas.height >= 100)
+        stroke(canvas, 25f, 46f, 156f)
+        assertTrue(canvas.hasInk())
+        click("撤销")
+        assertFalse(canvas.hasInk())
+        stroke(canvas, 32f, 90f, 177f)
+        chooseExtra(1)
+        editor().setText("纯文本记录")
+        chooseExtra(2)
+        editor().setText("**并行** 计算")
+        click("预览", (workspace.inspector as com.guzifeng.oppowrite.ui.ReaderInspector).editor)
+        val preview = root.descendants.filterIsInstance<TextView>().first {
+            it.isShown && it.text.toString() == "**并行** 计算"
+        }.text as android.text.Spanned
+        assertTrue(preview.getSpans(2, 4, android.text.style.StyleSpan::class.java)
+            .any { it.style == android.graphics.Typeface.BOLD })
+        chooseExtra(0)
+        val bytes = ByteArrayOutputStream().also { out ->
+            Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+                .compress(Bitmap.CompressFormat.PNG, 100, out)
+        }.toByteArray()
+        val uri = Uri.parse("content://test/note.png")
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { bytes.inputStream() }
+        click("添加图片")
+        val request = shadowOf(activity).nextStartedActivityForResult
+        shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        await("attach image") { db.getIndexes(id).singleOrNull()?.imagePaths?.size == 1 }
+        click("富文本")
+        click("完成并保存")
+        controller.pause().stop().destroy()
+        start()
+        val note = db.getIndexes(id).single()
+        assertEquals("纯文本记录", note.noteText)
+        assertTrue(note.richText().contains("注意力机制"))
+        assertTrue(note.noteRichHtml.contains("<b>"))
+        assertEquals("**并行** 计算", note.noteMarkdown)
+        assertArrayEquals(bytes, File(note.imagePaths.single()).readBytes())
+        assertEquals(InkNoteCanvas.COLOR_BLUE, note.inkStrokes.single().color)
+        assertTrue(note.inkStrokes.single().isNormalized)
+        assertEquals(id, info!!.docHash)
+        screenshot("landscape")
+        click(note.quotedText)
+        assertTrue(editor().text.contains("注意力机制"))
+        click("删除")
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await("remove note and highlight") { db.getIndexes(id).isEmpty() }
+        assertTrue(page.getHighlightsOnPage().isEmpty())
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w840dp-h1200dp-port-mdpi")
+    fun portraitKeepsWidthAndSavesDrawerDraft() {
+        start()
+        assertFalse(workspace.docked)
+        val before = page.width
+        assertTrue(before > 800)
+        screenshot("portrait")
+        highlight(0)
+        tapHighlight()
+        assertTrue(workspace.drawerOpen)
+        assertEquals(before, page.width)
+        editor().setText("这一段需要复读。")
+        screenshot("portrait-notes")
+        click("收起侧栏")
+        assertFalse(workspace.drawerOpen)
+        val hash = info!!.docHash
+        await("save draft on drawer close") { db.getIndexes(hash).singleOrNull()?.richText()?.contains("需要复读") == true }
+        assertEquals(before, page.width)
+    }
+
+    @Test fun translateSelectionReadsLocalCacheWithoutCreatingHighlight() {
+        start()
+        selectText()
+        assertTrue(hasPendingSelection())
+        click("取消选区", popup("colorBarPopup"))
+        assertFalse(hasPendingSelection())
+        assertTrue(page.getHighlightsOnPage().isEmpty())
+        selectText()
+        click("翻译", popup("colorBarPopup"))
+        assertFalse(hasPendingSelection())
+        val text = field(activity, "activeTranslateText") as String
+        assertTrue(text.contains("dominant"))
+        assertTrue(db.getIndexes(info!!.docHash).isEmpty())
+        await("model setup or device support message") {
+            ShadowDialog.getLatestDialog()?.isShowing == true ||
+                root.descendants.filterIsInstance<TextView>().any {
+                    it.isShown && (it.text.contains("架构") || it.text.contains("支持") || it.text.contains("权重"))
+                }
+        }
+        ShadowDialog.getLatestDialog()?.dismiss()
+        val key = "v2:hymt:${HyMtLocalEngine.targetLangCode() ?: "auto"}:$text"
+        db.putCachedTranslation(key, text, "本地缓存译文", "混元本地")
+        click("划词翻译")
+        selectText()
+        await("cached translation") { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == "本地缓存译文" } }
+        click("复制译文")
+        assertEquals("本地缓存译文", app.getSystemService(android.content.ClipboardManager::class.java)
+            .primaryClip!!.getItemAt(0).text.toString())
+        assertTrue(db.getIndexes(info!!.docHash).isEmpty())
+    }
+
+    @Test fun folderImportSearchExternalReopenAndDeduplication() {
+        start()
+        val demo = info!!
+        click("文献库")
+        fun create(action: String, name: String) {
+            click(action)
+            val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+            (dialog.window!!.decorView as ViewGroup).descendants.filterIsInstance<EditText>().single().setText(name)
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            await(name) { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == name } }
+            click(name)
+        }
+        create("新建目录", "机器学习")
+        create("新建子目录", "自然语言处理")
+        val folder = db.folders().single { it.name == "自然语言处理" }
+        assertEquals(db.folders().single { it.name == "机器学习" }.id, folder.parent)
+        val uri = Uri.parse("content://test/library.pdf")
+        val data = ByteArrayOutputStream().also { output ->
+            PDDocument.load(File(demo.filePath)).use { pdf ->
+                pdf.documentCatalog.documentOutline = null
+                pdf.save(output)
+            }
+        }.toByteArray()
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { data.inputStream() }
+        click("导入 PDF")
+        val request = shadowOf(activity).nextStartedActivityForResult
+        shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        await("import") { info != null && info!!.docHash != demo.docHash && page.hasPageText() }
+        val imported = info!!
+        assertEquals(folder.id, imported.folderId)
+        await("infer headings without bookmarks") {
+            (workspace.navigation as ViewGroup).descendants.filterIsInstance<TextView>()
+                .any { it.isShown && it.text.toString() == "Abstract" }
+        }
+        highlight(2)
+        click("文献库")
+        click("机器学习")
+        await("subfolder visible") { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == imported.title } }
+        val search = editor()
+        search.setText("DoesNotExist")
+        idle()
+        assertTrue(root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == "没有找到匹配的文献" })
+        click("清空搜索")
+        click("全部文献")
+        screenshot("library")
+        click(demo.title, root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
+        await("return to demo") { info?.docHash == demo.docHash }
+        controller.newIntent(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf"))
+        await("external open in running activity") { info?.docHash == imported.docHash }
+        assertEquals(2, db.listDocs().size)
+        assertEquals(1, File(app.filesDir, "imported_pdfs").listFiles()!!.size)
+        assertEquals(ColorBarPopup.PALETTE[2], page.getHighlightsOnPage().single().color)
+        controller.pause().stop().destroy()
+        start(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf"))
+        assertEquals(imported.docHash, info!!.docHash)
+        assertEquals(1, File(app.filesDir, "imported_pdfs").listFiles()!!.size)
+        assertEquals(1, page.getHighlightsOnPage().size)
+    }
+
+    @Test fun settingsZoomAndLastStrokePersist() {
+        start()
+        click("阅读设置")
+        val settings = ShadowDialog.getLatestDialog()
+        val view = settings.window!!.decorView as ViewGroup
+        click("增大笔宽", view)
+        click("增大荧光宽度", view)
+        click("手指书写", view)
+        click("停顿成形", view)
+        settings.dismiss()
+        click("蓝色圆珠笔")
+        click("放大")
+        scroll.scrollTo(0, 315)
+        idle()
+        val position = scroll.scrollY / page.getScalePxPerPt()
+        stroke(page, 100f, 420f, 223f)
+        assertEquals(1, page.inkPadView.strokes.size)
+        controller.pause().stop().destroy()
+        start()
+        assertEquals(1, page.inkPadView.strokes.size)
+        assertEquals(2.6f, page.penWidthPt, .01f)
+        assertEquals(MainActivity.PEN_QUICK_COLORS[2], page.penColor)
+        assertEquals(1.4f, RenderAccelPrefs.getHighlightWidthScale(app), .01f)
+        assertTrue(page.fingerDrawingEnabled)
+        assertFalse(page.shapeHoldEnabled)
+        assertEquals(1.2f, info!!.zoomFactor, .01f)
+        assertEquals(position, scroll.scrollY / page.getScalePxPerPt(), 2f)
+    }
+
+    @Test fun laterChapterRestoresAndFailedImportKeepsOpenDocument() {
+        start()
+        val original = info!!.docHash
+        click("2. Related Work")
+        idle(750)
+        assertTrue(scroll.scrollY >= page.height)
+        val savedY = scroll.scrollY
+        controller.pause().stop().destroy()
+        start()
+        assertEquals(1, info!!.lastPage)
+        assertEquals(savedY.toFloat(), scroll.scrollY.toFloat(), 2f)
+        val uri = Uri.parse("content://test/empty.pdf")
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { byteArrayOf().inputStream() }
+        controller.newIntent(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf"))
+        await("empty file feedback") { ShadowToast.getTextOfLatestToast()?.contains("为空") == true }
+        assertEquals(original, info!!.docHash)
+        assertEquals(original, db.listDocs().single().docHash)
+        assertTrue(File(app.filesDir, "imported_pdfs").listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun recolourFromIndexKeepsRichNoteAndHighlightIdentity() {
+        start()
+        highlight(0)
+        val id = page.getHighlightsOnPage().single().indexId
+        tapHighlight()
+        editor().setText("保留这段笔记")
+        click("完成并保存")
+        click("批注操作")
+        val menu = org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu()
+        val action = menu.menu.getItem(1)
+        assertEquals("更换颜色", action.title.toString())
+        assertTrue(menu.menu.performIdentifierAction(action.itemId, 0))
+        menu.dismiss()
+        idle()
+        click("薰衣草紫", popup("colorBarPopup"))
+        await("recoloured note") {
+            val item = db.getIndexes(info!!.docHash).singleOrNull()
+            item?.indexId == id && item.color == ColorBarPopup.PALETTE[4] &&
+                item.richText() == "保留这段笔记"
+        }
+        tapHighlight()
+        assertEquals("保留这段笔记", editor().text.toString().trim())
+    }
+
+    @Test fun everyColourIsImmediateAndReusingTheSelectionKeepsItsIndex() {
+        start()
+        highlight(0)
+        val id = page.getHighlightsOnPage().single().indexId
+        for (color in 1..4) {
+            selectText()
+            click(ColorBarPopup.COLOR_NAMES[color], popup("colorBarPopup"))
+            val item = page.getHighlightsOnPage().single()
+            assertEquals(id, item.indexId)
+            assertEquals(ColorBarPopup.PALETTE[color], item.color)
+        }
+        await("latest colour saved") {
+            db.getIndexes(info!!.docHash).singleOrNull()?.color == ColorBarPopup.PALETTE.last()
+        }
+    }
+}

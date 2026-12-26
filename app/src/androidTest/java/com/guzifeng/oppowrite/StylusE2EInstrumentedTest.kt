@@ -2,9 +2,6 @@ package com.guzifeng.oppowrite
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.PointF
-import android.graphics.Rect
-import android.graphics.RectF
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
@@ -17,28 +14,24 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.guzifeng.oppowrite.data.IndexDatabase
-import com.guzifeng.oppowrite.data.InkIndex
-import com.guzifeng.oppowrite.data.NoteFormat
 import com.guzifeng.oppowrite.data.PageTextModel
 import com.guzifeng.oppowrite.data.ToolMode
-import com.guzifeng.oppowrite.pdf.PdfEngine
 import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
-import com.guzifeng.oppowrite.translate.ApiSettings
-import com.guzifeng.oppowrite.translate.TranslateMode
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.popup.ColorBarPopup
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 模拟器全链路手写笔 UI 实测（通过 InputManager 注入真实 TOOL_TYPE_STYLUS 手写笔事件）。
  * 每个验收里程碑打印日志 TAG=StylusE2E，并通过 TAG=InkIndexShot 通知宿主机同步抓取屏幕截图。
  */
 @RunWith(AndroidJUnit4::class)
+@org.junit.FixMethodOrder(org.junit.runners.MethodSorters.NAME_ASCENDING)
 class StylusE2EInstrumentedTest {
+    private lateinit var reader: MainActivity
 
     companion object {
         const val TAG = "StylusE2E"
@@ -86,18 +79,6 @@ class StylusE2EInstrumentedTest {
 
     // ==================== 视图树与弹窗查找 ====================
 
-    private fun allRootViews(): List<View> {
-        return try {
-            val cls = Class.forName("android.view.WindowManagerGlobal")
-            val inst = cls.getMethod("getInstance").invoke(null)
-            val f = cls.getDeclaredField("mViews").apply { isAccessible = true }
-            @Suppress("UNCHECKED_CAST")
-            (f.get(inst) as? List<View>)?.toList() ?: emptyList()
-        } catch (t: Throwable) {
-            emptyList()
-        }
-    }
-
     private fun collectViews(root: View, out: MutableList<View>) {
         out.add(root)
         if (root is ViewGroup) {
@@ -107,18 +88,22 @@ class StylusE2EInstrumentedTest {
         }
     }
 
-    private fun findPopupRoot(mandatoryText: String): View? {
+    private fun palette(): View? {
         var found: View? = null
         onMain {
-            for (rv in allRootViews()) {
-                if (rv.visibility != View.VISIBLE) continue
-                val list = ArrayList<View>()
-                collectViews(rv, list)
-                if (list.any { it is TextView && it.text?.toString()?.contains(mandatoryText) == true }) {
-                    found = rv
-                    break
-                }
+            val bar = field<ColorBarPopup>(reader, "colorBarPopup")
+            if (bar != null && bar.isShowing()) {
+                found = field<android.widget.PopupWindow>(bar, "popup")?.contentView
             }
+        }
+        return found
+    }
+
+    private fun editor(): View? {
+        var found: View? = null
+        onMain {
+            val pane = field<com.guzifeng.oppowrite.ui.ReaderInspector>(reader, "inspector")
+            found = pane?.editor?.takeIf { it.isShown && it.childCount > 0 }
         }
         return found
     }
@@ -129,36 +114,8 @@ class StylusE2EInstrumentedTest {
         return list.firstOrNull { predicate(it) }
     }
 
-    private fun findTextViewEverywhere(text: String, exact: Boolean = true): TextView? {
-        var found: TextView? = null
-        onMain {
-            for (rv in allRootViews()) {
-                if (rv.visibility != View.VISIBLE) continue
-                val list = ArrayList<View>()
-                collectViews(rv, list)
-                for (v in list) {
-                    if (v is TextView && v.visibility == View.VISIBLE) {
-                        val t = v.text?.toString() ?: continue
-                        if (if (exact) t == text else t.contains(text)) {
-                            found = v
-                            break
-                        }
-                    }
-                }
-                if (found != null) break
-            }
-        }
-        return found
-    }
-
     private fun clickView(v: View) {
         onMain { v.performClick() }
-    }
-
-    private fun clickTextEverywhere(text: String, exact: Boolean = true): Boolean {
-        val v = findTextViewEverywhere(text, exact) ?: return false
-        clickView(v)
-        return true
     }
 
     private fun clickPopupText(root: View, text: String): Boolean {
@@ -169,7 +126,7 @@ class StylusE2EInstrumentedTest {
         return true
     }
 
-    private fun clickColorDotByDesc(root: View, desc: String): Boolean {
+    private fun clickByDescription(root: View, desc: String): Boolean {
         val v = findViewInRoot(root, { it.contentDescription == desc && it.isClickable }) ?: return false
         clickView(v)
         return true
@@ -178,7 +135,7 @@ class StylusE2EInstrumentedTest {
     private fun getToolMode(activity: MainActivity): String = field<Any>(activity, "toolMode")?.toString() ?: "UNKNOWN"
 
     private fun setToolModeByButton(activity: MainActivity, label: String) {
-        assertTrue("找不到模式按钮 $label", clickTextEverywhere(label, exact = true))
+        assertTrue("找不到模式按钮 $label", clickByDescription(activity.window.decorView, label))
         sleep(350)
     }
 
@@ -333,53 +290,32 @@ class StylusE2EInstrumentedTest {
         }
     }
 
-    private fun launchDemoActivity(cleanAll: Boolean): MainActivity {
-        val appContext = context
-        try {
-            instrument.uiAutomation.executeShellCommand(
-                "pm grant ${appContext.packageName} com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK"
-            ).close()
-        } catch (_: Throwable) {}
-        if (cleanAll) {
-            db.listDocs().forEach { db.deleteDoc(it.docHash) }
+    // Use an isolated PDF for this suite. Leave existing documents and model settings intact.
+    private fun launchDemoActivity(newFixture: Boolean): MainActivity {
+        val fixture = File(context.filesDir, "imported_pdfs/qa_ui_reader.pdf")
+        if (newFixture || !fixture.isFile) {
+            com.guzifeng.oppowrite.pdf.DemoPdfGenerator.generate(context, fixture)
         }
-        onMain {
-            ApiSettings.setBaseUrl(appContext, "http://10.0.2.2:18923/v1")
-            ApiSettings.setApiKey(appContext, "sk-mock-qa-key-2026")
-            ApiSettings.setModel(appContext, "gpt-4o-mini")
-            ApiSettings.setMode(appContext, TranslateMode.LOCAL)
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            context, "${context.packageName}.fileprovider", fixture
+        )
+        val intent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            setDataAndType(uri, "application/pdf")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val intent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)!!.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
-        val activity = instrument.startActivitySync(intent) as MainActivity
-        sleep(if (cleanAll) 7000 else 6500)
-        ensureDemoDocOpen(activity)
-        return activity
-    }
-
-    private fun ensureDemoDocOpen(activity: MainActivity) {
-        val map = field<Map<Int, PdfPageView>>(activity, "pageViews")
-        val curInfo = field<Any>(activity, "currentDocInfo")
-        val curTitle = if (curInfo != null) (field<String>(curInfo, "title") ?: "") else ""
-        val docHash = if (curInfo != null) (field<String>(curInfo, "docHash") ?: "") else ""
-        if (map.isNullOrEmpty() || (!curTitle.contains("Attention") && !curTitle.contains("演示"))) {
-            milestone("ENSURE_DEMO fallback triggered, currentTitle='$curTitle'")
-            // 直接调用演示论文打开逻辑（与「打开内置演示论文」按钮一致）
-            val docs = db.listDocs()
-            val demo = docs.firstOrNull { it.title.contains("Attention") || it.title.contains("演示") }
-            if (demo != null) {
-                val m = activity.javaClass.getDeclaredMethod("openExistingDoc", demo.javaClass)
-                m.isAccessible = true
-                onMain { m.invoke(activity, demo) }
-                sleep(5000)
+        reader = instrument.startActivitySync(intent) as MainActivity
+        val deadline = SystemClock.uptimeMillis() + 25000
+        while (SystemClock.uptimeMillis() < deadline) {
+            var ready = false
+            onMain {
+                ready = field<Map<Int, PdfPageView>>(reader, "pageViews")?.get(0)?.hasPageText() == true
             }
+            if (ready) return reader
+            sleep(200)
         }
-        // 滚回顶部
-        onMain {
-            field<ScrollView>(activity, "pdfScrollView")?.scrollTo(0, 0)
-        }
-        sleep(500)
+        throw AssertionError("测试文档打开超时")
     }
 
     @Test
@@ -393,7 +329,7 @@ class StylusE2EInstrumentedTest {
         milestone("STEP0_READY toolMode=${getToolMode(activity)}")
         shot("01_default_home_highlight_ready")
 
-        // 1. 第一条荧光：划动中淡灰预览 -> 松手默认黄 + 弹出选色条 + 无小笔图标
+        // 1. 第一条荧光：划动中淡灰预览 -> 松手保留灰色选区 + 弹出选色条 + 无小笔图标
         val model0 = getPageTextModel(pv0)
         val line1 = pickLine(model0, 140f, 520f)
         val c1 = scrollLineIntoViewAndLocate(pv0, line1)
@@ -415,47 +351,50 @@ class StylusE2EInstrumentedTest {
         // 等选色条弹出
         var colorRoot: View? = null
         for (i in 0 until 20) {
-            colorRoot = findPopupRoot("选择荧光色")
+            colorRoot = palette()
             if (colorRoot != null) break
             sleep(250)
         }
         assertNotNull("松手后必须弹出选色条", colorRoot)
-        val highlightsAfter1 = pv0.getHighlightsOnPage()
-        assertTrue("松手后应生成一条高亮", highlightsAfter1.isNotEmpty())
-        val h1Id = highlightsAfter1.first().indexId
-        assertEquals("默认荧光色应为柠檬黄", DEFAULT_HL_COLOR, highlightsAfter1.first().color)
-        assertFalse("未写笔记时 hasAnyNote 必须为 false（不显示小笔图标）", highlightsAfter1.first().hasAnyNote())
-        milestone("STEP1_UP_HIGHLIGHT id=$h1Id color=${Integer.toHexString(highlightsAfter1.first().color)} hasNote=false colorBarShowing=true")
-        shot("03_highlight_default_yellow_and_colorbar_no_icon")
+        assertTrue("待选颜色时没有持久化高亮", db.getIndexes(pv0.docHash).isEmpty())
+        assertTrue(pv0.getHighlightsOnPage().isEmpty())
+        assertNull(findViewInRoot(colorRoot!!) {
+            it is TextView && it.text.toString() in setOf("笔记", "高亮")
+        })
+        shot("03_highlight_pending_color")
 
-        // 2. 点选色条改色为「薄荷绿」
-        assertTrue("应能找到薄荷绿色卡", clickColorDotByDesc(colorRoot!!, "薄荷绿"))
+        // 2. 点击色点立即落色，回点高亮才编辑笔记。
+        assertTrue(clickByDescription(colorRoot, "薄荷绿"))
         sleep(700)
-        assertNull("选色后选色条应收起", findPopupRoot("选择荧光色"))
+        assertNull(palette())
+        assertNull(editor())
+        val h1Id = db.getIndexes(pv0.docHash).single().indexId
         val refreshedH1 = pv0.getHighlightsOnPage().first { it.indexId == h1Id }
         assertEquals("改色后应为薄荷绿", MINT_COLOR, refreshedH1.color)
         milestone("STEP2_COLOR_CHANGED to MINT (${Integer.toHexString(MINT_COLOR)})")
         shot("04_highlight_mint_changed_still_no_icon")
 
-        // 3. 再划第二条不同位置的荧光，保持柠檬黄默认色（故意不写笔记 -> 用于和写过笔记的对比）
+        // 3. 再划第二条不同位置的荧光，点击柠檬黄（故意不写笔记 -> 用于和写过笔记的对比）
         val line2 = pickLine(model0, line1.centerYPt + 30f, 680f, setOf(line1.rowIndex))
         val c2 = scrollLineIntoViewAndLocate(pv0, line2)
         drawStylusPath(straightPath(c2[0], c2[1], c2[2], c2[3]), stepDelayMs = 24L)
         var colorRoot2: View? = null
         for (i in 0 until 20) {
-            colorRoot2 = findPopupRoot("选择荧光色")
+            colorRoot2 = palette()
             if (colorRoot2 != null) break
             sleep(200)
         }
         assertNotNull("第二条荧光松手也应弹选色条", colorRoot2)
-        assertTrue(clickColorDotByDesc(colorRoot2!!, "柠檬黄"))
+        assertTrue(clickByDescription(colorRoot2!!, "柠檬黄"))
         sleep(500)
         val highlights2 = pv0.getHighlightsOnPage()
         assertEquals("第1页应有两条独立高亮", 2, highlights2.size)
-        val h2Id = highlights2.first { it.indexId != h1Id }.indexId
+        val second = highlights2.first { it.indexId != h1Id }
+        assertEquals(DEFAULT_HL_COLOR, second.color)
+        val h2Id = second.indexId
         milestone("STEP3_SECOND_HIGHLIGHT id=$h2Id yellow pure (no note)")
 
-        // 4. 点击有薄荷绿高亮 -> 弹出 NotePopup 写文本批注保存 -> 出现小笔图标！
+        // 4. 点击有薄荷绿高亮 -> 弹出 编辑区写富文本批注保存 -> 出现小笔图标！
         // 先用 h1 所在行中心屏幕坐标点击
         val h1Rect = pv0.getHighlightRectInView(h1Id)!!
         var pvLoc = IntArray(2)
@@ -463,15 +402,15 @@ class StylusE2EInstrumentedTest {
         tapAt(pvLoc[0] + h1Rect.centerX(), pvLoc[1] + h1Rect.centerY(), stylus = true)
         var noteRoot: View? = null
         for (i in 0 until 20) {
-            noteRoot = findPopupRoot("完成并保存")
+            noteRoot = editor()
             if (noteRoot != null) break
             sleep(200)
         }
-        assertNotNull("点击荧光应弹出笔记小浮窗", noteRoot)
+        assertNotNull("点击荧光应弹出笔记编辑区", noteRoot)
         shot("05_note_popup_empty_opened_on_highlight")
 
-        // 在文本 Tab 写入批注（默认即文本 Tab，显式再点一次确保）
-        clickPopupText(noteRoot!!, "文本")
+        // 在文本 Tab 写入批注（默认即富文本 Tab，显式再点一次确保）
+        assertTrue(clickPopupText(noteRoot!!, "富文本"))
         sleep(200)
         val edit1 = findViewInRoot(noteRoot, { it is EditText }) as EditText?
         assertNotNull("文本格式下应存在 EditText", edit1)
@@ -479,19 +418,10 @@ class StylusE2EInstrumentedTest {
         sleep(200)
         assertTrue(clickPopupText(noteRoot, "完成并保存"))
         sleep(800)
-        // 若浮窗未自动关闭则点 ✕ 关闭
-        val stillOpen1 = findPopupRoot("完成并保存")
-        if (stillOpen1 != null) {
-            val closeBtn = findViewInRoot(stillOpen1, { it is TextView && it.text?.toString() == "✕" && it.isClickable })
-            if (closeBtn != null) clickView(closeBtn) else onMain { stillOpen1.performHapticFeedback(0) }
-            // 兜底：反射关闭
-            sleep(300)
-        }
-        // 若还有笔记浮窗残留，通过回调清理：点空白处或直接调 dismiss（保守做法：查找并调用 NotePopup.dismiss）
-        dismissAnyNotePopup(activity)
+        assertNull("保存应退出编辑区", editor())
 
         val h1WithNote = db.getIndexes(pv0.docHash).filter { it.pageIndex == 0 }.first { it.indexId == h1Id }
-        assertEquals("批注文本已持久化到 SQLite", NOTE_TEXT_BODY, h1WithNote.noteText)
+        assertEquals("批注文本已持久化到 SQLite", NOTE_TEXT_BODY, h1WithNote.richText())
         assertTrue("写入笔记后 hasAnyNote() 必须为 true（显示小笔图标）", h1WithNote.hasAnyNote())
         val h2StillPure = db.getIndexes(pv0.docHash).filter { it.pageIndex == 0 }.first { it.indexId == h2Id }
         assertFalse("未写笔记的第二条高亮绝不能有笔记字段或小笔图标", h2StillPure.hasAnyNote())
@@ -513,11 +443,11 @@ class StylusE2EInstrumentedTest {
     @Test
     fun part2_markdownIsolationAndBidirectionalIndexJump() {
         val activity = launchDemoActivity(false)
-        setToolModeByButton(activity, "🖍 荧光笔")
+        setToolModeByButton(activity, "荧光笔")
         val pv0 = getPageView(activity, 0)
         getPageTextModel(pv0)
         val docHash0 = pv0.docHash
-        val h1Db = db.getIndexes(docHash0).firstOrNull { it.noteText == NOTE_TEXT_BODY }
+        val h1Db = db.getIndexes(docHash0).firstOrNull { it.richText() == NOTE_TEXT_BODY }
             ?: throw AssertionError("找不到 part1 写入文本笔记的高亮，请先运行 part1")
         val h1Id = h1Db.indexId
         val h2Db = db.getIndexes(docHash0).firstOrNull { it.pageIndex == 0 && it.indexId != h1Id && !it.hasAnyNote() }
@@ -542,7 +472,7 @@ class StylusE2EInstrumentedTest {
         tapAt(pvLoc[0] + h1RectNow.right + 18f, pvLoc[1] + h1RectNow.top + 10f, stylus = true)
         noteRoot = null
         for (i in 0 until 15) {
-            noteRoot = findPopupRoot("完成并保存")
+            noteRoot = editor()
             if (noteRoot != null) break
             sleep(200)
         }
@@ -551,13 +481,18 @@ class StylusE2EInstrumentedTest {
             onMain { pv0.getLocationOnScreen(pvLoc) }
             tapAt(pvLoc[0] + h1RectNow.centerX(), pvLoc[1] + h1RectNow.centerY(), stylus = true)
             for (i in 0 until 15) {
-                noteRoot = findPopupRoot("完成并保存")
+                noteRoot = editor()
                 if (noteRoot != null) break
                 sleep(200)
             }
         }
-        assertNotNull("再次点击已标注高亮/小笔图标应打开笔记浮窗", noteRoot)
-        assertTrue("切到 Markdown Tab", clickPopupText(noteRoot!!, "Markdown"))
+        assertNotNull("再次点击已标注高亮/小笔图标应打开笔记编辑区", noteRoot)
+        assertTrue(clickByDescription(noteRoot!!, "图片与其他格式"))
+        instrument.waitForIdleSync()
+        val markdown = instrument.uiAutomation.rootInActiveWindow
+            ?.findAccessibilityNodeInfosByText("Markdown")?.firstOrNull()
+        assertTrue("切到 Markdown", markdown?.performAction(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
         sleep(300)
         // 确保处于编辑态而非预览态（若有编辑/预览切换按钮，检查 EditText 是否存在）
         var mdEdit = findViewInRoot(noteRoot, { it is EditText }) as EditText?
@@ -574,12 +509,12 @@ class StylusE2EInstrumentedTest {
         dismissAnyNotePopup(activity)
 
         val h1Both = db.getIndexes(pv0.docHash).filter { it.pageIndex == 0 }.first { it.indexId == h1Id }
-        assertEquals("Markdown 保存后原 TEXT 批注绝不能被覆盖！", NOTE_TEXT_BODY, h1Both.noteText)
+        assertEquals("Markdown 保存后原 TEXT 批注绝不能被覆盖！", NOTE_TEXT_BODY, h1Both.richText())
         assertEquals("Markdown 批注独立存储正确", NOTE_MD_BODY, h1Both.noteMarkdown)
-        milestone("STEP5_MULTI_FORMAT_ISOLATION_OK noteText len=${h1Both.noteText.length} noteMarkdown len=${h1Both.noteMarkdown.length}")
+        milestone("STEP5_MULTI_FORMAT_ISOLATION_OK noteText len=${h1Both.richText().length} noteMarkdown len=${h1Both.noteMarkdown.length}")
 
-        // 6. 索引双向回溯：先翻到第2页离开当前高亮，再点侧栏索引卡自动跳回并弹出笔记浮窗
-        assertTrue(clickTextEverywhere("下页 ›", exact = true))
+        // 6. 索引双向回溯：先翻到第2页离开当前高亮，再点侧栏索引卡自动跳回并弹出笔记编辑区
+        assertTrue(clickByDescription(activity.window.decorView, "下一页"))
         sleep(900)
         shot("07_scrolled_to_page2_away_from_highlight")
         // 在侧栏找到 h1 的 quotedText 对应的卡片并点击
@@ -587,13 +522,13 @@ class StylusE2EInstrumentedTest {
         val clickedCard = clickIndexCardByQuotedPrefix(activity, quotedPrefix)
         assertTrue("应能在右侧索引栏找到并点击 #${h1Both.seqNo} 索引卡（prefix='$quotedPrefix'）", clickedCard)
         Thread.sleep(1500)
-        val noteAfterJump = findPopupRoot("完成并保存")
-        assertNotNull("索引回溯后应自动弹出该条笔记浮窗", noteAfterJump)
+        val noteAfterJump = editor()
+        assertNotNull("索引回溯后应自动弹出该条笔记编辑区", noteAfterJump)
         // 当前 Tab 为 Markdown 或 Text，切到文本验证内容存在
-        clickPopupText(noteAfterJump!!, "文本")
+        assertTrue(clickPopupText(noteAfterJump!!, "富文本"))
         sleep(300)
         val etAfter = findViewInRoot(noteAfterJump, { it is EditText }) as EditText?
-        assertEquals("回溯打开浮窗显示的正是之前保存的文本批注", NOTE_TEXT_BODY, etAfter?.text?.toString())
+        assertEquals("回溯打开浮窗显示的正是之前保存的文本批注", NOTE_TEXT_BODY, etAfter?.text?.toString()?.trim())
         milestone("STEP6_INDEX_JUMP_BACK_OK card clicked -> scrolled back to page0 & popup restored note")
         shot("08_index_jump_back_flash_and_note_popup")
         dismissAnyNotePopup(activity)
@@ -605,11 +540,11 @@ class StylusE2EInstrumentedTest {
             tapAt(pvLoc[0] + h2Rect.centerX(), pvLoc[1] + h2Rect.centerY(), stylus = true)
             var note2Root: View? = null
             for (i in 0 until 15) {
-                note2Root = findPopupRoot("完成并保存")
+                note2Root = editor()
                 if (note2Root != null) break
                 sleep(200)
             }
-            assertNotNull("点击 PDF 第二条荧光也应弹出对应笔记浮窗", note2Root)
+            assertNotNull("点击 PDF 第二条荧光也应弹出对应笔记编辑区", note2Root)
             assertTrue("纯荧光对应的浮窗文本框应为空（无笔记时提示仅在 hint）", ((findViewInRoot(note2Root!!, { it is EditText }) as EditText?)?.text?.toString() ?: "").isEmpty())
             milestone("STEP6B_REVERSE_CLICK_HIGHLIGHT_SYNC_OK popup linked to h2 and empty")
             shot("09_reverse_click_pure_highlight_sync_sidebar")
@@ -627,7 +562,7 @@ class StylusE2EInstrumentedTest {
         var pvLoc = IntArray(2)
         val appContext = context
         // 7. 圆珠笔黑/红/蓝三色快选 + 停顿 500ms 自动画直线 + 橡皮擦除
-        setToolModeByButton(activity, "✒ 圆珠笔")
+        setToolModeByButton(activity, "圆珠笔")
         assertEquals("切换到圆珠笔模式", ToolMode.PEN.toString(), getToolMode(activity))
         val penDots = field<List<View>>(activity, "penColorDots")!!
         assertEquals("圆珠笔应有黑/红/蓝三色快选圆点", 3, penDots.size)
@@ -657,7 +592,7 @@ class StylusE2EInstrumentedTest {
         val drawRightX = pageLoc[0] + 225f * s0
 
         // 第1条黑色：故意画成先陡后缓的折线，在终点停顿 750ms 触发自动拉直！
-        onMain { penDots[0].performClick() }
+        onMain { (penDots[0].parent as View).performClick() }
         sleep(200)
         val zigzagBlack = listOf(
             drawLeftX to drawBaseY,
@@ -680,7 +615,7 @@ class StylusE2EInstrumentedTest {
         }
 
         // 第2条朱红、第3条靛蓝
-        onMain { penDots[1].performClick() }
+        onMain { (penDots[1].parent as View).performClick() }
         sleep(200)
         drawStylusPath((0..20).map { i ->
             val x = drawLeftX + (drawRightX - drawLeftX) * i / 20f
@@ -689,7 +624,7 @@ class StylusE2EInstrumentedTest {
         }, stepDelayMs = 22L)
         sleep(300)
 
-        onMain { penDots[2].performClick() }
+        onMain { (penDots[2].parent as View).performClick() }
         sleep(200)
         drawStylusPath((0..20).map { i ->
             val x = drawLeftX + (drawRightX - drawLeftX) * i / 20f
@@ -713,7 +648,7 @@ class StylusE2EInstrumentedTest {
 
         // 橡皮擦除：切橡皮并划掉部分笔迹
         val strokesBeforeErase = pv0.inkPadView.strokes.size
-        setToolModeByButton(activity, "⌫ 橡皮")
+        setToolModeByButton(activity, "橡皮擦")
         assertEquals("切到橡皮模式", ToolMode.ERASER.toString(), getToolMode(activity))
         onMain { pv0.getLocationOnScreen(pageLoc) }
         val erY = (pageLoc[1] + drawPtY * pv0.getScalePxPerPt()).coerceIn(260f, 900f)
@@ -726,7 +661,7 @@ class StylusE2EInstrumentedTest {
         milestone("STEP7C_ERASER before=$strokesBeforeErase after=$strokesAfterErase")
 
         // 8. 双击切换笔与橡皮（先恢复圆珠笔，再测 KeyEvent 718 和官方广播，验证无震动切换）
-        setToolModeByButton(activity, "✒ 圆珠笔")
+        setToolModeByButton(activity, "圆珠笔")
         assertEquals(ToolMode.PEN.toString(), getToolMode(activity))
         instrument.sendKeyDownUpSync(OppoPencilDoubleTap.KEYCODE_PENCIL_DOUBLE_CLICK)
         sleep(450)
@@ -739,35 +674,8 @@ class StylusE2EInstrumentedTest {
         assertEquals("再次双击应切回之前的圆珠笔工具", ToolMode.PEN.toString(), getToolMode(activity))
         milestone("STEP8B_KEY718_DOUBLE_BACK_OK mode=${getToolMode(activity)} (no haptic feedback)")
 
-        // 测试真实系统广播通道（AOSP 模拟器无系统预置权限，测试清单已临时定义为 dangerous 并 grant）
-        try {
-            instrument.uiAutomation.executeShellCommand(
-                "pm grant com.android.shell com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK"
-            ).close()
-            val pfd = instrument.uiAutomation.executeShellCommand(
-                "am broadcast -a ${OppoPencilDoubleTap.ACTION_DOUBLE_CLICK} --receiver-permission ${OppoPencilDoubleTap.PERMISSION_DOUBLE_CLICK}"
-            )
-            // 等待广播异步派发
-            sleep(900)
-            var broadcastMode = getToolMode(activity)
-            if (broadcastMode == "PEN") {
-                // 备用：App 自身持有该权限直接 sendBroadcast 走 AMS 队列
-                onMain {
-                    context.sendBroadcast(Intent(OppoPencilDoubleTap.ACTION_DOUBLE_CLICK).apply {
-                        setPackage(context.packageName)
-                    })
-                }
-                sleep(900)
-                broadcastMode = getToolMode(activity)
-            }
-            milestone("STEP8C_BROADCAST_DOUBLE_CLICK mode after broadcast=$broadcastMode")
-            // 切回圆珠笔以免后续测试受影响
-            if (getToolMode(activity) != "PEN") {
-                setToolModeByButton(activity, "✒ 圆珠笔")
-            }
-        } catch (t: Throwable) {
-            milestone("STEP8C_BROADCAST_NOTE exception=${t.message}")
-        }
+        // ColorOS delivers its own protected hardware broadcast on supported devices.
+        // Key 718 above exercises the switch without granting system permissions to the shell.
 
         // 9. 防误触实测：a) 笔书写冷却期内手指跟触被屏蔽 b) 书写中落下宽手掌撤回误触笔画
         val inkView = pv0.inkPadView
@@ -780,7 +688,6 @@ class StylusE2EInstrumentedTest {
         drawStylusPath(listOf(penStartX to penBaseY2, (penStartX + 120f) to penBaseY2), stepDelayMs = 20L)
         sleep(100)
         // 立即（冷却窗内）发手指 DOWN+MOVE+UP 到 PdfPageView
-        val rejectedPalmCallbacks = intArrayOf(0)
         onMain {
             val baseDt = SystemClock.uptimeMillis()
             val fingerDown = buildSingleEvent(baseDt, baseDt, MotionEvent.ACTION_DOWN, 0f, 0f, MotionEvent.TOOL_TYPE_FINGER, 28f)
@@ -809,86 +716,20 @@ class StylusE2EInstrumentedTest {
         }
         milestone("STEP9B_PALM_WIDTH_DETECTION_OK")
 
-        // 10. 翻译：本地离线词典划词翻译 -> 切换 API Mock 大模型翻译 -> 未配置 Key 友好提示
-        // 回到第1页上部翻译英文句
-        setToolModeByButton(activity, "🌐 划词翻译")
-        assertEquals(ToolMode.TRANSLATE.toString(), getToolMode(activity))
-        onMain {
-            val sv = field<ScrollView>(activity, "pdfScrollView")!!
-            pv0.getLocationOnScreen(pvLoc)
-            sv.scrollBy(0, (pvLoc[1] - 200f).toInt())
-        }
-        sleep(600)
-        val trModel = getPageTextModel(pv0)
-        val usedRows = db.getIndexes(pv0.docHash).filter { it.pageIndex == 0 }.map { it.charStart }.toSet()
-        val trLine = pickLine(trModel, 200f, 560f)
+        // 10. 从淡灰选区点翻译，检查原文和持久化记录。无需下载模型。
+        setToolModeByButton(activity, "荧光笔")
+        val before = db.getIndexes(pv0.docHash).map { it.indexId }
+        val trLine = pickLine(getPageTextModel(pv0), 350f, 680f)
         val tc = scrollLineIntoViewAndLocate(pv0, trLine)
-        drawStylusPath(straightPath(tc[0], tc[1], tc[2], tc[3], steps = 12), stepDelayMs = 24L)
-        // 等本地翻译浮窗出现（浮窗标题或引擎标签含“本地”）
-        var localPopupFound = false
-        for (i in 0 until 25) {
-            if (findTextViewEverywhere("本地", exact = false) != null && findTranslateTextViewWithAnyOf(listOf("译文", "本地离线", "参考")) != null) {
-                localPopupFound = true
-                break
-            }
-            // 备用判定：屏幕上出现了 TranslatePopup 关闭按钮和原文文本
-            sleep(250)
-        }
-        // 直接用更宽松的检测：TranslatePopup 是 PopupWindow，包含原文 quotedText 子串的根 View 即存在
-        val localRoot = findTranslatePopupRoot(trLine.text.take(16))
-        milestone("STEP10A_LOCAL_TRANSLATE_POPUP visible=${localRoot != null} line='${trLine.text.take(30)}'")
-        assertNotNull("划词后应弹出本地离线翻译浮窗", localRoot)
-        shot("11_translate_local_offline_result")
-        dismissAnyTranslatePopup(activity)
-
-        // 切换 API 通道 + 设置 Mock BaseUrl 走真实 HTTP 请求
-        onMain {
-            ApiSettings.setBaseUrl(context, "http://10.0.2.2:18923/v1")
-            ApiSettings.setApiKey(context, "sk-mock-qa-key-2026")
-            ApiSettings.setMode(context, TranslateMode.API)
-        }
-        val trLine2 = pickLine(trModel, trLine.centerYPt + 28f, 640f, setOf(trLine.rowIndex))
-        val tc2 = scrollLineIntoViewAndLocate(pv0, trLine2)
-        drawStylusPath(straightPath(tc2[0], tc2[1], tc2[2], tc2[3], steps = 12), stepDelayMs = 24L)
-        var apiSuccessRoot: View? = null
-        for (i in 0 until 40) {
-            val rt = findTranslatePopupRoot(trLine2.text.take(14))
-            if (rt != null) {
-                val txtAll = collectTexts(rt)
-                if (txtAll.any { it.contains("大模型API译文") }) {
-                    apiSuccessRoot = rt
-                    break
-                }
-            }
-            sleep(300)
-        }
-        assertNotNull("API Mock 翻译应返回大模型译文并显示在浮窗中", apiSuccessRoot)
-        milestone("STEP10B_API_MOCK_TRANSLATE_OK response rendered in TranslatePopup")
-        shot("12_translate_api_mock_llm_result")
-        dismissAnyTranslatePopup(activity)
-
-        // 清空 API Key 测友好报错
-        onMain {
-            ApiSettings.setApiKey(context, "")
-            ApiSettings.setMode(context, TranslateMode.API)
-        }
-        val trLine3 = pickLine(trModel, trLine2.centerYPt + 25f, 700f, setOf(trLine.rowIndex, trLine2.rowIndex))
-        val tc3 = scrollLineIntoViewAndLocate(pv0, trLine3)
-        drawStylusPath(straightPath(tc3[0], tc3[1], tc3[2], tc3[3], steps = 10), stepDelayMs = 22L)
-        var errorShown = false
-        for (i in 0 until 25) {
-            val rt = findTranslatePopupRoot(trLine3.text.take(14))
-            if (rt != null && collectTexts(rt).any { it.contains("API Key") || it.contains("填写") || it.contains("设置") }) {
-                errorShown = true
-                break
-            }
-            sleep(250)
-        }
-        milestone("STEP10C_API_MISSING_KEY_FRIENDLY_ERROR shown=$errorShown")
-        assertTrue("未配置 API Key 时应显示友好中文引导提示而不是崩溃", errorShown)
-        shot("13_translate_api_missing_key_hint")
-        dismissAnyTranslatePopup(activity)
-        onMain { ApiSettings.setMode(context, TranslateMode.LOCAL) }
+        drawStylusPath(straightPath(tc[0], tc[1], tc[2], tc[3]))
+        instrument.waitForIdleSync()
+        assertTrue(clickPopupText(requireNotNull(palette()), "翻译"))
+        sleep(700)
+        assertTrue(field<String>(activity, "activeTranslateText")?.isNotBlank() == true)
+        assertNull(palette())
+        assertEquals(before, db.getIndexes(pv0.docHash).map { it.indexId })
+        shot("11_translate_without_highlight")
+        onMain { field<android.app.AlertDialog>(activity, "localModelDialog")?.dismiss() }
 
         // 11. 导入另一份独立 PDF 并写入批注（供后续宿主机 force-stop 冷启动持久化验收）
         val externalPdf = File(appContext.filesDir, "imported_pdfs/qa_external_paper_seed.pdf")
@@ -898,12 +739,7 @@ class StylusE2EInstrumentedTest {
             appContext, "${appContext.packageName}.fileprovider", externalPdf
         )
         val method = activity.javaClass.getDeclaredMethod("importPdfFromUri", android.net.Uri::class.java).apply { isAccessible = true }
-        // file_paths.xml 检查：若无法通过 provider 映射，则用测试自己的 FileProvider（测试包带 <files-path path="."/>) —— 直接用 FileProvider.getUriForFile 并 try
-        try {
-            method.invoke(activity, externalUri)
-        } catch (t: Throwable) {
-            throw RuntimeException("importPdfFromUri invoke failed: ${t.message}", t)
-        }
+        onMain { method.invoke(activity, externalUri) }
         sleep(6000)
         milestone("STEP11_IMPORTED_SECOND_PDF currentDoc=${field<Any>(activity, "currentDocInfo")?.let { field<Any>(it, "title") }}")
         val pvNew = getPageView(activity, 0)
@@ -913,12 +749,12 @@ class StylusE2EInstrumentedTest {
         drawStylusPath(straightPath(cn[0], cn[1], cn[2], cn[3], steps = 12), stepDelayMs = 24L)
         var cbNew: View? = null
         for (i in 0 until 20) {
-            cbNew = findPopupRoot("选择荧光色")
+            cbNew = palette()
             if (cbNew != null) break
             sleep(200)
         }
         assertNotNull("新导入 PDF 上划荧光同样弹选色条", cbNew)
-        clickColorDotByDesc(cbNew!!, "天空蓝")
+        clickByDescription(cbNew!!, "天空蓝")
         sleep(600)
         // 写入一条笔记方便杀进程后验证批注内容恢复
         val hlNew = pvNew.getHighlightsOnPage().first()
@@ -927,7 +763,7 @@ class StylusE2EInstrumentedTest {
         tapAt(pvLoc[0] + hrN.centerX(), pvLoc[1] + hrN.centerY(), stylus = true)
         var nrNew: View? = null
         for (i in 0 until 15) {
-            nrNew = findPopupRoot("完成并保存")
+            nrNew = editor()
             if (nrNew != null) break
             sleep(200)
         }
@@ -974,69 +810,8 @@ class StylusE2EInstrumentedTest {
     }
 
     private fun dismissAnyNotePopup(activity: MainActivity) {
-        onMain {
-            val popup = field<Any>(activity, "activeNotePopup")
-            if (popup != null) {
-                val m = popup.javaClass.getMethod("dismiss")
-                m.invoke(popup)
-            }
-            val f = activity.javaClass.getDeclaredField("activeNotePopup")
-            f.isAccessible = true
-            f.set(activity, null)
-        }
+        onMain { field<com.guzifeng.oppowrite.ui.popup.NoteEditor>(activity, "activeNoteEditor")?.dismiss() }
         sleep(350)
-    }
-
-    private fun dismissAnyTranslatePopup(activity: MainActivity) {
-        onMain {
-            val popup = field<Any>(activity, "activeTranslatePopup")
-            if (popup != null) {
-                val m = popup.javaClass.getMethod("dismiss")
-                m.invoke(popup)
-            }
-            val f = activity.javaClass.getDeclaredField("activeTranslatePopup")
-            f.isAccessible = true
-            f.set(activity, null)
-        }
-        sleep(350)
-    }
-
-    private fun collectTexts(root: View): List<String> {
-        val list = ArrayList<View>()
-        onMain { collectViews(root, list) }
-        return list.filterIsInstance<TextView>().map { it.text?.toString() ?: "" }
-    }
-
-    private fun findTranslatePopupRoot(quotedSnippet: String): View? {
-        var found: View? = null
-        onMain {
-            for (rv in allRootViews()) {
-                if (rv.visibility != View.VISIBLE) continue
-                val list = ArrayList<View>()
-                collectViews(rv, list)
-                val texts = list.filterIsInstance<TextView>().map { it.text?.toString() ?: "" }
-                // TranslatePopup 包含原文片段，并且不是 NotePopup（无“完成并保存”）也不是选色条
-                val hasSnippet = texts.any { it.contains(quotedSnippet.take(10)) }
-                val hasSave = texts.any { it == "完成并保存" }
-                val hasColorBar = texts.any { it == "选择荧光色" }
-                if (hasSnippet && !hasSave && !hasColorBar) {
-                    // 排除主 Activity 的 decorView（主 Activity 根 View 是 FrameLayout 且高度铺满屏幕）
-                    val isFullScreen = rv.height >= context.resources.displayMetrics.heightPixels * 0.9f
-                    if (!isFullScreen) {
-                        found = rv
-                        break
-                    }
-                }
-            }
-        }
-        return found
-    }
-
-    private fun findTranslateTextViewWithAnyOf(words: List<String>): TextView? {
-        for (w in words) {
-            findTextViewEverywhere(w, exact = false)?.let { return it }
-        }
-        return null
     }
 
     private fun clickIndexCardByQuotedPrefix(activity: MainActivity, quotedPrefix: String): Boolean {

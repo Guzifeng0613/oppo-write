@@ -42,9 +42,9 @@ class PdfPageView @JvmOverloads constructor(
 ) : FrameLayout(context, attrs) {
 
     interface Callbacks {
-        /** 荧光划词松手并识别到文字块：尚未入库，由宿主分配 seqNo、入库并弹出选色条。 */
+        /** 荧光划词松手并识别到文字块：保留灰色选区，用户选色后才分配序号并入库。 */
         fun onHighlightDraftCreated(draft: InkIndex, anchorScreenRect: Rect)
-        /** 点击了已有荧光高亮或其右侧的小笔图标：打开批注小浮窗并同步侧栏。 */
+        /** 点击了已有荧光高亮或其右侧的小笔图标：打开笔记编辑区并同步侧栏。 */
         fun onHighlightClicked(item: InkIndex, anchorInPageView: RectF)
         /** 翻译模式下划过文字松手：触发本地/API 翻译。 */
         fun onTranslateRequested(pageView: PdfPageView, text: String, anchorInPageView: RectF)
@@ -276,7 +276,7 @@ class PdfPageView @JvmOverloads constructor(
         overlayView.invalidate()
     }
 
-    /** 计算指定高亮在本页 View 坐标系（px）中的外包矩形，用于定位 NotePopup。 */
+    /** 计算指定高亮在本页 View 坐标系（px）中的外包矩形，用于定位批注。 */
     fun getHighlightRectInView(indexId: String): RectF? {
         val item = highlights.firstOrNull { it.indexId == indexId } ?: return null
         if (item.quads.isEmpty()) return null
@@ -368,7 +368,7 @@ class PdfPageView @JvmOverloads constructor(
                 val stylusLike = com.guzifeng.oppowrite.stylus.TouchRoutingPolicy.canTriggerHighlightOrTranslate(tt)
                 fingerTouchOnly = !stylusLike
                 if (fingerTouchOnly) {
-                    // 纯手指：滑动用于浏览论文（不触发荧光划词），轻点已有高亮仍可打开笔记浮窗
+                    // 纯手指：滑动用于浏览论文（不触发荧光划词），轻点已有高亮仍可打开笔记编辑区
                     scrollHandoff = true
                     parent?.requestDisallowInterceptTouchEvent(false)
                     return true
@@ -437,6 +437,9 @@ class PdfPageView @JvmOverloads constructor(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val wasTracking = tracking
                 val wasScroll = scrollHandoff
+                if (event.actionMasked == MotionEvent.ACTION_UP && wasTracking && !wasScroll) {
+                    trackPointsPx.add(PointF(event.x, event.y))
+                }
                 val finalPoints = trackPointsPx.map { PointF(it.x, it.y) }
                 val clickCandidate = pendingClickIndex
                 tracking = false
@@ -444,7 +447,7 @@ class PdfPageView @JvmOverloads constructor(
                 previewRectsPx.clear()
                 overlayView.setPreviewRects(emptyList())
                 val totalDist = hypot(event.x - downX, event.y - downY)
-                // 轻点已有高亮（手写笔或手指）都直接打开笔记浮窗
+                // 轻点已有高亮（手写笔或手指）都直接打开笔记编辑区
                 if (clickCandidate != null && totalDist < 12f * density && event.actionMasked != MotionEvent.ACTION_CANCEL) {
                     val r = getHighlightRectInView(clickCandidate.indexId)
                         ?: RectF(downX, downY, downX + 40f, downY + 24f)
@@ -569,7 +572,7 @@ class PdfPageView @JvmOverloads constructor(
             return
         }
 
-        // 构造默认黄色荧光草稿：不填任何笔记字段（hasAnyNote() 初始必为 false，因此只显示荧光不显示小笔图标）
+        // 选区只记录文字和几何位置，落色由用户决定。
         val model = pageText ?: return
         val prefix = model.text.take(block.fromIndex.coerceIn(0, model.text.length)).takeLast(24)
         val suffix = model.text.drop(block.toIndexExclusive.coerceIn(0, model.text.length)).take(24)
@@ -577,7 +580,7 @@ class PdfPageView @JvmOverloads constructor(
             docHash = docHash,
             seqNo = 0, // 由宿主分配正式序号
             pageIndex = pageIndex,
-            color = 0xFFFFD54F.toInt(),
+            color = Color.TRANSPARENT,
             quads = block.rectsPt,
             charStart = block.fromIndex,
             charEnd = block.toIndexExclusive,
@@ -586,10 +589,6 @@ class PdfPageView @JvmOverloads constructor(
             prefix = prefix,
             suffix = suffix
         )
-        // 立即在本地显示默认黄色荧光（宿主入库后会再同步列表）
-        val withNew = highlights + draft
-        setHighlights(withNew)
-
         val anchorPx = unionRectPx(block.rectsPt)
         val loc = IntArray(2)
         getLocationOnScreen(loc)
@@ -600,6 +599,12 @@ class PdfPageView @JvmOverloads constructor(
             (loc[1] + anchorPx.bottom).toInt()
         )
         callbacks?.onHighlightDraftCreated(draft, screenRect)
+    }
+
+    /** The selection stays grey until a colour is picked or the palette is dismissed. */
+    fun previewSelection(quads: List<RectF>) {
+        val s = currentScalePxPerPt
+        overlayView.setPreviewRects(quads.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
     }
 
     private fun hitTestHighlightOrBadge(xPx: Float, yPx: Float): InkIndex? {
@@ -654,14 +659,12 @@ class PdfPageView @JvmOverloads constructor(
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.rgb(176, 190, 197) // 淡淡的灰色预览 #B0BEC5
-            alpha = 105
+            color = Color.argb(68, 166, 173, 183)
         }
         private val previewStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = Color.rgb(120, 144, 156)
+            color = Color.argb(58, 142, 149, 158)
             strokeWidth = 1f
-            alpha = 110
         }
         // 极淡半透明的小笔角标画笔（无白底圆饼、无阴影、无外环，alpha 仅 76，像 Zotero 角标一样不抢正文）
         private val subtlePenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -702,7 +705,7 @@ class PdfPageView @JvmOverloads constructor(
                 }
             }
 
-            // 2. 划过过程中的淡灰色预览块（提示正在标记，松手后才变默认黄）
+            // 2. 划过过程中的淡灰色预览块（提示正在标记，等待选色或翻译）
             for (raw in previewList) {
                 val r = withThickness(raw)
                 if (r.width() > 0.5f) {

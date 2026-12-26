@@ -5,11 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 集中管理后台线程池，确保重活绝不占用主线程：
@@ -25,6 +22,8 @@ object WorkThreads {
     val compute: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(2)
     /** 页面位图渲染专用后台调度器（PdfEngine 内部自带串行锁，限制并发避免占满 CPU） */
     val render: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(2)
+    /** Ordered SQLite mutations, including the final writes after an Activity is destroyed. */
+    val storage: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
     val main: CoroutineDispatcher = Dispatchers.Main.immediate
 
     /**
@@ -58,44 +57,35 @@ object WorkThreads {
         fun clear() = pendingPage.clear()
     }
 
-    /**
-     * 基于协程的手写笔画异步去抖保存队列。
-     * 页面高频笔画回调只更新内存快照并重启该页的延时 Job，真正 JSON + SQLite 写入在 [io] 线程执行。
-     */
+    /** All queue operations and the synchronous SQLite writer run on the same serial dispatcher. */
     class InkSaveQueue<T>(
         private val debounceMs: Long = 500L,
-        private val writer: suspend (pageIndex: Int, payload: T) -> Unit
+        private val writer: (pageIndex: Int, payload: T) -> Unit
     ) {
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-        private val latestPayload = ConcurrentHashMap<Int, T>()
-        private val jobs = ConcurrentHashMap<Int, Job>()
+        private val scope = CoroutineScope(SupervisorJob() + storage)
+        private val pending = mutableMapOf<Int, T>()
+        private val timers = mutableMapOf<Int, Job>()
 
         fun submit(pageIndex: Int, payload: T) {
-            latestPayload[pageIndex] = payload
-            jobs[pageIndex]?.cancel()
-            jobs[pageIndex] = scope.launch {
-                delay(debounceMs)
-                val data = latestPayload.remove(pageIndex)
-                jobs.remove(pageIndex)
-                if (data != null) runCatching { writer(pageIndex, data) }
+            scope.launch {
+                pending[pageIndex] = payload
+                timers.remove(pageIndex)?.cancel()
+                timers[pageIndex] = scope.launch {
+                    delay(debounceMs)
+                    timers.remove(pageIndex)
+                    pending.remove(pageIndex)?.let { writer(pageIndex, it) }
+                }
             }
         }
 
-        /** 切页/删除文档/退出前立即同步刷完所有待写数据，保证绝不丢笔画。 */
-        suspend fun flushAll() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            val snapshot = latestPayload.toMap()
-            latestPayload.clear()
-            for ((page, data) in snapshot) {
-                runCatching { withContext(kotlinx.coroutines.Dispatchers.IO) { writer(page, data) } }
-            }
+        /** Queue the flush before a subsequent open or delete. Not cancelled with the UI. */
+        fun flushAllNowAsync(): Job = scope.launch {
+            timers.values.forEach { it.cancel() }
+            timers.clear()
+            pending.forEach { (page, data) -> writer(page, data) }
+            pending.clear()
         }
 
-        fun clearPending() {
-            jobs.values.forEach { it.cancel() }
-            jobs.clear()
-            latestPayload.clear()
-        }
+        suspend fun flushAll() = flushAllNowAsync().join()
     }
 }

@@ -18,6 +18,8 @@ import com.guzifeng.oppowrite.pdf.Chapter
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
 import com.guzifeng.oppowrite.pdf.readOutline
+import com.guzifeng.oppowrite.pdf.inferChapters
+import com.guzifeng.oppowrite.data.PageTextModel
 import com.guzifeng.oppowrite.util.WorkThreads
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -35,11 +37,14 @@ internal class ReaderNavigation(
     private var offset = 0f
     private var chapters = emptyList<Chapter>()
     private var selected = 0
+    private var hasBookmarks: Boolean? = null
+    private var manuallySelected = false
+    private val detected = sortedMapOf<Int, List<Chapter>>()
     private var loading: Job? = null
     private val thumbnails = object : LruCache<Int, Bitmap>(6 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
     }
-    private val tabs = Segments(context, listOf("目录", "页面")) { refreshList() }
+    private val tabs = Segments(context, listOf("目录", "页面")) { manuallySelected = true; refreshList() }
     private val pages get() = tabs.selected == 1
     private val adapter = object : BaseAdapter() {
         override fun getCount() = if (pages) document?.pageCount ?: 0 else chapters.size
@@ -83,6 +88,9 @@ internal class ReaderNavigation(
         document = doc
         thumbnails.evictAll()
         chapters = emptyList()
+        detected.clear()
+        hasBookmarks = null
+        manuallySelected = false
         page = current
         offset = 0f
         tabs.select(0)
@@ -92,12 +100,29 @@ internal class ReaderNavigation(
         loading = scope.launch {
             val outline = withContext(WorkThreads.io) { runCatching { doc.readOutline() }.getOrDefault(emptyList()) }
             if (document !== doc) return@launch
-            chapters = outline
+            hasBookmarks = outline.isNotEmpty()
+            chapters = outline.ifEmpty { detected.values.flatten() }
             val toc = tabs.getChildAt(0)
-            toc.isEnabled = outline.isNotEmpty()
+            toc.isEnabled = chapters.isNotEmpty()
             toc.alpha = if (toc.isEnabled) 1f else .45f
-            if (outline.isEmpty()) tabs.select(1)
+            if (chapters.isEmpty()) tabs.select(1)
             refreshList()
+        }
+    }
+
+    fun indexText(page: Int, model: PageTextModel) {
+        val doc = document ?: return
+        if (hasBookmarks == true || detected.containsKey(page)) return
+        scope.launch {
+            val lines = withContext(WorkThreads.compute) { inferChapters(page, model) }
+            if (document !== doc || hasBookmarks == true || lines.isEmpty()) return@launch
+            detected[page] = lines
+            if (hasBookmarks == false) {
+                chapters = detected.values.flatten()
+                tabs.getChildAt(0).apply { isEnabled = true; alpha = 1f }
+                if (!manuallySelected) tabs.select(0)
+                refreshList()
+            }
         }
     }
 

@@ -19,16 +19,10 @@ import com.guzifeng.oppowrite.data.PageTextModel
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
-import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
-import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
-import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
-import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotation
-import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -148,33 +142,31 @@ object PdfEngine {
         }
     }
 
-    fun open(context: Context, uri: Uri): PdfDoc {
-        init(context)
-        val ctx = context.applicationContext
-        val scheme = uri.scheme
-        val sourceFile = if (scheme == null || scheme == "file") {
-            uri.path?.let { File(it) } ?: throw IllegalArgumentException("无法解析文件路径")
-        } else null
-
-        val targetFile = if (sourceFile != null && sourceFile.exists() && sourceFile.canRead() && sourceFile.parentFile?.let { ctx.filesDir.absolutePath.startsWith(it.absolutePath) } == true) {
-            sourceFile
-        } else {
-            val displayName = queryDisplayName(ctx, uri)?.let { sanitizeFileName(it) } ?: "imported_${System.currentTimeMillis()}.pdf"
-            val niceName = if (displayName.lowercase().endsWith(".pdf")) displayName else "$displayName.pdf"
-            val dir = File(ctx.filesDir, "imported_pdfs").apply { mkdirs() }
-            val out = File(dir, "${System.currentTimeMillis()}_$niceName")
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(out).use { fos -> input.copyTo(fos, bufferSize = 64 * 1024) }
-            } ?: throw IllegalArgumentException("无法读取所选 PDF 内容（可能无读取权限）")
-            if (out.length() == 0L) {
-                out.delete()
-                throw IllegalArgumentException("导入的文件为空")
-            }
-            out
+    /** Copy SAF content to a unique owned file. Never overwrite or remove the source URI. */
+    internal fun copyImport(context: Context, uri: Uri): Pair<File, String> {
+        val name = queryDisplayName(context, uri)?.let(::sanitizeFileName) ?: "导入的文献.pdf"
+        val dir = File(context.filesDir, "imported_pdfs").apply { mkdirs() }
+        val file = File.createTempFile("paper-", ".pdf", dir)
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("无法读取所选 PDF 内容")
+            input.use { stream -> file.outputStream().use { stream.copyTo(it, 64 * 1024) } }
+            require(file.length() > 0) { "导入的文件为空" }
+            return file to name.substringBeforeLast('.').ifBlank { "导入的文献" }
+        } catch (t: Throwable) {
+            file.delete()
+            throw t
         }
-        return open(targetFile)
     }
 
+    fun open(context: Context, uri: Uri): PdfDoc {
+        init(context)
+        val (file, _) = copyImport(context.applicationContext, uri)
+        return try { open(file) } catch (t: Throwable) {
+            file.delete()
+            throw t
+        }
+    }
 
     internal fun ensurePdfBoxReady() {
         val ctx = ensureContextReady()
@@ -567,78 +559,8 @@ object PdfEngine {
         outFile.parentFile?.mkdirs()
         ensurePdfBoxReady()
 
-        val sortedByPage = indexes.groupBy { it.pageIndex }
         PDDocument.load(File(doc.path)).use { pdf ->
-            for ((pageIdx, list) in sortedByPage) {
-                if (pageIdx !in 0 until pdf.numberOfPages) continue
-                val page = pdf.getPage(pageIdx)
-                val pageH = page.mediaBox.height
-                val existing = ArrayList<PDAnnotation>(try { page.annotations } catch (_: Exception) { emptyList() })
-
-                for (item in list) {
-                    if (item.quads.isEmpty()) continue
-                    val annot = PDAnnotationTextMarkup(PDAnnotationTextMarkup.SUB_TYPE_HIGHLIGHT)
-                    annot.setPage(page)
-
-                    val qFloats = FloatArray(item.quads.size * 8)
-                    var k = 0
-                    var minL = Float.MAX_VALUE
-                    var maxR = -Float.MAX_VALUE
-                    var minTop = Float.MAX_VALUE
-                    var maxBottom = -Float.MAX_VALUE
-                    for (q in item.quads) {
-                        // PDF 原生坐标为左下原点：yPdf = pageHeightPt - yTopOrigin
-                        val yTopPdf = pageH - q.top
-                        val yBottomPdf = pageH - q.bottom
-                        // 顺序：左上、右上、左下、右下（PDF 规范 quad points 逆时针/阅读顺序四点）
-                        qFloats[k++] = q.left
-                        qFloats[k++] = yTopPdf
-                        qFloats[k++] = q.right
-                        qFloats[k++] = yTopPdf
-                        qFloats[k++] = q.left
-                        qFloats[k++] = yBottomPdf
-                        qFloats[k++] = q.right
-                        qFloats[k++] = yBottomPdf
-
-                        minL = minOf(minL, q.left)
-                        maxR = maxOf(maxR, q.right)
-                        minTop = minOf(minTop, q.top)
-                        maxBottom = maxOf(maxBottom, q.bottom)
-                    }
-                    annot.quadPoints = qFloats
-                    annot.setRectangle(PDRectangle(minL, pageH - maxBottom, (maxR - minL).coerceAtLeast(1f), (maxBottom - minTop).coerceAtLeast(1f)))
-
-                    val r = ((item.color shr 16) and 0xFF) / 255f
-                    val g = ((item.color shr 8) and 0xFF) / 255f
-                    val b = (item.color and 0xFF) / 255f
-                    try {
-                        annot.color = PDColor(floatArrayOf(r, g, b), PDDeviceRGB.INSTANCE)
-                    } catch (_: Exception) {}
-
-                    val noteContent = buildString {
-                        append("[InkIndex #${item.seqNo}] ")
-                        if (item.hasAnyNote()) {
-                            when (item.lastFormat) {
-                                com.guzifeng.oppowrite.data.NoteFormat.TEXT -> append(item.noteText.ifBlank { item.notePreview() })
-                                com.guzifeng.oppowrite.data.NoteFormat.MARKDOWN -> append(item.noteMarkdown.ifBlank { item.noteText })
-                                com.guzifeng.oppowrite.data.NoteFormat.RICH -> append(item.noteRichHtml.replace(Regex("<[^>]+>"), "").ifBlank { item.noteText })
-                                else -> append(item.notePreview())
-                            }
-                        } else {
-                            append("（纯荧光标记）")
-                        }
-                    }.take(1800)
-                    annot.setContents(noteContent)
-                    annot.setTitlePopup("InkIndex #${item.seqNo}")
-                    try {
-                        // 构造标准外观流（如 PDFium 渲染导出预览时可显示高亮框；部分阅读器忽略外观流自行画高亮）
-                        annot.constructAppearances(pdf)
-                    } catch (_: Throwable) {}
-
-                    existing.add(annot)
-                }
-                page.annotations = existing
-            }
+            pdf.appendAnnotations(indexes, pageInks)
             pdf.save(outFile)
         }
     }

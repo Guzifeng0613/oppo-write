@@ -5,9 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -22,14 +19,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.ViewTreeObserver
-import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupWindow
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -37,9 +32,7 @@ import com.guzifeng.oppowrite.R
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.NoteFormat
 import com.guzifeng.oppowrite.ui.Glass
-import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.caption
-import com.guzifeng.oppowrite.ui.frost
 import com.guzifeng.oppowrite.ui.icon
 import com.guzifeng.oppowrite.ui.surface
 import com.guzifeng.oppowrite.util.WorkThreads
@@ -51,10 +44,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 批注小浮窗：文本/富文本/Markdown/图片/手写五种格式独立存储，互不覆盖。 */
-class NotePopup(
+/** Shared by the docked notes panel and its portrait drawer. */
+internal class NoteEditor(
     private val context: Context,
-    private val hostView: View,
+    private val host: FrameLayout,
     private val callbacks: Callbacks
 ) {
     interface Callbacks {
@@ -65,25 +58,14 @@ class NotePopup(
     }
 
     /** 由主控对接相册选图：调用方启动 picker，结果回传 [handlePickedImage]。 */
-    var onRequestPickImage: ((NotePopup) -> Unit)? = null
+    var onRequestPickImage: ((NoteEditor) -> Unit)? = null
 
-    private var popup: PopupWindow? = null
     private var hadNoteOnOpen = false
     private var current: InkIndex? = null
-    private var anchorInHost: RectF? = null
-    private var currentTab: NoteFormat = NoteFormat.TEXT
+    private var currentTab: NoteFormat = NoteFormat.RICH
     private val imagePaths = mutableListOf<String>()
     private val stateMachine = NotePopupStateMachine()
     private var popupScope: CoroutineScope? = null
-
-    private var observedWindow: View? = null
-    private var lastArea = Rect()
-    private val windowChanged = ViewTreeObserver.OnGlobalLayoutListener {
-        val window = observedWindow
-        if (window != null && window.popupArea() != lastArea) reposition()
-    }
-    private var lastX = 0
-    private var lastY = 0
 
     // 各 Tab 视图引用
     private var textEdit: EditText? = null
@@ -103,8 +85,7 @@ class NotePopup(
     private fun buildRoot(): LinearLayout {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            frost(24, overlay = true)
-            setPadding(dp(16f), dp(4f), dp(16f), dp(16f))
+            setPadding(0, dp(4f), 0, dp(8f))
         }
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -113,10 +94,11 @@ class NotePopup(
             addView(buildTabBar())
         }
         contentBox = FrameLayout(context).apply { setPadding(0, dp(12f), 0, 0) }
-        body.addView(contentBox, MATCH_PARENT, WRAP_CONTENT)
+        body.addView(contentBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         // The action stays pinned when a keyboard, short split or long note reduces usable space.
         val scroller = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            isFillViewport = true
             addView(body, MATCH_PARENT, WRAP_CONTENT)
         }
         root.addView(scroller, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
@@ -155,43 +137,12 @@ class NotePopup(
         bar.addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(9f) })
         for (action in listOf(translateBtn, deleteBtn, closeBtn)) bar.addView(action, dp(48f), dp(48f))
 
-        // 拖动标题栏移动浮窗
-        bar.setOnTouchListener(object : View.OnTouchListener {
-            private var startRawX = 0f
-            private var startRawY = 0f
-            private var startX = 0
-            private var startY = 0
-            override fun onTouch(v: View, event: MotionEvent): Boolean {
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.parent.requestDisallowInterceptTouchEvent(true)
-                        startRawX = event.rawX
-                        startRawY = event.rawY
-                        startX = lastX
-                        startY = lastY
-                        return true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = (event.rawX - startRawX).toInt()
-                        val dy = (event.rawY - startRawY).toInt()
-                        val pw = popup ?: return false
-                        val nx = lastArea.fitX(startX + dx, pw.width)
-                        val ny = lastArea.fitY(startY + dy, pw.height)
-                        pw.update(nx, ny, -1, -1)
-                        lastX = nx
-                        lastY = ny
-                        return true
-                    }
-                }
-                return false
-            }
-        })
         return bar
     }
 
     private fun titleText(): String {
         val idx = current ?: return ""
-        return "笔记 #${idx.seqNo}  ·  第 ${idx.pageIndex + 1} 页"
+        return "#${idx.seqNo}"
     }
 
     private fun buildQuoteBar(): LinearLayout {
@@ -224,7 +175,7 @@ class NotePopup(
             background = context.surface(0x122e4f7a, 14)
             setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
         }
-        NoteFormat.entries.forEach { format ->
+        listOf(NoteFormat.RICH, NoteFormat.INK).forEach { format ->
             val btn = context.caption(format.label, 13f).apply {
                 gravity = Gravity.CENTER
                 setSingleLine()
@@ -234,6 +185,16 @@ class NotePopup(
             tabButtons[format] = btn
             row.addView(btn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(42f), 1f))
         }
+        val extra = context.icon(R.drawable.ic_ellipsis, "图片与其他格式") {}
+        extra.setOnClickListener { anchor ->
+            PopupMenu(context, anchor).apply {
+                listOf(NoteFormat.IMAGE, NoteFormat.TEXT, NoteFormat.MARKDOWN).forEach { format ->
+                    menu.add(0, format.ordinal + 1, 0, format.label).setOnMenuItemClickListener { switchTab(format); true }
+                }
+                show()
+            }
+        }
+        row.addView(extra, dp(44f), dp(42f))
         scroll.addView(row)
         return scroll
     }
@@ -275,7 +236,7 @@ class NotePopup(
             setTextColor(Glass.ink)
             setHintTextColor(Glass.muted)
             setLineSpacing(dp(3f).toFloat(), 1f)
-            minLines = 5
+            minLines = 6
             gravity = Gravity.TOP or Gravity.START
             background = context.surface(Color.WHITE, 14, Glass.line)
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
@@ -306,7 +267,7 @@ class NotePopup(
             isHorizontalScrollBarEnabled = false
             addView(toolbar)
         })
-        col.addView(richEdit!!)
+        col.addView(richEdit!!, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         return col
     }
 
@@ -414,7 +375,7 @@ class NotePopup(
             minimumHeight = dp(48f)
             setTextColor(Glass.blue)
             background = context.surface(Color.WHITE, 14, Glass.line)
-            setOnClickListener { onRequestPickImage?.invoke(this@NotePopup) }
+            setOnClickListener { onRequestPickImage?.invoke(this@NoteEditor) }
         }
         val scroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -514,7 +475,8 @@ class NotePopup(
             isHorizontalScrollBarEnabled = false
             addView(toolbar)
         })
-        col.addView(inkCanvas!!)
+        inkCanvas!!.minimumHeight = dp(190f)
+        col.addView(inkCanvas!!, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         return col
     }
     //endregion
@@ -525,7 +487,7 @@ class NotePopup(
         when (currentTab) {
             NoteFormat.TEXT -> textEdit?.let { idx.noteText = it.text.toString() }
             NoteFormat.RICH -> richEdit?.let {
-                idx.noteRichHtml = Html.toHtml(it.text, Html.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
+                idx.noteRichHtml = if (it.text.isBlank()) "" else Html.toHtml(it.text, Html.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
             }
             NoteFormat.MARKDOWN -> mdEdit?.let { idx.noteMarkdown = it.text.toString() }
             NoteFormat.IMAGE -> {
@@ -572,7 +534,6 @@ class NotePopup(
         loadTab(format)
         showTabView()
         refreshTabButtons()
-        positionPopup()
     }
 
     private fun showTabView() {
@@ -580,141 +541,37 @@ class NotePopup(
         val v = tabView(currentTab)
         if (v.parent === box) {
             box.removeAllViews()
-            box.addView(v)
+            box.addView(v, MATCH_PARENT, MATCH_PARENT)
             return
         }
         // 关键防御：先把 v 从其原父容器移除，杜绝 "The specified child already has a parent" 闪退
         (v.parent as? ViewGroup)?.removeView(v)
         box.removeAllViews()
-        box.addView(v)
+        box.addView(v, MATCH_PARENT, MATCH_PARENT)
     }
     //endregion
 
-    //region 弹出定位
-    private fun ensurePopup(anchor: RectF) {
-        anchorInHost = RectF(anchor)
-        val parent = hostView.popupParent()
-        val root = buildRoot()
-        val pw = PopupWindow(root, WRAP_CONTENT, WRAP_CONTENT, true).apply {
-            isOutsideTouchable = true
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            elevation = dp(14f).toFloat()
-            inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-        }
-        pw.setOnDismissListener {
-            if (popup === pw) {
-                popup = null
-                applyDecision(stateMachine.onWindowDismissed())
-            }
-        }
-        popup = pw
-        loadTab(currentTab)
-        showTabView()
-        refreshTabButtons()
-        observedWindow = parent
-        parent.viewTreeObserver.addOnGlobalLayoutListener(windowChanged)
-        positionPopup()
-    }
-
-    private fun stopObservingWindow() {
-        observedWindow?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(windowChanged)
-        observedWindow = null
-    }
-
-    /** Re-anchor after PDF reflow without rebuilding editors or losing the current selection. */
-    fun reposition() {
-        if (isShowing()) positionPopup()
-    }
-
-    private fun positionPopup() {
-        val pw = popup ?: return
-        val parent = observedWindow ?: return
-        if (!parent.isAttachedToWindow) return
-        val area = parent.popupArea()
-        if (area.isEmpty) return
-        lastArea = area
-        val anchor = current?.let { (hostView as? PdfPageView)?.getHighlightRectInView(it.indexId) }
-            ?: anchorInHost ?: return
-        val location = IntArray(2).also { hostView.getLocationInWindow(it) }
-        val target = RectF(anchor).apply { offset(location[0].toFloat(), location[1].toFloat()) }
-        val fraction = if (parent.width > parent.height) .46f else .82f
-        val w = (area.width() * fraction).toInt().coerceIn(dp(380f), dp(540f)).coerceAtMost(area.width())
-        val maxH = (area.height() * .8f).toInt().coerceAtLeast(dp(420f)).coerceAtMost(area.height())
-        if (currentTab == NoteFormat.INK) {
-            inkCanvas?.let { ink ->
-                val canvasHeight = minOf((w * .56f).toInt(), maxH / 2).coerceAtLeast(dp(96f))
-                if (ink.layoutParams.height != canvasHeight) {
-                    ink.layoutParams = ink.layoutParams.apply { height = canvasHeight }
-                }
-            }
-        }
-        pw.contentView.measure(
-            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
-        )
-        val h = pw.contentView.measuredHeight.coerceAtMost(maxH)
-        val gap = dp(12f)
-        val right = target.right.toInt() + gap
-        val left = target.left.toInt() - gap - w
-        val below = target.bottom.toInt() + gap
-        val above = target.top.toInt() - gap - h
-        val beside = right + w <= area.right || left >= area.left
-        lastX = area.fitX(when {
-            right + w <= area.right -> right
-            left >= area.left -> left
-            else -> target.centerX().toInt() - w / 2
-        }, w)
-        lastY = area.fitY(when {
-            beside -> target.top.toInt()
-            below + h <= area.bottom -> below
-            above >= area.top -> above
-            target.centerY() < area.centerY() -> area.bottom - h
-            else -> area.top
-        }, h)
-        try {
-            if (pw.isShowing) {
-                pw.update(lastX, lastY, w, h)
-            } else {
-                pw.width = w
-                pw.height = h
-                pw.showAtLocation(parent, Gravity.TOP or Gravity.LEFT, lastX, lastY)
-            }
-        } catch (_: WindowManager.BadTokenException) {
-            dismiss()
-        }
-    }
-    //endregion
-
-    /** 打开批注浮窗。[anchorInHost] 为相对 hostView 左上角的 px RectF。 */
-    fun show(index: InkIndex, anchorInHost: RectF) {
-        // 若已有旧笔记正在编辑且换到不同 index，先保存旧笔记内容，避免交叉污染或丢失
-        val prev = current
-        if (stateMachine.canPop() && prev != null && prev.indexId != index.indexId) {
-            try {
-                writeCurrentTabBack()
-                if (prev.hasAnyNote()) callbacks.onSave(prev)
-            } catch (_: Throwable) {}
-        }
-        // 静默拆除上一次窗口与 View 引用（绝不复用带旧 parent 的 contentBox / cachedViews）
-        teardownViewsOnly()
-
+    fun show(index: InkIndex) {
         current = index
         hadNoteOnOpen = index.hasAnyNote()
-        currentTab = index.lastFormat
+        currentTab = if (index.hasAnyNote()) index.lastFormat else NoteFormat.RICH
         imagePaths.clear()
         imagePaths.addAll(index.imagePaths)
         mdPreviewMode = false
         stateMachine.onShow(index.indexId)
         popupScope = CoroutineScope(SupervisorJob() + WorkThreads.main)
-        ensurePopup(anchorInHost)
+        host.addView(buildRoot(), MATCH_PARENT, MATCH_PARENT)
+        loadTab(currentTab)
+        showTabView()
+        refreshTabButtons()
     }
 
     private fun teardownViewsOnly() {
-        stopObservingWindow()
-        try { popup?.setOnDismissListener(null) } catch (_: Throwable) {}
-        try { popup?.dismiss() } catch (_: Throwable) {}
-        popup = null
+        host.findFocus()?.let {
+            context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                .hideSoftInputFromWindow(it.windowToken, 0)
+        }
+        host.removeAllViews()
         popupScope?.cancel()
         popupScope = null
         cachedViews.clear()
@@ -748,6 +605,18 @@ class NotePopup(
         }
         if (decision.shouldDismissCallback && idx != null) {
             try { callbacks.onDismissed(idx) } catch (_: Throwable) {}
+        }
+    }
+
+    /** A picker or app switch can pause the host while the editor stays open. */
+    fun saveDraft() {
+        if (!stateMachine.canPop()) return
+        writeCurrentTabBack()
+        current?.let {
+            if (hadNoteOnOpen || it.hasAnyNote()) {
+                callbacks.onSave(it)
+                hadNoteOnOpen = it.hasAnyNote()
+            }
         }
     }
 
@@ -793,7 +662,7 @@ class NotePopup(
         teardownViewsOnly()
     }
 
-    fun isShowing(): Boolean = popup?.isShowing == true
+    fun isShowing(): Boolean = stateMachine.canPop()
 
     /**
      * 主控在相册选图回调中调用：把图片复制到应用私有目录并加入当前批注的图片列表，切到图片 Tab 展示。

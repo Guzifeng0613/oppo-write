@@ -173,6 +173,15 @@ internal class ReaderWorkspace(
         onDrawerChange()
     }
 
+    private var keyboard = 0
+    init {
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val ime = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+            if (keyboard != ime) { keyboard = ime; requestLayout() }
+            insets
+        }
+    }
+
     private var downX = 0f
     private var downY = 0f
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -246,7 +255,7 @@ internal class ReaderWorkspace(
         place(viewport, x2 - x1, h - top, x1, top)
         place(scrim, w, h - top, 0, top, drawerOpen)
         place(navigation, spec.navigation, h - top - gap, gap, top, l)
-        place(inspector, spec.inspector, h - top - gap, w - gap - spec.inspector, top, r)
+        place(inspector, spec.inspector, h - top - gap - keyboard, w - gap - spec.inspector, top, r)
         if (left.isSelected != l) left.markActive(l)
         if (right.isSelected != r) right.markActive(r)
         viewport.importantForAccessibility = if (drawerOpen) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else IMPORTANT_FOR_ACCESSIBILITY_AUTO
