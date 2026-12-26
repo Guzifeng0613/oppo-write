@@ -2,6 +2,7 @@ package com.guzifeng.oppowrite.ui.popup
 
 import android.app.AlertDialog
 import android.content.Context
+import com.guzifeng.oppowrite.ui.confirmLibraryAction
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -641,17 +642,12 @@ internal class NoteEditor(
 
     private fun confirmDelete() {
         val idx = current ?: return
-        AlertDialog.Builder(context)
-            .setTitle("删除该批注？")
-            .setMessage("删除后这条荧光标记对应的批注内容将一并移除。")
-            .setPositiveButton("删除") { _, _ ->
-                // 先置抑制保存标志再关窗，确保 onSave 绝不会把已删除的批注写回数据库！
-                stateMachine.markSuppressNextSave()
-                closePopup(notifySave = false)
-                try { callbacks.onDelete(idx) } catch (_: Throwable) {}
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        host.confirmLibraryAction("移至回收站？", "荧光、手写、图片和本次修改都会保留，可在文库回收站还原。", "移至回收站", true) {
+            writeCurrentTabBack()
+            stateMachine.markSuppressNextSave()
+            closePopup(notifySave = false)
+            callbacks.onDelete(idx)
+        }
     }
 
     /** 统一关闭入口；[notifySave] 为 true 时若有内容则先回写并回调 onSave（经状态机去重保证最多一次）。 */

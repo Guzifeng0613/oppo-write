@@ -21,7 +21,8 @@ import android.widget.TextView
 import com.guzifeng.oppowrite.R
 
 /** An always-accessible title bar above a scrollable list, sized to the reader's safe bounds. */
-internal class ReadingPreferences(context: Context, private val host: View, titleText: String = "阅读设置") :
+internal class ReadingPreferences(context: Context, private val host: View, titleText: String = "阅读设置",
+                                  private val maxWidthDp: Int = 480) :
     Dialog(context, android.R.style.Theme_Material_Light_Dialog_NoActionBar) {
     private val body = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -58,9 +59,9 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.px(22), context.px(8), context.px(10), 0)
             addView(context.caption(titleText, 19f, bold = true), LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(context.icon(R.drawable.ic_x, "关闭阅读设置") { dismiss() }, context.px(48), context.px(48))
+            addView(context.icon(R.drawable.ic_x, "关闭$titleText") { dismiss() }, context.px(48), context.px(48))
         }, MATCH_PARENT, WRAP_CONTENT)
-        panel.addView(ScrollView(context).apply { addView(body) }, MATCH_PARENT, WRAP_CONTENT)
+        panel.addView(ScrollView(context).apply { addView(body) }, LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         setContentView(panel)
     }
 
@@ -68,7 +69,7 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
         val available = host.width - host.paddingLeft - host.paddingRight - context.px(24)
         if (available <= 0) return
         window?.setGravity(Gravity.CENTER)
-        window?.setLayout(minOf(available, context.px(480)), WRAP_CONTENT)
+        window?.setLayout(minOf(available, context.px(maxWidthDp)), WRAP_CONTENT)
         panel.requestLayout()
     }
 
@@ -82,6 +83,31 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
     override fun onStop() {
         host.removeOnLayoutChangeListener(resizeListener)
         super.onStop()
+    }
+
+
+    fun content(view: View) = body.addView(view, MATCH_PARENT, WRAP_CONTENT)
+
+    fun lockWhileWorking() {
+        setCancelable(false)
+        setCanceledOnTouchOutside(false)
+        (panel.getChildAt(0) as LinearLayout).getChildAt(1).visibility = View.GONE
+    }
+
+    /** Keep the decisive action reachable while a long form or the keyboard is open. */
+    fun confirm(label: String, destructive: Boolean = false, action: () -> Unit) {
+        panel.addView(LinearLayout(context).apply {
+            setPadding(context.px(16), context.px(6), context.px(16), context.px(16))
+            addView(context.libraryButton("取消") { dismiss() }, LayoutParams(0, context.px(46), 1f))
+            addView(context.libraryButton(label, primary = true, destructive = destructive) {
+                try {
+                    action()
+                    dismiss()
+                } catch (error: IllegalArgumentException) {
+                    android.widget.Toast.makeText(context, error.message, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }, LayoutParams(0, context.px(46), 1.4f).apply { marginStart = context.px(10) })
+        }, MATCH_PARENT, WRAP_CONTENT)
     }
 
     fun section(title: String) {

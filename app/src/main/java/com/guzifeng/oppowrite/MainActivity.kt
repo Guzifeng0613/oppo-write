@@ -30,13 +30,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
-import com.guzifeng.oppowrite.data.IndexDatabase
-import com.guzifeng.oppowrite.data.InkIndex
-import com.guzifeng.oppowrite.data.InkStroke
-import com.guzifeng.oppowrite.data.PageTextModel
-import com.guzifeng.oppowrite.data.PdfDocInfo
-import com.guzifeng.oppowrite.data.ToolMode
-import com.guzifeng.oppowrite.data.ReaderRepository
+import com.guzifeng.oppowrite.data.*
 import com.guzifeng.oppowrite.data.ReaderRepository.Source
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
@@ -60,6 +54,14 @@ import com.guzifeng.oppowrite.ui.TranslationPaneCallbacks
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.LibraryShelf
+import com.guzifeng.oppowrite.ui.LibraryTransfers
+import com.guzifeng.oppowrite.ui.ReadingPreferences
+import com.guzifeng.oppowrite.ui.PaperReferenceEditor
+import com.guzifeng.oppowrite.ui.confirmLibraryAction
+import com.guzifeng.oppowrite.ui.caption
+import com.guzifeng.oppowrite.ui.column
+import com.guzifeng.oppowrite.ui.field
+import androidx.core.widget.doAfterTextChanged
 import com.guzifeng.oppowrite.ui.ReaderNavigation
 import com.guzifeng.oppowrite.ui.ReaderInspector
 import com.guzifeng.oppowrite.ui.ReaderWorkspace
@@ -359,7 +361,7 @@ class MainActivity : Activity() {
         workspace.viewport.removeCallbacks(resizeReader)
         try { localModelDialog?.dismiss() } catch (_: Throwable) {}
         localModelDialog = null
-        try { pdfDoc?.let { it.session.close() } } catch (_: Exception) {}
+        pdfDoc?.let { old -> writes.launch { PdfEngine.closeDoc(old) } }
         super.onDestroy()
     }
 
@@ -457,7 +459,7 @@ class MainActivity : Activity() {
             jump = { delta -> goToPage(currentPageVisible + delta) }
         )
         workspace = ReaderWorkspace(this, navigation, inspector, createTools(),
-            ::showLeftShelf, ::exportPdfWithAnnotations, ::showSettingsDialog)
+            ::showLeftShelf, ::showSettingsDialog)
         rootContainer.addView(workspace, FrameLayout.LayoutParams(-1, -1))
         inspector.onLeaveEditor = { activeNoteEditor?.dismiss() }
         workspace.onDrawerChange = {
@@ -467,7 +469,7 @@ class MainActivity : Activity() {
             updateOverlayBlur()
         }
         workspace.title.text = "墨迹论文"
-        workspace.setReadingActions(::resetFitWidth, ::adjustZoom) { delta -> goToPage(currentPageVisible + delta) }
+        workspace.setReadingActions(::resetFitWidth, ::adjustZoom)
 
         pdfScrollView = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -558,24 +560,64 @@ class MainActivity : Activity() {
         }
     }
 
+
+    private val transfers by lazy {
+        LibraryTransfers(this, rootContainer, uiScope, ::closeCurrentDocumentImmediately) { reset ->
+            if (!shelfOpen) showLeftShelf()
+            refreshShelfList(reset = reset)
+        }
+    }
+
     private fun buildLeftShelfOverlay() {
-        leftShelfOverlay = LibraryShelf(this,
+        leftShelfOverlay = LibraryShelf(this, uiScope,
             onImport = { importFolder = leftShelfOverlay.importFolder; launchPdfPicker() },
             onDemo = { openDocument(Source.Demo) },
             onOpen = ::openExistingDoc,
             onDelete = ::confirmDeleteDocument,
-            onEdit = { edit ->
-                uiScope.launch {
-                    try {
-                        withContext(WorkThreads.storage) { db.changeLibrary(edit) }
-                        refreshShelfList()
-                    } catch (error: Exception) { showLightToast(error.message ?: "目录更新失败") }
-                }
-            },
-            onSettings = ::showSettingsDialog,
+            mutate = ::mutateLibrary,
+            searchContents = { term -> withContext(WorkThreads.io) { db.searchContents(term) } },
+            onReference = ::showReferenceEditor,
+            onSettings = ::showLibrarySettings,
+            onBackup = { transfers.open() },
             onClose = ::hideLeftShelf
         )
         rootContainer.addView(leftShelfOverlay, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun mutateLibrary(write: IndexDatabase.() -> Unit) {
+        uiScope.launch {
+            try {
+                withContext(WorkThreads.storage) { db.write() }
+                refreshShelfList(reloadNotes = true)
+                ensureDailySnapshot()
+            } catch (error: Exception) {
+                showLightToast(if (error is IllegalArgumentException) error.message ?: "更新失败"
+                    else "更新失败，请检查名称、文件和存储空间")
+            }
+        }
+    }
+
+    private fun showReferenceEditor(info: PdfDocInfo) {
+        PaperReferenceEditor(rootContainer, uiScope, info) { reference ->
+            mutateLibrary {
+                val current = requireNotNull(getDoc(info.docHash)) { "文献已变化" }
+                changeLibrary(LibraryEdit.Details(info.docHash, current.title, current.metadata.copy(reference = reference)))
+            }
+        }.open()
+    }
+
+    private var snapshotJob: Job? = null
+    private fun ensureDailySnapshot() {
+        if (snapshotJob?.isActive == true) return
+        val app = applicationContext
+        snapshotJob = uiScope.launch(WorkThreads.io) {
+            runCatching { LibrarySnapshots.schedule(app) }.onFailure {
+                android.util.Log.w("InkIndex", "无法安排文库快照", it)
+            }
+            runCatching { LibrarySnapshots.daily(app) }.onFailure {
+                android.util.Log.w("InkIndex", "文库快照未完成", it)
+            }
+        }
     }
 
     private fun rememberReadingPosition() {
@@ -600,16 +642,19 @@ class MainActivity : Activity() {
         activeNoteEditor?.dismiss()
         colorBarPopup?.dismiss()
         workspace.closeDrawer()
+        workspace.visibility = View.INVISIBLE
         workspace.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         WindowCompat.getInsetsController(window, rootContainer).show(WindowInsetsCompat.Type.systemBars())
-        refreshShelfList()
+        inkSaveQueue.flushAllNowAsync()
         shelfOpen = true
+        refreshShelfList()
         updateOverlayBlur()
         leftShelfOverlay.open()
         updateBackHandler()
     }
 
     private fun hideLeftShelf() {
+        workspace.visibility = View.VISIBLE
         workspace.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         WindowCompat.getInsetsController(window, rootContainer).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -621,39 +666,46 @@ class MainActivity : Activity() {
         updateBackHandler()
     }
 
-    private fun refreshShelfList() {
+
+    private fun refreshShelfList(reset: Boolean = false, reloadNotes: Boolean = false) {
         val gen = ++shelfRefreshGeneration
-        rememberReadingPosition()
+        if (shelfOpen) rememberReadingPosition()
+        val hash = currentDocInfo?.docHash
         uiScope.launch {
             try {
-                val (docs, folders) = withContext(WorkThreads.storage) { db.listDocs() to db.folders() }
-                if (gen == shelfRefreshGeneration) leftShelfOverlay.bind(docs, currentDocInfo?.docHash, folders)
-            } catch (error: Exception) { showLightToast("读取文献库失败") }
+                val (data, notes) = withContext(WorkThreads.storage) {
+                    db.libraryData() to if (reloadNotes && hash != null) db.getIndexes(hash) else null
+                }
+                val library = withContext(WorkThreads.compute) { LibraryCatalog(data) }
+                if (gen != shelfRefreshGeneration) return@launch
+                val current = currentDocInfo
+                if (current != null && current.docHash == hash) {
+                    library.documents[hash]?.let { updated ->
+                        currentDocInfo = current.copy(title = updated.title, metadata = updated.metadata,
+                            folderId = updated.folderId, otherFolders = updated.otherFolders, related = updated.related)
+                        workspace.title.text = updated.title
+                    }
+                    if (notes != null && shelfOpen) {
+                        highlightById.clear()
+                        notes.forEach { highlightById[it.indexId] = it }
+                        refreshVisibleHighlights()
+                        refreshIndexSidebar()
+                    }
+                }
+                if (shelfOpen) leftShelfOverlay.bind(library, hash, reset)
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                showLightToast("读取文献库失败")
+            }
         }
     }
 
     private fun confirmDeleteDocument(doc: PdfDocInfo) {
-        AlertDialog.Builder(this@MainActivity)
-            .setTitle("删除文献记录？")
-            .setMessage("将移除《${doc.title}》在书架中的条目及本地索引批注记录（不删除原始 PDF 文件）。")
-            .setPositiveButton("删除") { _, _ ->
-                val isDeletingCurrent = currentDocInfo?.docHash == doc.docHash
-                // 删除当前正在读的文献：先同步停掉所有协程、渲染器、弹窗和页面，绝不留悬空句柄
-                if (isDeletingCurrent) closeCurrentDocumentImmediately()
-                uiScope.launch {
-                    try {
-                        withContext(WorkThreads.storage) { db.deleteDoc(doc.docHash) }
-                    } catch (error: Exception) {
-                        showLightToast("删除失败，请重试")
-                        if (isDeletingCurrent) openExistingDoc(doc)
-                        return@launch
-                    }
-                    refreshShelfList()
-                    showLightToast("已删除文献记录")
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        rootContainer.confirmLibraryAction("移至回收站？",
+            "《${doc.title}》和它的笔记、图片及手写内容都会保留，可以在回收站还原。", "移至回收站", true) {
+            if (currentDocInfo?.docHash == doc.docHash) closeCurrentDocumentImmediately()
+            mutateLibrary { deleteDoc(doc.docHash) }
+        }
     }
 
     /** 立即释放当前文档的所有后台任务、弹窗、渲染器与页面视图（主线程安全执行）。 */
@@ -671,7 +723,7 @@ class MainActivity : Activity() {
         dismissAllPopupsSilently()
         // Queue the final strokes before the document deletion transaction.
         inkSaveQueue.flushAllNowAsync()
-        try { pdfDoc?.session?.close() } catch (_: Throwable) {}
+        pdfDoc?.let { old -> writes.launch { PdfEngine.closeDoc(old) } }
         pdfDoc = null
         currentDocInfo = null
         navigation.bind(null, 0)
@@ -764,6 +816,7 @@ class MainActivity : Activity() {
 
     private fun showDocument(bundle: ReaderRepository.OpenDocument) {
         hideLeftShelf()
+        ensureDailySnapshot()
         val generation = ++docLoadGeneration
         docPreloadJob?.cancel()
         nearRenderJob?.cancel()
@@ -1268,31 +1321,44 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("shape_hold_enabled", enabled).apply()
         }
 
-        panel.section("翻译与性能")
-        val model = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value
-        panel.action("翻译设置", QwenMtConfig.displayLabel(this)) {
-            panel.dismiss()
-            showTranslationSettings()
+
+        panel.section("翻译")
+        panel.action("翻译设置", QwenMtConfig.displayLabel(this)) { panel.dismiss(); showTranslationSettings() }
+        currentDocInfo?.let { info ->
+            panel.action("本篇翻译参考", if (info.metadata.reference.enabled) "已启用" else "未启用") {
+                panel.dismiss()
+                showReferenceEditor(info)
+            }
         }
+        showPreferences(panel)
+    }
+
+    private fun showLibrarySettings() = openSettingsSafely("文库设置") {
+        if (preferencesPanel?.isShowing == true) return@openSettingsSafely
+        val panel = ReadingPreferences(this, rootContainer, "文库设置")
+        panel.section("文库与导出")
+        panel.action("备份与还原", "整库 ZIP") { panel.dismiss(); transfers.open() }
+        panel.action("导出单篇论文", "带批注 PDF") { panel.dismiss(); choosePaperToExport() }
+        panel.action("阅读设置") { panel.dismiss(); showSettingsDialog() }
+        panel.section("翻译与扫译")
+        val model = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value
+        panel.action("翻译设置", QwenMtConfig.displayLabel(this)) { panel.dismiss(); showTranslationSettings() }
         panel.action("全局悬浮扫译", if (GlobalScanOverlayService.running.value) "运行中" else "未开启") {
             panel.dismiss()
             openSettingsSafely("全局扫译", scanSettings::open)
         }
         translateModeToggleView = panel.action("本地翻译模型", hyMtPhaseTag(model.phase)) { showLocalModelDialog() }
+        panel.section("性能与诊断")
         panel.action("硬件加速与驱动") {
             panel.dismiss()
             startActivity(Intent(this, GpuAccelActivity::class.java))
         }
         val logs = runCatching { CrashLogger.listCrashLogs(this).size }.getOrDefault(0)
         panel.action("崩溃日志", if (logs > 0) "${logs} 条" else "") { showCrashLogDialog() }
+        showPreferences(panel)
+    }
 
-        if (currentDocInfo != null && !shelfOpen) {
-            panel.section("文档")
-            panel.action("导出带批注的 PDF") {
-                panel.dismiss()
-                exportPdfWithAnnotations()
-            }
-        }
+    private fun showPreferences(panel: ReadingPreferences) {
         preferencesPanel = panel
         panel.setOnDismissListener {
             preferencesPanel = null
@@ -1503,8 +1569,13 @@ class MainActivity : Activity() {
             }
             refreshVisibleHighlights()
             refreshIndexSidebar()
-            // 数据库删除放到后台 IO 线程执行
-            writes.launch { writeSafely { db.deleteIndex(index.indexId) } }
+            val draft = index.snapshot()
+            writes.launch { writeSafely {
+                db.writableDatabase.transaction {
+                    db.upsertIndex(draft)
+                    db.deleteIndex(draft.indexId)
+                }
+            } }
         }
 
         override fun onTranslateText(text: String) {
@@ -1564,7 +1635,7 @@ class MainActivity : Activity() {
             .associateWith { pageTextCache[it]?.text.orEmpty() } else emptyMap()
         translateJob = uiScope.launch {
             try {
-                val hint = if (contextOn) withContext(WorkThreads.compute) {
+                val hint = (if (contextOn) withContext(WorkThreads.compute) {
                     val (_, page) = PaperContextExtractor.selectBestPageText(pages, preferred, clean)
                     QwenMtContextStore.PageContextHint(
                         info.title,
@@ -1573,7 +1644,7 @@ class MainActivity : Activity() {
                         PaperContextExtractor.extractPrecedingContext(page, clean),
                         info.docHash
                     )
-                } else QwenMtContextStore.PageContextHint(documentId = info.docHash)
+                } else QwenMtContextStore.PageContextHint(documentId = info.docHash)).withPaper(info)
                 val (engineLabel, result) = TranslationManager.translateSmart(
                     hint = hint,
                     context = this@MainActivity,
@@ -2122,6 +2193,7 @@ class MainActivity : Activity() {
         }
         if (resultCode != RESULT_OK || data == null) return
         val uri: Uri = data.data ?: return
+        if (transfers.handle(requestCode, uri)) return
         if (requestCode == REQ_PICK_PDF) {
             importPdfFromUri(uri)
         } else if (requestCode == REQ_PICK_NOTE_IMAGE) {
@@ -2135,34 +2207,61 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun exportPdfWithAnnotations() {
-        val doc = pdfDoc ?: return showLightToast("请先打开 PDF")
-        val info = currentDocInfo ?: return
-        activeNoteEditor?.saveDraft()
-        // Export the exact on-screen state, even during the stroke debounce window.
-        val allIndexes = highlightById.values.sortedBy { it.seqNo }.map { it.snapshot() }
-        val allStrokes = pageStrokeCache.toMap()
-        inkSaveQueue.flushAllNowAsync()
+
+    private fun choosePaperToExport() {
+        uiScope.launch {
+            val documents = withContext(WorkThreads.storage) { db.listDocs() }
+            if (documents.isEmpty()) {
+                showLightToast("请先导入 PDF")
+                return@launch
+            }
+            val choices = ReadingPreferences(this@MainActivity, rootContainer, "导出单篇论文", 530)
+            val form = column()
+            val search = form.field("选择文献", hint = "按标题搜索")
+            val options = column()
+            form.addView(options)
+            fun filter(query: String) {
+                options.removeAllViews()
+                val matches = documents.filter { it.title.contains(query.trim(), ignoreCase = true) }
+                matches.take(80).forEach { doc ->
+                    options.addView(caption(doc.title, 15f, Glass.blue).apply {
+                        setPadding(dp(10f), dp(12f), dp(10f), dp(12f))
+                        minimumHeight = dp(50f)
+                        setOnClickListener { choices.dismiss(); exportPdfWithAnnotations(doc) }
+                    })
+                }
+                if (matches.isEmpty()) options.addView(caption("没有找到匹配的文献", 14f, Glass.muted))
+                if (matches.size > 80) options.addView(caption("继续输入标题以缩小范围", 14f, Glass.muted))
+            }
+            search.doAfterTextChanged { filter(it.toString()) }
+            filter("")
+            choices.content(form)
+            choices.show()
+        }
+    }
+
+    private fun exportPdfWithAnnotations(info: PdfDocInfo) {
         showLightToast("正在导出带荧光与批注的 PDF…")
         uiScope.launch {
             try {
+                inkSaveQueue.flushAll()
                 val exportDir = File(filesDir, "exports").apply { mkdirs() }
                 val safeName = info.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(48)
                 val stamp = SimpleDateFormat("MMdd_HHmmss_SSS", Locale.US).format(Date())
                 val outFile = File(exportDir, "${safeName}_批注_${stamp}.pdf")
-                withContext(Dispatchers.IO) {
-                    PdfEngine.exportAnnotatedPdf(applicationContext, doc, allIndexes, allStrokes, outFile)
+                val (allIndexes, allStrokes) = withContext(WorkThreads.storage) {
+                    db.getIndexes(info.docHash) to db.getDocumentInk(info.docHash)
                 }
-                if (!outFile.exists() || outFile.length() == 0L) throw IllegalStateException("导出文件为空")
-
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("已导出 ${allIndexes.size} 条高亮与 ${allStrokes.values.sumOf { it.size }} 笔手写")
-                    .setMessage("已保存至应用私有目录，可点击「分享 / 用其他应用打开」发送到 Zotero、微信或电脑。")
-                    .setPositiveButton("分享 / 打开") { _, _ -> shareExportedFile(outFile) }
-                    .setNegativeButton("知道了", null)
-                    .show()
-            } catch (t: Throwable) {
-                showLightToast("导出 PDF 失败：${t.message}")
+                withContext(WorkThreads.io) {
+                    PdfEngine.exportAnnotatedPdf(applicationContext, File(info.filePath), allIndexes, allStrokes, outFile)
+                }
+                check(outFile.length() > 0L) { "导出文件为空" }
+                rootContainer.confirmLibraryAction("已导出完整 PDF",
+                    "已写入 ${allIndexes.size} 条高亮与 ${allStrokes.values.sumOf { it.size }} 笔手写。全部附件和笔记格式请使用整库备份。", "分享 / 打开") {
+                    shareExportedFile(outFile)
+                }
+            } catch (t: Exception) {
+                showLightToast("导出 PDF 失败，请检查原文件和可用空间")
             }
         }
     }
@@ -2183,6 +2282,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        ensureDailySnapshot()
         scanSettings.refreshPermissions()
         updatePageIndicator()
         applyRenderAccelSettings()

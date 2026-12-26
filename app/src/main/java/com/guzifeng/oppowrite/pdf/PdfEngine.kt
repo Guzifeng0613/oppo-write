@@ -554,12 +554,16 @@ object PdfEngine {
         indexes: List<InkIndex>,
         pageInks: Map<Int, List<InkStroke>>,
         outFile: File
+    ) = exportAnnotatedPdf(context, File(doc.path), indexes, pageInks, outFile)
+
+    fun exportAnnotatedPdf(
+        context: Context, source: File, indexes: List<InkIndex>, pageInks: Map<Int, List<InkStroke>>, outFile: File
     ) {
         init(context)
         outFile.parentFile?.mkdirs()
         ensurePdfBoxReady()
 
-        PDDocument.load(File(doc.path)).use { pdf ->
+        PDDocument.load(source).use { pdf ->
             pdf.appendAnnotations(indexes, pageInks)
             pdf.save(outFile)
         }

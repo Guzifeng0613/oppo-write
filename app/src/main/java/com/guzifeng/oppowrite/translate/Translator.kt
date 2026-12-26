@@ -534,7 +534,7 @@ object TranslationManager {
         val model = QwenMtConfig.getModel(context)
         val label = QwenMtConfig.engineBadgeLabel(model)
         return withContext(Dispatchers.IO) {
-            val terms = QwenMtContextStore.buildTerms(context, trimmed)
+            val terms = QwenMtContextStore.buildTerms(context, trimmed, hint)
             val tm = QwenMtContextStore.buildTmList(context, hint.documentId, trimmed)
             val domains = QwenMtContextStore.buildDomains(context, trimmed, hint)
             val body = QwenMtRequestBuilder.buildRequestJson(model, trimmed, terms, tm, domains)
@@ -575,17 +575,11 @@ object TranslationManager {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return (ENGINE_LABEL to "（无文本可翻译）")
         val langTag = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.targetLangCode() ?: "auto"
-        val localEnhancement = if (QwenMtConfig.isLocalEnhanceEnabled(context)) {
-            val terms = if (QwenMtConfig.isTermsEnabled(context))
-                QwenMtRequestBuilder.selectTerms(trimmed, QwenMtContextStore.getCustomTerms(context), maxCount = 6)
-            else emptyList()
-            val passage = if (QwenMtConfig.isPaperContextEnabled(context)) {
-                hint.precedingText.ifBlank { HyMtPrompt.firstCompleteSentence(hint.abstractSnippet, 220) }.take(720)
-            } else ""
-            HyMtPrompt.EnhancementInput(terms, passage).takeIf { terms.isNotEmpty() || passage.isNotBlank() }
-        } else null
+        val localEnhancement = withContext(Dispatchers.IO) {
+            QwenMtContextStore.localContext(context, trimmed, hint)
+        }
         val cacheKey = if (localEnhancement != null) {
-            val fpInput = localEnhancement.terms.joinToString("|") { "${it.first}=${it.second}" } + "#" + localEnhancement.contextText
+            val fpInput = hint.documentId + "\n" + localEnhancement.terms.joinToString("|") { "${it.first}=${it.second}" } + "#" + localEnhancement.contextText
             "v4:hymt-enh:$langTag:${shortHash(fpInput)}:$trimmed"
         } else {
             "v2:hymt:$langTag:$trimmed"

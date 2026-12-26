@@ -74,26 +74,24 @@ class EngineInstrumentedTest {
         Log.i(TAG, "SAMPLE_BOXES " + sampleNonSpace.joinToString { "${it.ch}@(${it.left.toInt()},${it.top.toInt()})" })
 
         // 4. 在真实提取出的正文中划一条荧光轨迹，验证识别出的文字块
-        val nonSpaceChars = model.chars.filter { it.ch != ' ' }
-        // 找靠近页面中部、同一行的连续一串字符（取第 80~92 个非空格字符附近的一行）
-        val targetIdx = 80.coerceAtMost(nonSpaceChars.lastIndex)
-        val startBox = nonSpaceChars[targetIdx]
+        // 字体和换行在不同 Android 版本上可略有差异，按正文内容定位完整英文单词。
+        val word = "Transformer"
+        val start = model.text.indexOf(word)
+        assertTrue(start >= 0)
+        val startBox = model.chars[start]
         val yCenter = (startBox.top + startBox.bottom) / 2f
-        val sameLine = nonSpaceChars.filter { Math.abs(((it.top + it.bottom) / 2f) - yCenter) < 5f && it.left >= startBox.left - 1f }.take(10)
-        assertTrue(sameLine.isNotEmpty())
-        val endX = sameLine.last().right
+        val endX = model.chars[start + word.lastIndex].right
         val points = listOf(PointF(startBox.left, yCenter), PointF(endX, yCenter))
         val block = StrokeTextRecognizer.recognizeBlock(model, points, strokeWidthPt = 12f)
         assertNotNull("划过一行正文中间，必须识别出对应的文字块", block)
         block!!
         Log.i(TAG, "RECOGNIZED_BLOCK from=${block.fromIndex} to=${block.toIndexExclusive} text='${block.quotedText}' quads=${block.rectsPt.size}")
-        assertTrue(block.quotedText.length >= 5)
+        assertTrue("完整单词应在选区中：${block.quotedText}", block.quotedText.contains(word))
         assertTrue(block.rectsPt.isNotEmpty())
         PdfEngine.closeDoc(doc)
 
         // 5. SQLite 持久化与多格式批注独立存储（重启重读验证一一对应）
         val db = IndexDatabase.get(context)
-        db.deleteDoc(hash1) // 清理旧测试数据
         val seq = db.nextSeqNo(hash1)
         val item = InkIndex(
             docHash = hash1,
@@ -109,52 +107,54 @@ class EngineInstrumentedTest {
             suffix = block.suffix
         )
         assertFalse("未写笔记的高亮 hasAnyNote 必须为 false（不显示小笔图标）", item.hasAnyNote())
-        db.upsertIndex(item)
-
-        // 分别写入文本和 Markdown 批注，验证互不覆盖
-        item.noteText = "这篇论文的核心贡献是用自注意力取代循环结构。"
-        item.lastFormat = NoteFormat.TEXT
-        db.upsertIndex(item)
-        assertTrue(item.hasAnyNote())
-
-        item.noteMarkdown = "**Key idea**: replace recurrence with *self-attention*."
-        item.lastFormat = NoteFormat.MARKDOWN
-        db.upsertIndex(item)
-
-        val reloaded = db.getIndexes(hash1).firstOrNull { it.indexId == item.indexId }
-        assertNotNull(reloaded)
-        reloaded!!
-        assertEquals(item.seqNo, reloaded.seqNo)
-        assertEquals(item.quotedText, reloaded.quotedText)
-        assertEquals("这篇论文的核心贡献是用自注意力取代循环结构。", reloaded.noteText)
-        assertEquals("**Key idea**: replace recurrence with *self-attention*.", reloaded.noteMarkdown)
-        assertEquals(NoteFormat.MARKDOWN, reloaded.lastFormat)
-        assertTrue("重新读取后 quad 数量一致，坐标锚点不丢失", reloaded.quads.size == block.rectsPt.size)
-        Log.i(TAG, "DB_PERSIST_OK id=${reloaded.indexId} seq=${reloaded.seqNo} quads=${reloaded.quads.size}")
-
-        // 6. 导出 PDF 并验证写入了标准 /Highlight 注释（一一对应）
-        val outFile = File(context.filesDir, "exports/it_export_test.pdf")
-        val exportDoc = PdfEngine.open(pdfFile)
         try {
-            PdfEngine.exportAnnotatedPdf(context, exportDoc, listOf(item), emptyMap(), outFile)
+            db.upsertIndex(item)
+
+            // 分别写入文本和 Markdown 批注，验证互不覆盖
+            item.noteText = "这篇论文的核心贡献是用自注意力取代循环结构。"
+            item.lastFormat = NoteFormat.TEXT
+            db.upsertIndex(item)
+            assertTrue(item.hasAnyNote())
+
+            item.noteMarkdown = "**Key idea**: replace recurrence with *self-attention*."
+            item.lastFormat = NoteFormat.MARKDOWN
+            db.upsertIndex(item)
+
+            val reloaded = db.getIndexes(hash1).firstOrNull { it.indexId == item.indexId }
+            assertNotNull(reloaded)
+            reloaded!!
+            assertEquals(item.seqNo, reloaded.seqNo)
+            assertEquals(item.quotedText, reloaded.quotedText)
+            assertEquals("这篇论文的核心贡献是用自注意力取代循环结构。", reloaded.noteText)
+            assertEquals("**Key idea**: replace recurrence with *self-attention*.", reloaded.noteMarkdown)
+            assertEquals(NoteFormat.MARKDOWN, reloaded.lastFormat)
+            assertTrue("重新读取后 quad 数量一致，坐标锚点不丢失", reloaded.quads.size == block.rectsPt.size)
+            Log.i(TAG, "DB_PERSIST_OK id=${reloaded.indexId} seq=${reloaded.seqNo} quads=${reloaded.quads.size}")
+
+            // 6. 导出 PDF 并验证写入了标准 /Highlight 注释（一一对应）
+            val outFile = File(context.filesDir, "exports/it_export_test.pdf")
+            val exportDoc = PdfEngine.open(pdfFile)
+            try {
+                PdfEngine.exportAnnotatedPdf(context, exportDoc, listOf(item), emptyMap(), outFile)
+            } finally {
+                PdfEngine.closeDoc(exportDoc)
+            }
+            assertTrue(outFile.exists() && outFile.length() > 1000)
+
+            PDDocument.load(outFile).use { exported ->
+                assertEquals(4, exported.numberOfPages)
+                val annots = exported.getPage(0).annotations
+                val highlights = annots.filterIsInstance<PDAnnotationTextMarkup>().filter { it.subtype == "Highlight" }
+                Log.i(TAG, "EXPORTED_ANNOTS total=${annots.size} highlights=${highlights.size} contents=${highlights.firstOrNull()?.contents}")
+                assertTrue("导出的 PDF 第 1 页必须包含我们写入的标准 Highlight 批注", highlights.isNotEmpty())
+                val found = highlights.firstOrNull { it.contents?.contains("自注意力") == true || it.contents?.contains("#${item.seqNo}") == true }
+                assertNotNull("导出批注的 /Contents 必须与我们的索引一一对应", found)
+                assertTrue(found!!.quadPoints!!.size >= 8)
+            }
+
         } finally {
-            PdfEngine.closeDoc(exportDoc)
+            db.writableDatabase.delete("ink_index", "doc_hash=? AND index_id=?", arrayOf(hash1, item.indexId))
         }
-        assertTrue(outFile.exists() && outFile.length() > 1000)
-
-        PDDocument.load(outFile).use { exported ->
-            assertEquals(4, exported.numberOfPages)
-            val annots = exported.getPage(0).annotations
-            val highlights = annots.filterIsInstance<PDAnnotationTextMarkup>().filter { it.subtype == "Highlight" }
-            Log.i(TAG, "EXPORTED_ANNOTS total=${annots.size} highlights=${highlights.size} contents=${highlights.firstOrNull()?.contents}")
-            assertTrue("导出的 PDF 第 1 页必须包含我们写入的标准 Highlight 批注", highlights.isNotEmpty())
-            val found = highlights.firstOrNull { it.contents?.contains("自注意力") == true || it.contents?.contains("#${item.seqNo}") == true }
-            assertNotNull("导出批注的 /Contents 必须与我们的索引一一对应", found)
-            assertTrue(found!!.quadPoints!!.size >= 8)
-        }
-
-        // 清理测试文档数据
-        db.deleteDoc(hash1)
         Log.i(TAG, "ALL_INSTRUMENTED_ASSERTIONS_PASSED")
     }
 

@@ -17,7 +17,8 @@ class ReaderWorkspaceTest {
         val instrument = InstrumentationRegistry.getInstrumentation()
         val context = instrument.targetContext
         instrument.runOnMainSync {
-            val workspace = ReaderWorkspace(context, View(context), View(context), LinearLayout(context), {}, {}, {})
+            val workspace = ReaderWorkspace(context, View(context), View(context), LinearLayout(context), {}, {})
+            workspace.setReadingActions({}, {})
             fun resize(width: Int, height: Int) {
                 val w = context.px(width)
                 val h = context.px(height)

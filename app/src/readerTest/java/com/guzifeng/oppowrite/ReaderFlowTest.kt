@@ -1,7 +1,6 @@
 package com.guzifeng.oppowrite
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -21,6 +20,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.descendants
 import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.data.PaperField
+import com.guzifeng.oppowrite.data.trashItems
+import com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
 import com.guzifeng.oppowrite.data.PdfDocInfo
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
 import com.guzifeng.oppowrite.scan.GlobalScanOverlayService
@@ -109,7 +111,8 @@ class ReaderFlowTest {
 
     private fun click(label: String, container: ViewGroup = root) {
         val view = container.descendants.firstOrNull { v ->
-            v.isShown && (v.contentDescription == label || (v is TextView && v.text.toString() == label))
+            v.isShown && (v.contentDescription == label || (v is TextView && v.text.toString() == label)) &&
+                generateSequence(v) { it.parent as? View }.any { it.isClickable }
         } ?: error("Missing $label")
         val button = generateSequence(view) { it.parent as? View }.first { it.isClickable }
         if (button is android.widget.ListView) {
@@ -188,8 +191,17 @@ class ReaderFlowTest {
         click("红色圆珠笔")
         stroke(page, 80f, 125f, 245f)
         assertEquals(1, page.inkPadView.strokes.size)
-        click("导出批注 PDF")
-        await("export") { ShadowDialog.getLatestDialog()?.isShowing == true }
+        assertFalse(workspace.descendants.any { it.contentDescription == "导出批注 PDF" })
+        click("阅读设置")
+        assertFalse(dialog().descendants.filterIsInstance<TextView>().any { it.text.toString().startsWith("导出") })
+        ShadowDialog.getLatestDialog().dismiss()
+        click("文献库")
+        click("文库设置")
+        click("导出单篇论文", dialog())
+        await("paper chooser") { ShadowDialog.getLatestDialog()?.isShowing == true }
+        click(info!!.title, dialog())
+        await("export") { ShadowDialog.getLatestDialog()?.isShowing == true &&
+            dialog().descendants.filterIsInstance<TextView>().any { it.text.toString() == "已导出完整 PDF" } }
         val output = File(app.filesDir, "exports").listFiles()!!.single()
         PDDocument.load(output).use { pdf ->
             val items = pdf.getPage(0).annotations
@@ -201,8 +213,7 @@ class ReaderFlowTest {
             assertEquals(220 / 255f, ink.color.components.first(), .01f)
             assertEquals(80f / page.getScalePxPerPt(), ink.inkList[0][0], 1f)
         }
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        click("分享 / 打开", dialog())
         idle(350)
         val chooser = shadowOf(activity).nextStartedActivity ?: error("share: ${ShadowToast.getTextOfLatestToast()}")
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
@@ -213,6 +224,7 @@ class ReaderFlowTest {
         assertEquals("content", uri.scheme)
         assertEquals("${app.packageName}.fileprovider", uri.authority)
         assertEquals(listOf("exports", output.name), uri.pathSegments)
+        click("返回阅读")
         click("橡皮擦")
         stroke(page, 110f, 125f, 215f)
         assertTrue(page.inkPadView.strokes.isEmpty())
@@ -222,6 +234,22 @@ class ReaderFlowTest {
         assertEquals(hash, info!!.docHash)
         assertTrue(page.inkPadView.strokes.isEmpty())
         assertEquals(ColorBarPopup.PALETTE[1], page.getHighlightsOnPage().single().color)
+    }
+
+    private fun doubleTapZoom() {
+        val zoom = workspace.descendants.filterIsInstance<TextView>().single { it.contentDescription == "双击适应宽度" }
+        assertTrue(zoom.isShown)
+        val now = SystemClock.uptimeMillis()
+        for (down in listOf(now, now + 120)) {
+            for (phase in 0..1) {
+                val event = MotionEvent.obtain(down, down + 20L * phase, phase, 20f, 24f, 0)
+                zoom.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            if (down == now) assertFalse(zoom.text == "100%")
+        }
+        idle(400)
+        assertEquals("100%", zoom.text.toString())
     }
 
     @Test fun panelChangesAndResizeKeepReadingAnchor() {
@@ -240,7 +268,9 @@ class ReaderFlowTest {
         click("笔记")
         click("放大")
         assertTrue(page.width > width)
-        click("适应宽度")
+        assertFalse(workspace.title.isClickable || (workspace.title.parent as View).isClickable)
+        doubleTapZoom()
+        assertTrue(page.width <= width)
         scroll.scrollTo(0, 260)
         idle()
         val before = scroll.scrollY / page.getScalePxPerPt()
@@ -391,7 +421,7 @@ class ReaderFlowTest {
         click(note.quotedText)
         assertTrue(editor().text.contains("注意力机制"))
         click("删除")
-        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        click("移至回收站", dialog())
         await("remove note and highlight") { db.getIndexes(id).isEmpty() }
         assertTrue(page.getHighlightsOnPage().isEmpty())
     }
@@ -453,9 +483,10 @@ class ReaderFlowTest {
         click("文献库")
         fun create(action: String, name: String) {
             click(action)
-            val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-            (dialog.window!!.decorView as ViewGroup).descendants.filterIsInstance<EditText>().single().setText(name)
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            val dialog = dialog()
+            dialog.descendants.filterIsInstance<EditText>().single().setText(name)
+            if (action == "新建子目录") screenshot("folder", dialog)
+            click("创建目录", dialog)
             await(name) { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == name } }
             click(name)
         }
@@ -504,6 +535,112 @@ class ReaderFlowTest {
         assertEquals(imported.docHash, info!!.docHash)
         assertEquals(1, File(app.filesDir, "imported_pdfs").listFiles()!!.size)
         assertEquals(1, page.getHighlightsOnPage().size)
+    }
+
+    @Test fun libraryMetadataReferenceTagsAndTrashReturnToReader() {
+        start()
+        val hash = info!!.docHash
+        click("文献库")
+        await("inspector") { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text == "编辑条目" } }
+        click("编辑条目")
+        val form = dialog()
+        fun field(label: String) = form.descendants.filterIsInstance<EditText>().single { it.contentDescription == label }
+        field("标题").setText("Natural language processing")
+        field("作者").setText("张绮、Wang")
+        field("DOI").setText("10.1000/182")
+        field("索引标签").setText("算法/语义，阅读")
+        click("更多字段 · 卷期、出版社、网址与引用", form)
+        field("出版地点").setText("南京")
+        click("保存条目", form)
+        await("metadata") { info?.metadata?.get(PaperField.PLACE) == "南京" }
+        assertTrue(info!!.metadata.matchesTag("算法"))
+        click("语义")
+        click("保存搜索")
+        val save = dialog()
+        save.descendants.filterIsInstance<EditText>().single().setText("语义论文")
+        click("保存搜索", save)
+        await("saved search") { root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text == "语义论文" } }
+        click("语义论文")
+        click("翻译参考")
+        val ref = dialog()
+        click("一键提取全文术语", ref)
+        val terms = ref.descendants.filterIsInstance<EditText>().single()
+        await("full glossary") { terms.text.isNotEmpty() }
+        terms.setText("attention = 注意力机制")
+        screenshot("paper-reference", ref)
+        click("应用到翻译", ref)
+        await("paper reference") { info?.metadata?.reference?.terms?.get("attention") == "注意力机制" }
+        val hint = QwenMtContextStore.PageContextHint(documentId = hash).withPaper(info!!)
+        assertEquals("注意力机制", QwenMtContextStore.buildTerms(app, "attention", hint).first().second)
+        assertTrue(QwenMtContextStore.buildDomains(app, "attention", hint).contains(info!!.title))
+        val local = QwenMtContextStore.localContext(app, "attention", hint)!!
+        assertTrue(local.contextText.contains(info!!.title))
+        assertEquals("注意力机制", local.terms.first().second)
+        assertFalse(QwenMtContextStore.buildDomains(app, "attention", QwenMtContextStore.PageContextHint())
+            .contains(info!!.title))
+        screenshot("library-details")
+        click("移至回收站")
+        click("移至回收站", dialog())
+        await("in trash") { db.trashItems().size == 1 && info == null }
+        click("回收站")
+        click("Natural language processing")
+        click("还原", dialog())
+        await("restored") { db.trashItems().isEmpty() }
+        click("全部文献")
+        click("Natural language processing")
+        await("reopen") { info?.docHash == hash && page.hasPageText() }
+        assertEquals("张绮、Wang", info!!.metadata[PaperField.AUTHOR])
+        assertEquals("注意力机制", info!!.metadata.reference.terms["attention"])
+    }
+
+    @Test fun backupPickerRoundTripAndSnapshotRestore() {
+        start()
+        val original = info!!
+        highlight(2)
+        click("文献库")
+        click("备份与还原")
+        val backup = dialog()
+        screenshot("backup", backup)
+        click("导出全部内容", backup)
+        val request = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, request.intent.action)
+        assertEquals("application/zip", request.intent.type)
+        val uri = Uri.parse("content://test/portable.zip")
+        val bytes = ByteArrayOutputStream()
+        shadowOf(app.contentResolver).registerOutputStreamSupplier(uri) { bytes }
+        shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        fun result(label: String) = await(label) {
+            val modal = ShadowDialog.getLatestDialog()
+            modal?.isShowing == true && (modal.window!!.decorView as ViewGroup).descendants.filterIsInstance<TextView>()
+                .any { it.text.toString() == label }
+        }
+        result("导出完成")
+        assertTrue(bytes.size() > 500)
+        ShadowDialog.getLatestDialog().dismiss()
+        click("移至回收站")
+        click("移至回收站", dialog())
+        await("in trash") { db.trashItems().isNotEmpty() }
+        click("备份与还原")
+        click("还原备份", dialog())
+        val restore = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, restore.intent.action)
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { bytes.toByteArray().inputStream() }
+        shadowOf(activity).callOnActivityResult(restore.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        idle()
+        click("确认还原", dialog())
+        result("还原完成")
+        ShadowDialog.getLatestDialog().dismiss()
+        assertEquals(original.docHash, db.listDocs().single().docHash)
+        assertEquals(ColorBarPopup.PALETTE[2], db.getIndexes(original.docHash).single().color)
+        click("备份与还原")
+        val snapshots = dialog()
+        await("before restore copy") { snapshots.descendants.filterIsInstance<TextView>().any { it.text.endsWith("·  还原前") } }
+        click(snapshots.descendants.filterIsInstance<TextView>().first { it.text.endsWith("·  还原前") }.text.toString(), snapshots)
+        click("确认还原", dialog())
+        result("还原完成")
+        assertTrue(db.listDocs().isEmpty())
+        assertEquals(original.docHash, db.trashItems().single().document)
+        ShadowDialog.getLatestDialog().dismiss()
     }
 
     @Test fun settingsZoomAndLastStrokePersist() {
@@ -680,7 +817,7 @@ class ReaderFlowTest {
     @Test fun globalScanRequiresBothPermissionsAndRefreshesAfterReturning() {
         controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         idle()
-        click("阅读设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
+        click("文库设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
         click("全局悬浮扫译", dialog())
         val scan = dialog()
         fun hasText(text: String) = scan.descendants.filterIsInstance<TextView>().any { it.text.toString().contains(text) }
@@ -732,7 +869,7 @@ class ReaderFlowTest {
         assertEquals("混元本地", config.displayLabel(app))
         assertFalse(config.isPaperContextEnabled(app))
         assertFalse(config.isTmEnabled(app))
-        click("阅读设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
+        click("文库设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
         val preferences = dialog()
         assertFalse(preferences.descendants.filterIsInstance<TextView>().any { it.text.toString() == "导出带批注的 PDF" })
         click("翻译设置", preferences)

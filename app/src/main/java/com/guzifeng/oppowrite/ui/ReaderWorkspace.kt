@@ -2,6 +2,7 @@ package com.guzifeng.oppowrite.ui
 
 import android.content.Context
 import android.text.TextUtils
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -20,7 +21,6 @@ internal class ReaderWorkspace(
     val inspector: View,
     tools: View,
     openLibrary: () -> Unit,
-    export: () -> Unit,
     settings: () -> Unit
 ) : FrameLayout(context) {
     private enum class Side { LEFT, RIGHT }
@@ -48,7 +48,6 @@ internal class ReaderWorkspace(
     }
     private val left = context.icon(R.drawable.ic_panel_left, "目录与页面") { toggle(Side.LEFT) }
     private val right = context.icon(R.drawable.ic_panel_right, "笔记、翻译与预览") { toggle(Side.RIGHT) }
-    private val share = context.icon(R.drawable.ic_share, "导出批注 PDF", export)
     private val library = context.icon(R.drawable.ic_library, "文献库", openLibrary)
     private val libraryLabel = context.caption("文献库", 14f, Glass.ink, true).apply {
         val book = context.getDrawable(R.drawable.ic_library)?.mutate()
@@ -72,12 +71,10 @@ internal class ReaderWorkspace(
             setPadding(context.px(9), 0, context.px(4), 0)
             addView(title)
             addView(page)
-            tooltipText = "翻页与缩放"
         }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
     }
     private val end = LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL
-        addView(share, context.px(48), context.px(48))
         addView(context.icon(R.drawable.ic_settings_2, "阅读设置", settings), context.px(48), context.px(48))
         addView(this@ReaderWorkspace.right, context.px(48), context.px(48))
     }
@@ -88,32 +85,25 @@ internal class ReaderWorkspace(
 
     private val zoom = context.caption("100%", 13f, Glass.ink, true).apply {
         gravity = Gravity.CENTER
-        contentDescription = "适应宽度"
-        tooltipText = "适应宽度"
+        contentDescription = "双击适应宽度"
+        tooltipText = "双击适应宽度"
     }
     private val zoomBar = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
 
-    fun setReadingActions(fit: () -> Unit, scale: (Float) -> Unit, turn: (Int) -> Unit) {
+    fun setReadingActions(fit: () -> Unit, scale: (Float) -> Unit) {
         zoomBar.addView(context.icon(R.drawable.ic_minus, "缩小") { scale(1f / 1.2f) }, context.px(44), context.px(44))
+        val detector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                zoom.performClick()
+                return true
+            }
+        })
+        // Touch needs a double tap. Accessibility and keyboard activation use performClick directly.
         zoom.setOnClickListener { fit() }
+        zoom.setOnTouchListener { _, event -> detector.onTouchEvent(event); true }
         zoomBar.addView(zoom, context.px(54), context.px(48))
         zoomBar.addView(context.icon(R.drawable.ic_plus, "放大") { scale(1.2f) }, context.px(44), context.px(44))
-        (title.parent as View).setOnClickListener { anchor ->
-            android.widget.PopupMenu(context, anchor).apply {
-                listOf("上一页", "下一页", "放大", "缩小", "适应宽度").forEachIndexed { i, text -> menu.add(0, i, i, text) }
-                setOnMenuItemClickListener {
-                    when (it.itemId) {
-                        0 -> turn(-1)
-                        1 -> turn(1)
-                        2 -> scale(1.2f)
-                        3 -> scale(1f / 1.2f)
-                        4 -> fit()
-                    }
-                    true
-                }
-                show()
-            }
-        }
     }
 
     fun updatePage(label: String, percent: Int) {
@@ -241,14 +231,18 @@ internal class ReaderWorkspace(
         val namedLibrary = w >= context.px(1150) || (spec.stacked && w >= context.px(600))
         library.visibility = if (namedLibrary) GONE else VISIBLE
         libraryLabel.visibility = if (namedLibrary) VISIBLE else GONE
-        val compact = w < context.px(410)
-        share.visibility = if (compact) GONE else VISIBLE
-        val actions = context.px(if (compact) 96 else 144)
+        val compact = w < context.px(480)
+        val zoomWidth = context.px(if (compact) 54 else 142)
+        for (i in 0 until zoomBar.childCount) {
+            val child = zoomBar.getChildAt(i)
+            if (child !== zoom) child.visibility = if (compact) GONE else VISIBLE
+        }
+        val actions = context.px(96)
         val dockW = minOf(w - gap * 2, context.px(366))
         val dockLeftEdge = (w - dockW) / 2
-        place(start, (if (spec.stacked) w - actions - gap else dockLeftEdge) - gap, bar, gap, context.px(9))
+        place(start, (if (spec.stacked) w - actions - gap - zoomWidth else dockLeftEdge) - gap, bar, gap, context.px(9))
         place(end, actions, bar, w - gap - actions, context.px(9))
-        place(zoomBar, context.px(142), bar, w - gap - actions - context.px(158), context.px(9), w >= context.px(1040))
+        place(zoomBar, zoomWidth, bar, w - gap - actions - zoomWidth, context.px(9))
         place(toolsDock, dockW, bar, dockLeftEdge, context.px(if (spec.stacked) 60 else 9))
         val x1 = if (docked && l) spec.navigation + 2 * gap else gap
         val x2 = w - if (docked && r) spec.inspector + 2 * gap else gap

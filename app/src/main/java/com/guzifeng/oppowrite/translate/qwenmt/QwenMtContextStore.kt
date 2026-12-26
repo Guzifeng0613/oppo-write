@@ -2,6 +2,9 @@ package com.guzifeng.oppowrite.translate.qwenmt
 
 import android.content.Context
 import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.data.PaperField
+import com.guzifeng.oppowrite.data.PdfDocInfo
+import com.guzifeng.oppowrite.translate.hymt.HyMtPrompt
 import com.guzifeng.oppowrite.data.savePairs
 import com.guzifeng.oppowrite.data.termPairs
 import com.guzifeng.oppowrite.data.transaction
@@ -50,7 +53,29 @@ class DocumentContextBucket(capacityPerDoc: Int = 30) {
  * 管理自定义论文术语表（持久化）与上下文信息收集（论文标题、邻近页文本、最近已译句对）。
  */
 object QwenMtContextStore {
-    data class PageContextHint(val docTitle: String = "", val nearbyText: String = "", val abstractSnippet: String = "", val precedingText: String = "", val documentId: String = "")
+    data class PageContextHint(
+        val docTitle: String = "", val nearbyText: String = "", val abstractSnippet: String = "",
+        val precedingText: String = "", val documentId: String = "",
+        val reference: String = "", val terms: Map<String, String> = emptyMap()
+    ) {
+        fun withPaper(doc: PdfDocInfo): PageContextHint {
+            require(documentId == doc.docHash)
+            val meta = doc.metadata
+            val selection = meta.reference
+            if (!selection.enabled) return this
+            fun clean(text: String, limit: Int) = text.replace(Regex("\\s+"), " ").trim().take(limit)
+            val passage = buildList {
+                if (selection.title) add("Title: " + clean(doc.title, 110))
+                if (selection.keywords) add("Keywords: " + clean(meta[PaperField.KEYWORDS], 110))
+                val topics = selection.terms.filterValues(String::isBlank).keys
+                if (topics.isNotEmpty()) add("Topics: " + clean(topics.joinToString(", "), 120))
+                if (selection.abstract) add("Abstract: " + clean(meta[PaperField.ABSTRACT], 330))
+            }.joinToString(". ")
+            // Explicit paper choices take precedence over automatic title and abstract extraction.
+            return copy(docTitle = "", abstractSnippet = "", reference = passage,
+                terms = selection.terms.filterValues(String::isNotBlank))
+        }
+    }
 
     fun recordTranslatedPair(context: Context, docKey: String, src: String, dst: String) {
         if (docKey.isBlank() || !QwenMtConfig.isTmEnabled(context)) return
@@ -116,9 +141,23 @@ object QwenMtContextStore {
         setCustomTerms(context, emptyList())
     }
 
-    fun buildTerms(context: Context, text: String): List<Pair<String, String>> {
-        if (!QwenMtConfig.isTermsEnabled(context)) return emptyList()
-        return QwenMtRequestBuilder.selectTerms(text, getCustomTerms(context), QwenMtRequestBuilder.BUILTIN_TERMS)
+    fun buildTerms(context: Context, text: String, hint: PageContextHint = PageContextHint(),
+                   local: Boolean = false): List<Pair<String, String>> {
+        val enabled = QwenMtConfig.isTermsEnabled(context) && (!local || QwenMtConfig.isLocalEnhanceEnabled(context))
+        val limit = if (local) 6 else 12
+        val preferred = QwenMtRequestBuilder.selectTerms(text, hint.terms.toList(), emptyList(), limit)
+        if (!enabled || preferred.size == limit) return preferred
+        val defaults = QwenMtRequestBuilder.selectTerms(text, getCustomTerms(context), maxCount = limit)
+        return (preferred + defaults).distinctBy { it.first.lowercase() }.take(limit)
+    }
+
+    fun localContext(context: Context, text: String, hint: PageContextHint): HyMtPrompt.EnhancementInput? {
+        val terms = buildTerms(context, text, hint, local = true)
+        val preceding = if (QwenMtConfig.isLocalEnhanceEnabled(context) && QwenMtConfig.isPaperContextEnabled(context)) {
+            hint.precedingText.ifBlank { HyMtPrompt.firstCompleteSentence(hint.abstractSnippet, 220) }
+        } else ""
+        val passage = listOf(hint.reference, preceding).filter(String::isNotBlank).joinToString("\n").take(720)
+        return HyMtPrompt.EnhancementInput(terms, passage).takeIf { terms.isNotEmpty() || passage.isNotBlank() }
     }
 
     fun buildTmList(context: Context, docKey: String, text: String): List<Pair<String, String>> {
@@ -128,6 +167,13 @@ object QwenMtContextStore {
     }
 
     fun buildDomains(context: Context, text: String, hint: PageContextHint): String {
+        val automatic = automaticDomains(context, text, hint)
+        if (hint.reference.isBlank()) return automatic
+        return listOf("Use the following bibliographic context for this passage. " + hint.reference, automatic)
+            .filter(String::isNotBlank).joinToString(" ").take(1500)
+    }
+
+    private fun automaticDomains(context: Context, text: String, hint: PageContextHint): String {
         val domainOn = QwenMtConfig.isDomainEnabled(context)
         val paperCtxOn = QwenMtConfig.isPaperContextEnabled(context)
         if (!domainOn && !paperCtxOn) return ""
