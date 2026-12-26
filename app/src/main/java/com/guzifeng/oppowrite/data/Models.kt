@@ -125,9 +125,11 @@ data class InkStroke(
     val color: Int,
     val widthPt: Float,
     val points: MutableList<PointF>,
-    val isNormalized: Boolean = false
+    val isNormalized: Boolean = false,
+    /** 归一化笔迹书写时的画布宽高比（w/h）；0f 表示旧数据未记录，用于等比缩放防止拉伸变形 */
+    val refAspect: Float = 0f
 ) {
-    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized)
+    fun copyDeep(): InkStroke = InkStroke(color, widthPt, points.map { PointF(it.x, it.y) }.toMutableList(), isNormalized, refAspect)
 }
 
 /** 荧光索引（一条划词高亮及其多格式批注）。 */
@@ -162,7 +164,7 @@ data class InkIndex(
     }
 
     /** 右侧索引栏显示的批注摘要。 */
-    fun notePreview(): String {
+    fun notePreview(includeIcon: Boolean = true): String {
         val stripRich = noteRichHtml.replace(Regex("<[^>]+>"), "").trim()
         val candidates = listOf(
             lastFormat to when (lastFormat) {
@@ -186,7 +188,7 @@ data class InkIndex(
             NoteFormat.IMAGE -> "🖼 "
             NoteFormat.INK -> "✍ "
         }
-        return prefixIcon + best.second.replace(Regex("\\s+"), " ").take(60)
+        return (if (includeIcon) prefixIcon else "") + best.second.replace(Regex("\\s+"), " ").take(60)
     }
 }
 

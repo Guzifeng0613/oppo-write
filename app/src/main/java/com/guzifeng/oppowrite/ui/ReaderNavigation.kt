@@ -1,0 +1,171 @@
+package com.guzifeng.oppowrite.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.text.TextUtils
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.widget.BaseAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import com.guzifeng.oppowrite.R
+import com.guzifeng.oppowrite.pdf.Chapter
+import com.guzifeng.oppowrite.pdf.PdfDoc
+import com.guzifeng.oppowrite.pdf.PdfEngine
+import com.guzifeng.oppowrite.pdf.readOutline
+import com.guzifeng.oppowrite.util.WorkThreads
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal class ReaderNavigation(
+    context: Context, private val scope: CoroutineScope,
+    private val jump: (Int, Float) -> Unit
+) : LinearLayout(context) {
+    private val list = ListView(context)
+    private val counter = context.caption("", 13f, Glass.muted)
+    private var document: PdfDoc? = null
+    private var page = 0
+    private var offset = 0f
+    private var chapters = emptyList<Chapter>()
+    private var selected = 0
+    private var loading: Job? = null
+    private val thumbnails = object : LruCache<Int, Bitmap>(6 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
+    }
+    private val tabs = Segments(context, listOf("目录", "页面")) { refreshList() }
+    private val pages get() = tabs.selected == 1
+    private val adapter = object : BaseAdapter() {
+        override fun getCount() = if (pages) document?.pageCount ?: 0 else chapters.size
+        override fun getItem(position: Int) = if (pages) Chapter("第 ${position + 1} 页", position, 0) else chapters[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getViewTypeCount() = 2
+        override fun getItemViewType(position: Int) = tabs.selected
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val cell = convertView as? Cell ?: Cell(pages)
+            cell.bind(getItem(position), selected == position)
+            return cell
+        }
+    }
+
+    init {
+        orientation = VERTICAL
+        setPadding(context.px(12), context.px(14), context.px(12), context.px(8))
+        addView(tabs, MATCH_PARENT, context.px(44))
+        list.apply {
+            divider = null
+            isVerticalScrollBarEnabled = false
+            adapter = this@ReaderNavigation.adapter
+            setOnItemClickListener { _, _, pos, _ ->
+                val chapter = this@ReaderNavigation.adapter.getItem(pos)
+                jump(chapter.page, chapter.offsetPt)
+            }
+        }
+        addView(list, LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = context.px(12) })
+        addView(View(context).apply { setBackgroundColor(Glass.line) }, MATCH_PARENT, 1)
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            addView(context.icon(R.drawable.ic_chevron_left, "上一页") { jump(page - 1, 0f) }, context.px(48), context.px(48))
+            counter.gravity = Gravity.CENTER
+            addView(counter, LayoutParams(0, MATCH_PARENT, 1f))
+            addView(context.icon(R.drawable.ic_chevron_right, "下一页") { jump(page + 1, 0f) }, context.px(48), context.px(48))
+        }, MATCH_PARENT, context.px(52))
+    }
+
+    fun bind(doc: PdfDoc?, current: Int) {
+        loading?.cancel()
+        document = doc
+        thumbnails.evictAll()
+        chapters = emptyList()
+        page = current
+        offset = 0f
+        tabs.select(0)
+        tabs.getChildAt(0).isEnabled = false
+        refreshList()
+        if (doc == null) return
+        loading = scope.launch {
+            val outline = withContext(WorkThreads.io) { runCatching { doc.readOutline() }.getOrDefault(emptyList()) }
+            if (document !== doc) return@launch
+            chapters = outline
+            val toc = tabs.getChildAt(0)
+            toc.isEnabled = outline.isNotEmpty()
+            toc.alpha = if (toc.isEnabled) 1f else .45f
+            if (outline.isEmpty()) tabs.select(1)
+            refreshList()
+        }
+    }
+
+    private fun refreshList() {
+        selected = -1
+        update(page, offset)
+    }
+
+    fun update(current: Int, yPt: Float) {
+        page = current
+        offset = yPt
+        val next = if (pages) page else chapters.indexOfLast {
+            it.page < page || it.page == page && it.offsetPt <= yPt + 1f
+        }.coerceAtLeast(0)
+        val count = document?.pageCount ?: 0
+        val label = if (count == 0) "" else "${current + 1} / $count"
+        if (counter.text != label) counter.text = label
+        if (next == selected) return
+        selected = next
+        adapter.notifyDataSetChanged()
+        if (next !in list.firstVisiblePosition..list.lastVisiblePosition) list.setSelection(next)
+    }
+
+    private inner class Cell(private val thumbnail: Boolean) : LinearLayout(this@ReaderNavigation.context) {
+        val number = context.caption("", 12f, Glass.muted)
+        val name = context.caption("", 13.5f)
+        val image = ImageView(context)
+        var task: Job? = null
+        init {
+            orientation = if (thumbnail) VERTICAL else HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (thumbnail) {
+                image.scaleType = ImageView.ScaleType.FIT_CENTER
+                addView(image, MATCH_PARENT, context.px(148))
+                name.gravity = Gravity.CENTER
+            }
+            name.maxLines = 2
+            name.ellipsize = TextUtils.TruncateAt.END
+            addView(name, if (thumbnail) LayoutParams(MATCH_PARENT, context.px(28)) else LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            if (!thumbnail) {
+                number.setPadding(context.px(6), 0, 0, 0)
+                addView(number)
+            }
+            minimumHeight = context.px(48)
+        }
+
+        fun bind(chapter: Chapter, active: Boolean) {
+            setPadding(context.px(11 + chapter.depth.coerceAtMost(3) * 8), context.px(9), context.px(11), context.px(9))
+            background = if (active) context.surface(0xceffffff.toInt(), 13, Color.WHITE) else null
+            name.text = chapter.title
+            number.text = (chapter.page + 1).toString()
+            number.setTextColor(if (active) Glass.blue else Glass.muted)
+            name.setTextColor(if (active) Glass.blue else Glass.ink)
+            name.typeface = if (active) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+            if (!thumbnail) return
+            task?.cancel()
+            val doc = document ?: return
+            val cached = thumbnails.get(chapter.page)
+            image.setImageBitmap(cached)
+            if (cached == null) task = scope.launch {
+                val bitmap = withContext(WorkThreads.render) {
+                    runCatching { PdfEngine.renderPage(doc, chapter.page, context.px(132).coerceAtMost(360)) }.getOrNull()
+                } ?: return@launch
+                if (document === doc) {
+                    thumbnails.put(chapter.page, bitmap)
+                    image.setImageBitmap(bitmap)
+                }
+            }
+        }
+    }
+}

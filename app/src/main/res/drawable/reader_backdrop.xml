@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Diffuse light behind the glass panels. The PDF and ink layers stay opaque. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape>
+            <gradient android:angle="315" android:startColor="#CCDEFF"
+                android:centerColor="#E2ECF6" android:endColor="#DCDDF7"/>
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <gradient android:type="radial" android:centerX="0.03" android:centerY="0.82"
+                android:gradientRadius="65%p" android:startColor="#9FB0E9E7" android:endColor="#00B0E9E7"/>
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <gradient android:type="radial" android:centerX="0.91" android:centerY="0.13"
+                android:gradientRadius="60%p" android:startColor="#BEBCCBFF" android:endColor="#00BCCBFF"/>
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <gradient android:type="radial" android:centerX="0.97" android:centerY="0.94"
+                android:gradientRadius="55%p" android:startColor="#9DEACBF9" android:endColor="#00EACBF9"/>
+        </shape>
+    </item>
+</layer-list>
