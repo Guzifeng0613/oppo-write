@@ -1,19 +1,27 @@
 package com.guzifeng.oppowrite.ui.popup
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
+import android.os.Build
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import com.guzifeng.oppowrite.data.InkStroke
+import com.guzifeng.oppowrite.stylus.PalmRejectionGuard
+import com.guzifeng.oppowrite.stylus.TouchRoutingPolicy
 
 /**
- * 批注浮窗内嵌的轻量手写画布（不引用 InkPadView，避免跨组依赖）。
- * 笔画坐标按画布宽高归一化到 0..1（[InkStroke.isNormalized] = true），绘制时乘回宽高。
+ * 右栏「书写」横线纸手写板（原生高性能手写引擎）：
+ * - 读取 MotionEvent 全部历史采样点（高采样率手写笔不丢点、不折线）；
+ * - 严格追踪 activePointerId，手掌/第二根手指落下绝不串线、不提前截断笔迹；
+ * - 复用 PalmRejectionGuard 手掌/悬停冷却防误触，支持笔尾物理橡皮；
+ * - 预编译 Path 缓存，绘制阶段零 Path/PointF 对象分配，长笔记也流畅跟手；
+ * - 存储归一化坐标 (0..1) + 画布宽高比 refAspect，缩放或拖拽栏宽后几何比例不变形。
  */
 class InkNoteCanvas @JvmOverloads constructor(
     context: Context,
@@ -21,117 +29,445 @@ class InkNoteCanvas @JvmOverloads constructor(
     defStyle: Int = 0
 ) : View(context, attrs, defStyle) {
 
+    private class CachedStroke(val points: List<PointF>, val path: Path, val color: Int, val widthDp: Float)
+
     companion object {
-        val COLOR_BLACK = Color.parseColor("#111827")
-        val COLOR_RED = Color.parseColor("#DC2626")
-        val COLOR_BLUE = Color.parseColor("#2563EB")
+        val COLOR_BLACK = 0xff111827.toInt()
+        val COLOR_RED = 0xffdc2626.toInt()
+        val COLOR_BLUE = 0xff2563eb.toInt()
         val PALETTE = listOf(COLOR_BLACK, COLOR_RED, COLOR_BLUE)
+
+        /** 点到线段距离检测。 */
+        fun segmentHit(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float, radius: Float): Boolean {
+            val dx = x2 - x1
+            val dy = y2 - y1
+            val lenSq = dx * dx + dy * dy
+            if (lenSq < 1e-6f) {
+                val ddx = px - x1
+                val ddy = py - y1
+                return ddx * ddx + ddy * ddy <= radius * radius
+            }
+            val t = ((px - x1) * dx + (py - y1) * dy) / lenSq
+            val clamped = t.coerceIn(0f, 1f)
+            val projX = x1 + clamped * dx
+            val projY = y1 + clamped * dy
+            val ex = px - projX
+            val ey = py - projY
+            return ex * ex + ey * ey <= radius * radius
+        }
+
+        /** Keep the entire original board centered so independently saved strokes stay aligned. */
+        fun fitNormalizedCoords(
+            coordsList: List<List<FloatArray>>,
+            refAspects: List<Float>,
+            targetAspect: Float
+        ): List<List<FloatArray>> {
+            val target = targetAspect.takeIf { it > 0f && it.isFinite() } ?: 1f
+            return coordsList.mapIndexed { i, line ->
+                val aspect = refAspects.getOrNull(i)?.takeIf { it > 0f && it.isFinite() } ?: target
+                val sx = minOf(1f, aspect / target)
+                val sy = minOf(1f, target / aspect)
+                line.map { floatArrayOf(.5f + (it[0] - .5f) * sx, .5f + (it[1] - .5f) * sy) }
+            }
+        }
+
+        /** 由归一化坐标点列构建平滑二次贝塞尔 Path（中点算法，供缓存构建与单测使用）。 */
+        fun buildSmoothPath(pts: List<PointF>, w: Float, h: Float, out: Path) {
+            out.reset()
+            if (pts.isEmpty()) return
+            out.moveTo(pts[0].x * w, pts[0].y * h)
+            if (pts.size == 1) return
+            for (i in 1 until pts.size) {
+                val prev = pts[i - 1]
+                val cur = pts[i]
+                val mx = (prev.x + cur.x) * 0.5f * w
+                val my = (prev.y + cur.y) * 0.5f * h
+                out.quadTo(prev.x * w, prev.y * h, mx, my)
+            }
+            val last = pts.last()
+            out.lineTo(last.x * w, last.y * h)
+        }
     }
 
-    private val strokes = mutableListOf<InkStroke>()
-    private var currentPoints = mutableListOf<PointF>()
-    private var currentColor = COLOR_BLACK
-    private val paint = Paint().apply {
-        isAntiAlias = true
+    var isEraser: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    var penColor: Int = COLOR_BLACK
+    var strokeWidth: Float = 2.6f
+    var fingerDrawingEnabled: Boolean = false
+    fun setColor(value: Int) { penColor = value; isEraser = false }
+    fun currentColor(): Int = penColor
+
+    private val strokes = ArrayList<InkStroke>()
+    private val strokePaths = ArrayList<CachedStroke>()
+    private val currentPoints = ArrayList<PointF>()
+    private val currentPath = Path()
+    private var currentColor: Int = penColor
+    private var currentWidth: Float = strokeWidth
+
+    private var activePointerId: Int = -1
+    private var activeSequenceEraser: Boolean = false
+    private var rejectingTouchSequence: Boolean = false
+
+    private val palmGuard = PalmRejectionGuard(context)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x13345888
+        strokeWidth = 1f
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val linesPath = Path()
 
-    private fun dp(d: Float): Float = d * resources.displayMetrics.density
-
-    fun setColor(color: Int) {
-        currentColor = color
+    init {
+        setBackgroundColor(Color.WHITE)
     }
 
-    fun currentColor(): Int = currentColor
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        cancelActiveInternal()
+        rebuildAllPaths(w.toFloat(), h.toFloat())
+        rebuildLinesPath(w.toFloat(), h.toFloat())
+    }
+
+    private fun rebuildLinesPath(w: Float, h: Float) {
+        linesPath.reset()
+        val step = 28f * resources.displayMetrics.density
+        var y = step
+        while (y < h) {
+            linesPath.moveTo(0f, y)
+            linesPath.lineTo(w, y)
+            y += step
+        }
+    }
+
+    private fun buildPathForStroke(s: InkStroke, w: Float, h: Float): CachedStroke {
+        val path = Path()
+        val density = resources.displayMetrics.density
+        val sw = (s.widthPt * density * 0.9f).coerceAtLeast(1.2f)
+        val points = if (s.refAspect <= 0f || w <= 0 || h <= 0 || s.refAspect == w / h) s.points
+        else fitNormalizedCoords(listOf(s.points.map { floatArrayOf(it.x, it.y) }), listOf(s.refAspect), w / h)
+            .single().map { PointF(it[0], it[1]) }
+        buildSmoothPath(points, w, h, path)
+        return CachedStroke(points, path, s.color, sw)
+    }
+
+    private fun rebuildAllPaths(w: Float, h: Float) {
+        strokePaths.clear()
+        synchronized(strokes) {
+            for (s in strokes) strokePaths.add(buildPathForStroke(s, w, h))
+        }
+    }
+
+    fun getStrokes(): List<InkStroke> = synchronized(strokes) { strokes.map { it.copyDeep() } }
+
+    fun setStrokes(list: List<InkStroke>) {
+        synchronized(strokes) {
+            strokes.clear()
+            strokes.addAll(list.map { it.copyDeep() })
+        }
+        cancelActiveInternal()
+        rebuildAllPaths(width.coerceAtLeast(1).toFloat(), height.coerceAtLeast(1).toFloat())
+        invalidate()
+    }
 
     fun undoLast() {
-        if (strokes.isNotEmpty()) {
-            strokes.removeAt(strokes.size - 1)
+        synchronized(strokes) {
+            if (strokes.isNotEmpty()) {
+                strokes.removeAt(strokes.size - 1)
+                if (strokePaths.isNotEmpty()) strokePaths.removeAt(strokePaths.size - 1)
+            }
+        }
+        invalidate()
+    }
+
+    fun clear() {
+        synchronized(strokes) {
+            strokes.clear()
+            strokePaths.clear()
+        }
+        cancelActiveInternal()
+        invalidate()
+    }
+
+    fun hasInk(): Boolean = synchronized(strokes) { strokes.isNotEmpty() }
+
+    private fun cancelActiveInternal() {
+        currentPoints.clear()
+        currentPath.reset()
+        activePointerId = -1
+        activeSequenceEraser = false
+    }
+
+    private fun eraseAtPx(px: Float, py: Float) {
+        val w = width.coerceAtLeast(1).toFloat()
+        val h = height.coerceAtLeast(1).toFloat()
+        val radiusPx = 14f * resources.displayMetrics.density
+        synchronized(strokes) {
+            var i = strokes.size - 1
+
+            while (i >= 0) {
+                val pts = strokePaths[i].points
+                var hit = false
+                if (pts.size == 1) {
+                    val dx = pts[0].x * w - px
+                    val dy = pts[0].y * h - py
+                    hit = dx * dx + dy * dy <= radiusPx * radiusPx
+                } else {
+                    for (j in 0 until pts.size - 1) {
+                        if (segmentHit(px, py, pts[j].x * w, pts[j].y * h, pts[j + 1].x * w, pts[j + 1].y * h, radiusPx)) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if (hit) {
+                    strokes.removeAt(i)
+                    if (i < strokePaths.size) strokePaths.removeAt(i)
+
+                }
+                i--
+            }
+
+        }
+    }
+
+    private fun appendSmoothPoint(nx: Float, ny: Float) {
+        val w = width.coerceAtLeast(1).toFloat()
+        val h = height.coerceAtLeast(1).toFloat()
+        val prev = currentPoints.lastOrNull()
+        currentPoints.add(PointF(nx, ny))
+        if (prev == null) {
+            currentPath.moveTo(nx * w, ny * h)
+        } else {
+            // 距离过近的点忽略避免重叠抖动，但已在 currentPoints 里保留用于形变计算无妨
+            val mx = (prev.x + nx) * 0.5f * w
+            val my = (prev.y + ny) * 0.5f * h
+            currentPath.quadTo(prev.x * w, prev.y * h, mx, my)
+        }
+    }
+
+    private fun isPalm(event: MotionEvent, index: Int): Boolean {
+        val tool = try { event.getToolType(index) } catch (_: Exception) { MotionEvent.TOOL_TYPE_UNKNOWN }
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER || tool == MotionEvent.TOOL_TYPE_MOUSE) return false
+        if (tool == 7) return true
+        val dpi = resources.displayMetrics.densityDpi.coerceAtLeast(120)
+        val major = maxOf(event.getTouchMajor(index), event.getTouchMinor(index))
+        val mm = major * 25.4f / dpi
+        return mm >= 10f
+    }
+
+    private fun isFlagCanceled(event: MotionEvent): Boolean =
+        Build.VERSION.SDK_INT >= 33 && (event.flags and MotionEvent.FLAG_CANCELED) != 0
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        palmGuard.onHoverEvent(event, width.toFloat(), height.toFloat())
+        return super.onHoverEvent(event)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        if (action == MotionEvent.ACTION_DOWN) rejectingTouchSequence = false
+        if (isFlagCanceled(event) && (action != MotionEvent.ACTION_POINTER_UP ||
+                event.getPointerId(event.actionIndex) == activePointerId)) {
+            cancelActiveInternal()
+            rejectingTouchSequence = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+            invalidate()
+            return true
+        }
+
+        if (rejectingTouchSequence) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                rejectingTouchSequence = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            return true
+        }
+
+        // 遵循项目统一原则：非系统 FLAG_CANCELED 的普通 CANCEL 保底提交已写笔迹，绝不凭空吞字
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (!isEraser && activePointerId != -1 && activeSequenceEraser.not()) {
+                if (TouchRoutingPolicy.shouldCommitStrokeOnCancel(hasFlagCanceled = false, hasActiveStroke = currentPoints.isNotEmpty())) {
+                    commitCurrentStroke()
+                } else {
+                    cancelActiveInternal()
+                }
+            } else if (activeSequenceEraser) {
+
+                cancelActiveInternal()
+            } else {
+                cancelActiveInternal()
+            }
+            parent?.requestDisallowInterceptTouchEvent(false)
+            invalidate()
+            return true
+        }
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                val tool = event.getToolType(0)
+                val stylus = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER || tool == MotionEvent.TOOL_TYPE_MOUSE
+                val palm = isPalm(event, 0) || palmGuard.shouldRejectTouch(event, 0, w, h)
+                if (!TouchRoutingPolicy.shouldConsumeInkDown(tool, palm, fingerDrawingEnabled) || (!stylus && palm)) {
+                    rejectingTouchSequence = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                parent?.requestDisallowInterceptTouchEvent(true)
+                startSequence(event, 0)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+
+                // 笔尖书写中落下第二根手指：忽略该手指，不打断当前笔迹
+                if (activePointerId != -1) return true
+                if (!rejectingTouchSequence && (isPalm(event, idx) || palmGuard.shouldRejectTouch(event, idx, w, h))) {
+                    rejectingTouchSequence = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (activePointerId == -1) return true
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0) return true
+                if (activeSequenceEraser) {
+                    // 橡皮沿历史点轨迹连续擦除，避免快速滑动漏擦
+                    for (hi in 0 until event.historySize) {
+                        eraseAtPx(event.getHistoricalX(idx, hi), event.getHistoricalY(idx, hi))
+                    }
+                    eraseAtPx(event.getX(idx), event.getY(idx))
+                    invalidate()
+                } else {
+                    for (hi in 0 until event.historySize) {
+                        appendSmoothPoint(
+                            (event.getHistoricalX(idx, hi) / w.coerceAtLeast(1f)).coerceIn(0f, 1f),
+                            (event.getHistoricalY(idx, hi) / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        )
+                    }
+                    appendSmoothPoint(
+                        (event.getX(idx) / w.coerceAtLeast(1f)).coerceIn(0f, 1f),
+                        (event.getY(idx) / h.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    )
+                    invalidate()
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIdx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+                if (activePointerId != -1 && event.getPointerId(upIdx) == activePointerId) {
+                    finishActiveSequence()
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (activePointerId == event.getPointerId(0) && !activeSequenceEraser) {
+                    appendSmoothPoint((event.x / w.coerceAtLeast(1f)).coerceIn(0f, 1f),
+                        (event.y / h.coerceAtLeast(1f)).coerceIn(0f, 1f))
+                }
+                finishActiveSequence()
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun startSequence(event: MotionEvent, pointerIndex: Int) {
+        cancelActiveInternal()
+        activePointerId = event.getPointerId(pointerIndex)
+        val tool = event.getToolType(pointerIndex)
+        activeSequenceEraser = isEraser || tool == MotionEvent.TOOL_TYPE_ERASER
+        if (activeSequenceEraser) {
+            eraseAtPx(event.getX(pointerIndex), event.getY(pointerIndex))
+            invalidate()
+        } else {
+            currentColor = penColor
+            currentWidth = strokeWidth
+            currentPath.reset()
+            currentPoints.clear()
+            val w = width.coerceAtLeast(1).toFloat()
+            val h = height.coerceAtLeast(1).toFloat()
+            appendSmoothPoint((event.getX(pointerIndex) / w).coerceIn(0f, 1f), (event.getY(pointerIndex) / h).coerceIn(0f, 1f))
             invalidate()
         }
     }
 
-    fun clear() {
-        strokes.clear()
+    private fun finishActiveSequence() {
+        if (activePointerId == -1) return
+        if (activeSequenceEraser) cancelActiveInternal() else {
+            commitCurrentStroke()
+            activePointerId = -1
+        }
+        invalidate()
+    }
+
+    private fun commitCurrentStroke() {
+        if (currentPoints.isNotEmpty()) {
+            val last = currentPoints.last()
+            val w = width.coerceAtLeast(1).toFloat()
+            val h = height.coerceAtLeast(1).toFloat()
+            currentPath.lineTo(last.x * w, last.y * h)
+            val ptsCopy = currentPoints.map { PointF(it.x, it.y) }.toMutableList()
+            val ar = w / h
+            val stroke = InkStroke(currentColor, currentWidth, ptsCopy, isNormalized = true, refAspect = ar)
+            val cached = buildPathForStroke(stroke, w, h)
+            synchronized(strokes) {
+                strokes.add(stroke)
+                strokePaths.add(cached)
+            }
+        }
         currentPoints.clear()
-        invalidate()
-    }
-
-    fun hasInk(): Boolean = strokes.isNotEmpty()
-
-    /** 导出归一化笔画列表（深拷贝）。 */
-    fun getStrokes(): List<InkStroke> = strokes.map { it.copyDeep() }
-
-    /** 载入归一化笔画。 */
-    fun setStrokes(list: List<InkStroke>) {
-        strokes.clear()
-        strokes.addAll(list.map { it.copyDeep() })
-        invalidate()
-    }
-
-    private fun normalize(x: Float, y: Float): PointF {
-        val w = width.coerceAtLeast(1).toFloat()
-        val h = height.coerceAtLeast(1).toFloat()
-        return PointF((x / w).coerceIn(0f, 1f), (y / h).coerceIn(0f, 1f))
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.action) {
-            MotionEvent.ACTION_DOWN -> {
-                currentPoints = mutableListOf(normalize(event.x, event.y))
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                currentPoints.add(normalize(event.x, event.y))
-                invalidate()
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (currentPoints.size >= 2) {
-                    strokes.add(
-                        InkStroke(
-                            color = currentColor,
-                            widthPt = 3f,
-                            points = currentPoints.map { PointF(it.x, it.y) }.toMutableList(),
-                            isNormalized = true
-                        )
-                    )
-                }
-                currentPoints.clear()
-                invalidate()
-                return true
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
-    private fun strokePath(points: List<PointF>): Path? {
-        if (points.size < 2) return null
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val path = Path()
-        path.moveTo(points[0].x * w, points[0].y * h)
-        for (i in 1 until points.size) {
-            path.lineTo(points[i].x * w, points[i].y * h)
-        }
-        return path
+        currentPath.reset()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        paint.strokeWidth = dp(3f)
-        for (stroke in strokes) {
-            paint.color = stroke.color
-            strokePath(stroke.points)?.let { canvas.drawPath(it, paint) }
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        canvas.drawPath(linesPath, linePaint)
+
+        synchronized(strokes) {
+            for (i in 0 until strokePaths.size) {
+                val cs = strokePaths[i]
+                strokePaint.color = cs.color
+                strokePaint.strokeWidth = cs.widthDp
+                if (cs.path.isEmpty || cs.points.size == 1) {
+                    val s = cs
+                    if (s.points.isNotEmpty()) {
+                        dotPaint.color = cs.color
+                        canvas.drawCircle(s.points[0].x * w, s.points[0].y * h, cs.widthDp * 0.5f, dotPaint)
+                    }
+                } else {
+                    canvas.drawPath(cs.path, strokePaint)
+                }
+            }
         }
-        if (currentPoints.isNotEmpty()) {
-            paint.color = currentColor
-            strokePath(currentPoints)?.let { canvas.drawPath(it, paint) }
+
+        if (activePointerId != -1 && !activeSequenceEraser) {
+            strokePaint.color = currentColor
+            strokePaint.strokeWidth = (currentWidth * resources.displayMetrics.density * 0.9f).coerceAtLeast(1.2f)
             if (currentPoints.size == 1) {
-                val p = currentPoints[0]
-                canvas.drawCircle(p.x * width, p.y * height, dp(1.5f), paint)
+                dotPaint.color = currentColor
+                canvas.drawCircle(currentPoints[0].x * w, currentPoints[0].y * h, strokePaint.strokeWidth * 0.5f, dotPaint)
+            } else if (!currentPath.isEmpty) {
+                canvas.drawPath(currentPath, strokePaint)
             }
         }
     }

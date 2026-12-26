@@ -40,6 +40,7 @@ import com.guzifeng.oppowrite.data.ReaderRepository
 import com.guzifeng.oppowrite.data.ReaderRepository.Source
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
+import com.guzifeng.oppowrite.pdf.ReadingFlowCore
 import com.guzifeng.oppowrite.gpu.GpuAccelActivity
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
 import com.guzifeng.oppowrite.stylus.OppoDoubleClickReceiver
@@ -47,6 +48,13 @@ import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
 import com.guzifeng.oppowrite.translate.ApiSettings
 import com.guzifeng.oppowrite.translate.TranslateMode
 import com.guzifeng.oppowrite.translate.TranslationManager
+import com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+import com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
+import com.guzifeng.oppowrite.translate.qwenmt.QwenMtMissingKeyException
+import com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor
+import com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode
+import com.guzifeng.oppowrite.ui.TranslationSettings
+import com.guzifeng.oppowrite.ui.TranslationPaneCallbacks
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.LibraryShelf
@@ -208,6 +216,8 @@ class MainActivity : Activity() {
     private var activeNoteEditor: NoteEditor? = null
     private var editingIndexId: String? = null
     private var activeTranslateText: String = ""
+    private lateinit var translationSettings: TranslationSettings
+    private var preferencesPanel: android.app.Dialog? = null
     private var pendingImageEditor: NoteEditor? = null
     private var selectedIndexId: String? = null
     private var currentPageVisible: Int = 0
@@ -325,6 +335,8 @@ class MainActivity : Activity() {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             backCallback = null
         }
+        preferencesPanel?.dismiss()
+        translationSettings.close()
         uiScope.cancel()
         try { doubleClickReceiver?.unregister(this) } catch (_: Exception) {}
         colorBarPopup?.dismiss()
@@ -402,6 +414,14 @@ class MainActivity : Activity() {
             workspace.closeDrawer()
             goToPage(page, offsetPt = offset)
         }
+        translationSettings = TranslationSettings(rootContainer, uiScope) {
+            translateJob?.cancel()
+            pendingTranslateAfterModel = null
+            inspector.translation.updateEngineBadge(QwenMtConfig.displayLabel(this))
+            if (activeTranslateText.isNotEmpty()) {
+                inspector.translation.show(activeTranslateText, "", "已切换引擎，点「重新翻译」继续")
+            }
+        }
         inspector = ReaderInspector(this,
             onOpen = ::jumpToIndex,
             onColor = { item, swatch ->
@@ -409,11 +429,16 @@ class MainActivity : Activity() {
                 showColorBarFor(item, Rect(xy[0], xy[1], xy[0] + swatch.width, xy[1] + swatch.height))
             },
             onTranslate = ::startTranslate,
-            onSelectText = {
-                toolMode = ToolMode.TRANSLATE
-                workspace.closeDrawer()
-                showLightToast("在论文上划过要翻译的文字")
-            },
+            translationCallbacks = TranslationPaneCallbacks(
+                selectText = {
+                    toolMode = ToolMode.TRANSLATE
+                    workspace.closeDrawer()
+                    showLightToast("在论文上划过要翻译的文字")
+                },
+                openSettings = ::showTranslationSettings,
+                switchEngine = ::showTranslationSettings,
+                retry = { if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText) }
+            ),
             getPage = { pageViews[currentPageVisible] },
             jump = { delta -> goToPage(currentPageVisible + delta) }
         )
@@ -533,6 +558,7 @@ class MainActivity : Activity() {
                     } catch (error: Exception) { showLightToast(error.message ?: "目录更新失败") }
                 }
             },
+            onSettings = ::showSettingsDialog,
             onClose = ::hideLeftShelf
         )
         rootContainer.addView(leftShelfOverlay, FrameLayout.LayoutParams(-1, -1))
@@ -754,6 +780,7 @@ class MainActivity : Activity() {
         userZoomFactor = bundle.info.zoomFactor.takeUnless { it == 1f }
         selectedIndexId = null
         inspector.reset()
+        inspector.translation.updateEngineBadge(QwenMtConfig.displayLabel(this))
         navigation.bind(bundle.doc, bundle.info.lastPage)
         val defaultScale = computeFitPxPerPt(firstSize.first)
         currentPxPerPt = userZoomFactor?.let { (defaultScale * it).coerceIn(0.5f, 6f) } ?: defaultScale
@@ -937,7 +964,8 @@ class MainActivity : Activity() {
         pv.callbacks = pageCallbacks
         pageTextCache[p]?.let { pv.setPageText(it) }
         pv.applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
-        pv.onMissingPageText = { pageView, pointsPt -> loadPageTextAndRetrySelection(pageView, pointsPt) }
+        pv.neighborPage = { pageViews[it] }
+        pv.onMissingPageText = ::loadPageTextAndRetrySelection
 
         outer.removeAllViews()
         val lp = FrameLayout.LayoutParams(wPx, hPx)
@@ -974,7 +1002,7 @@ class MainActivity : Activity() {
         try { outer?.removeView(pv) } catch (_: Throwable) {}
     }
 
-    private fun loadPageTextAndRetrySelection(pageView: PdfPageView, pointsPt: List<PointF>) {
+    private fun loadPageTextAndRetrySelection(pageView: PdfPageView, retry: () -> Unit) {
         val doc = pdfDoc ?: return
         val hash = currentDocInfo?.docHash ?: return
         val p = pageView.pageIndex
@@ -988,9 +1016,7 @@ class MainActivity : Activity() {
             navigation.indexText(p, model)
             pageViews[p]?.setPageText(model)
             // 若该页当前挂载的仍是同一 View 实例，立即重试识别该笔划过的区域
-            if (pageViews[p] === pageView && !model.text.isNullOrEmpty()) {
-                pageView.retrySelectionNow(pointsPt)
-            }
+            if (pageViews[p] === pageView) retry()
         }
     }
 
@@ -1186,7 +1212,20 @@ class MainActivity : Activity() {
 
     // ==================== 阅读设置 ====================
 
-    private fun showSettingsDialog() {
+    private fun openSettingsSafely(label: String, open: () -> Unit) {
+        if (isDestroyed || isFinishing) return
+        try {
+            open()
+        } catch (error: Exception) {
+            CrashLogger.record(applicationContext, Thread.currentThread(), error)
+            showLightToast("${label}暂时无法打开，请重试")
+        }
+    }
+
+    private fun showTranslationSettings() = openSettingsSafely("翻译设置", translationSettings::open)
+
+    private fun showSettingsDialog() = openSettingsSafely("阅读设置") {
+        if (preferencesPanel?.isShowing == true) return@openSettingsSafely
         val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer)
         val prefs = getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
         panel.section("书写与标记")
@@ -1217,6 +1256,10 @@ class MainActivity : Activity() {
 
         panel.section("翻译与性能")
         val model = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.status.value
+        panel.action("翻译设置", QwenMtConfig.displayLabel(this)) {
+            panel.dismiss()
+            showTranslationSettings()
+        }
         translateModeToggleView = panel.action("本地翻译模型", hyMtPhaseTag(model.phase)) { showLocalModelDialog() }
         panel.action("硬件加速与驱动") {
             panel.dismiss()
@@ -1225,12 +1268,18 @@ class MainActivity : Activity() {
         val logs = runCatching { CrashLogger.listCrashLogs(this).size }.getOrDefault(0)
         panel.action("崩溃日志", if (logs > 0) "${logs} 条" else "") { showCrashLogDialog() }
 
-        panel.section("文档")
-        panel.action("导出带批注的 PDF") {
-            panel.dismiss()
-            exportPdfWithAnnotations()
+        if (currentDocInfo != null && !shelfOpen) {
+            panel.section("文档")
+            panel.action("导出带批注的 PDF") {
+                panel.dismiss()
+                exportPdfWithAnnotations()
+            }
         }
-        panel.setOnDismissListener { translateModeToggleView = null }
+        preferencesPanel = panel
+        panel.setOnDismissListener {
+            preferencesPanel = null
+            translateModeToggleView = null
+        }
         panel.show()
     }
 
@@ -1274,8 +1323,8 @@ class MainActivity : Activity() {
     }
 
     private val pageCallbacks = object : PdfPageView.Callbacks {
-        override fun onHighlightDraftCreated(draft: InkIndex, anchorScreenRect: Rect) {
-            handleHighlightDraftCreated(draft, anchorScreenRect)
+        override fun onHighlightDraftCreated(drafts: List<InkIndex>, anchorScreenRect: Rect) {
+            handleHighlightDraftCreated(drafts, anchorScreenRect)
         }
 
         override fun onHighlightClicked(item: InkIndex, anchorInPageView: RectF) {
@@ -1308,32 +1357,37 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun handleHighlightDraftCreated(draft: InkIndex, anchorScreenRect: Rect) {
-        if (draft.docHash != currentDocInfo?.docHash) return
-        val pv = pageViews[draft.pageIndex] ?: return
+    private fun handleHighlightDraftCreated(drafts: List<InkIndex>, anchorScreenRect: Rect) {
+        val hash = currentDocInfo?.docHash ?: return
+        if (drafts.isEmpty() || drafts.any { it.docHash != hash }) return
+        val parts = drafts.map { (pageViews[it.pageIndex] ?: return) to it }
         colorBarPopup?.dismiss()
-        pv.previewSelection(draft.quads)
-        val bar = ColorBarPopup(pv)
+        parts.forEach { (page, draft) -> page.previewSelection(draft.quads) }
+        val bar = ColorBarPopup(parts.first().first)
         colorBarPopup = bar
         bar.show(anchorScreenRect,
-            translate = { startTranslate(draft.quotedText) },
-            onClose = { pv.previewSelection(emptyList()) }
+            translate = { startTranslate(ReadingFlowCore.joinWrappedLines(drafts.map { it.quotedText })) },
+            onClose = { parts.forEach { (page, _) -> page.previewSelection(emptyList()) } }
         ) { color ->
-            if (pageViews[draft.pageIndex] === pv) commitSelection(draft, color)
+            if (parts.all { (page, draft) -> pageViews[draft.pageIndex] === page }) {
+                commitSelection(drafts, color)
+            }
         }
     }
 
-    private fun commitSelection(draft: InkIndex, color: Int) {
-        // Allocate against the live index on the main thread. Two fast strokes cannot reuse
-        // the same sequence number while the first insert is waiting for SQLite.
-        val target = highlightById.values.firstOrNull {
-            it.pageIndex == draft.pageIndex && overlapRatio(it.quads, draft.quads) > 0.72f
-        } ?: draft.copy(seqNo = (highlightById.values.maxOfOrNull { it.seqNo } ?: 0) + 1)
-        target.color = color
-        highlightById[target.indexId] = target
-        persist(target)
+    private fun commitSelection(drafts: List<InkIndex>, color: Int) {
+        var seq = highlightById.values.maxOfOrNull { it.seqNo } ?: 0
+        val snapshots = drafts.map { draft ->
+            val target = highlightById.values.firstOrNull {
+                it.pageIndex == draft.pageIndex && overlapRatio(it.quads, draft.quads) > 0.72f
+            } ?: draft.copy(seqNo = ++seq)
+            target.color = color
+            highlightById[target.indexId] = target
+            target.snapshot()
+        }
+        writes.launch { writeSafely { db.upsertSelection(snapshots) } }
         refreshVisibleHighlights()
-        refreshIndexSidebar(highlightId = target.indexId)
+        refreshIndexSidebar(highlightId = snapshots.first().indexId)
     }
 
     private fun showColorBarFor(target: InkIndex, anchorScreenRect: Rect) {
@@ -1460,7 +1514,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ==================== 右栏本地翻译 ====================
+    // ==================== 右栏翻译 ====================
 
     private fun startTranslate(text: String) {
         activeTranslateText = text
@@ -1473,7 +1527,10 @@ class MainActivity : Activity() {
         val clean = text.trim()
         val pane = inspector.translation
         pendingTranslateAfterModel = null
-        pane.show(text, "", "混元模型准备中…")
+        val label = QwenMtConfig.displayLabel(this)
+        val online = QwenMtConfig.getEngineMode(this) == TranslationEngineMode.QWEN_MT
+        pane.updateEngineBadge(label)
+        pane.show(text, "", "$label · 准备中…")
         if (clean.isEmpty()) {
             pane.show(text, "", "没有可翻译的文字")
             return
@@ -1482,9 +1539,25 @@ class MainActivity : Activity() {
         translateJob?.cancel()
         com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.abortCurrentTranslation()
 
+        val info = currentDocInfo ?: return
+        val preferred = currentPageVisible
+        val contextOn = QwenMtConfig.isPaperContextEnabled(this)
+        val pages = if (contextOn) ((preferred - 2..preferred + 2) + listOf(0, 1))
+            .associateWith { pageTextCache[it]?.text.orEmpty() } else emptyMap()
         translateJob = uiScope.launch {
             try {
-                val (engineLabel, result) = TranslationManager.translateLocal(
+                val hint = if (contextOn) withContext(WorkThreads.compute) {
+                    val (_, page) = PaperContextExtractor.selectBestPageText(pages, preferred, clean)
+                    QwenMtContextStore.PageContextHint(
+                        info.title,
+                        PaperContextExtractor.extractSurroundingPassage(page, clean),
+                        PaperContextExtractor.extractAbstractSnippet(pages[0].orEmpty(), pages[1].orEmpty()),
+                        PaperContextExtractor.extractPrecedingContext(page, clean),
+                        info.docHash
+                    )
+                } else QwenMtContextStore.PageContextHint(documentId = info.docHash)
+                val (engineLabel, result) = TranslationManager.translateSmart(
+                    hint = hint,
                     context = this@MainActivity,
                     text = clean,
                     onStatus = { msg ->
@@ -1497,7 +1570,7 @@ class MainActivity : Activity() {
                     onPartial = { partial ->
                         mainHandler.post {
                             if (activeTranslateText == text && isActive) {
-                                pane.show(text, partial, "混元本地 · 翻译中")
+                                pane.show(text, partial, "$label · 翻译中")
                             }
                         }
                     }
@@ -1510,8 +1583,12 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
                 if (!isActive) return@launch
                 if (activeTranslateText == text) {
-                    val detail = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(t)
+                    val detail = if (online) t.message ?: "在线翻译失败，请检查网络和密钥"
+                        else com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.friendlyError(t)
                     when (t) {
+                        is QwenMtMissingKeyException -> pane.showError(
+                            text, "请填写百炼 API Key，或切回混元本地翻译。", "打开翻译设置", ::showTranslationSettings
+                        )
                         is com.guzifeng.oppowrite.translate.hymt.HyMtModelNotFoundException,
                         is com.guzifeng.oppowrite.translate.hymt.HyMtIncompatibleModelException -> {
                             pane.show(text, "", "需安装混元本地权重，请在弹出的窗口中下载或选择已有文件")

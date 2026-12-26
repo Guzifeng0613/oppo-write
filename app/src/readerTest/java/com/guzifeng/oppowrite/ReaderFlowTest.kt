@@ -149,8 +149,8 @@ class ReaderFlowTest {
         stroke(page, rect.left * s, rect.centerY() * s, rect.right * s)
     }
 
-    private fun hasPendingSelection(): Boolean {
-        val overlay = requireNotNull(field(page, "overlayView"))
+    private fun hasPendingSelection(view: PdfPageView = page): Boolean {
+        val overlay = requireNotNull(field(view, "overlayView"))
         return (field(overlay, "previewList") as List<*>).isNotEmpty()
     }
 
@@ -255,13 +255,13 @@ class ReaderFlowTest {
         assertTrue(scroll.scrollY >= page.height)
     }
 
-    private fun screenshot(name: String) {
+    private fun screenshot(name: String, target: View = root) {
         idle(350)
         val out = File("build/reports/reader", "$name.png")
         out.parentFile!!.mkdirs()
-        val bmp = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bmp)
-        root.draw(canvas)
+        target.draw(canvas)
         if (name == "selection") {
             val palette = popup("colorBarPopup")
             val xy = IntArray(2).also(palette::getLocationOnScreen)
@@ -281,6 +281,48 @@ class ReaderFlowTest {
     }
 
     private fun editor() = root.descendants.filterIsInstance<EditText>().single { it.isShown }
+
+    @Test fun inkBoardPreservesProportionsAndSupportsEraser() {
+        start()
+        highlight()
+        tapHighlight()
+        click("手写")
+        val board = root.descendants.filterIsInstance<InkNoteCanvas>().single()
+        stroke(board, 25f, 44f, 156f)
+        val first = board.getStrokes().single()
+        assertEquals(board.width.toFloat() / board.height, first.refAspect, .001f)
+        stroke(board, 30f, 44f, 170f, MotionEvent.TOOL_TYPE_ERASER)
+        assertFalse(board.hasInk())
+        stroke(board, 25f, 42f, 156f)
+        val noteEditor = (workspace.inspector as com.guzifeng.oppowrite.ui.ReaderInspector).editor
+        click("橡皮擦", noteEditor)
+        assertTrue(board.isEraser)
+        stroke(board, 30f, 42f, 170f)
+        assertFalse(board.hasInk())
+        click("蓝色", noteEditor)
+        assertFalse(board.isEraser)
+        stroke(board, 25f, 60f, 156f)
+        click("完成并保存")
+        await("ink saved after erasing") {
+            db.getIndexes(info!!.docHash).singleOrNull()?.inkStrokes?.singleOrNull()?.color == InkNoteCanvas.COLOR_BLUE
+        }
+    }
+
+    @Test fun coldSettingsAreVisibleBeforeTheHostIsMeasured() {
+        controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val preferences = com.guzifeng.oppowrite.ui.ReadingPreferences(activity, View(activity))
+        preferences.show()
+        try {
+            val decor = preferences.window!!.decorView
+            decor.measure(
+                View.MeasureSpec.makeMeasureSpec(840, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            assertTrue("heightless host collapsed settings", decor.measuredHeight > 40)
+        } finally {
+            preferences.dismiss()
+        }
+    }
 
     @Test fun richAndInkNotesSurviveReopenAndDelete() {
         start()
@@ -336,6 +378,7 @@ class ReaderFlowTest {
         assertArrayEquals(bytes, File(note.imagePaths.single()).readBytes())
         assertEquals(InkNoteCanvas.COLOR_BLUE, note.inkStrokes.single().color)
         assertTrue(note.inkStrokes.single().isNormalized)
+        assertTrue(note.inkStrokes.single().refAspect > 0f)
         assertEquals(id, info!!.docHash)
         screenshot("landscape")
         click(note.quotedText)
@@ -543,5 +586,139 @@ class ReaderFlowTest {
         await("latest colour saved") {
             db.getIndexes(info!!.docHash).singleOrNull()?.color == ColorBarPopup.PALETTE.last()
         }
+    }
+
+    private fun dragAcrossPages(reverse: Boolean = false, cancel: Boolean = false): PdfPageView {
+        scroll.scrollTo(0, page.height - 280)
+        idle(300)
+        val second = root.descendants.filterIsInstance<PdfPageView>().single { it.pageIndex == 1 }
+        await("both pages mounted") { second.hasPageText() && second.height > 0 }
+        // Deterministic text near a real page break. Each page has its own measured origin.
+        fun setLine(view: PdfPageView, y: Float, text: String): List<Pair<Float, Float>> {
+            val chars = text.mapIndexed { i, ch ->
+                val x = 80f + i * 8f
+                com.guzifeng.oppowrite.data.CharBox(i, ch, x, y, x + 8, y + 12)
+            }
+            view.setPageText(com.guzifeng.oppowrite.data.PageTextModel(595f, 842f, chars, text))
+            val origin = IntArray(2).also(view::getLocationOnScreen)
+            val s = view.getScalePxPerPt()
+            return (0..12).map { i ->
+                (origin[0] + (80f + 8f * i * text.length / 12) * s) to (origin[1] + (y + 6f) * s)
+            }
+        }
+        val points = setLine(page, 796f, "Deep trans-") + setLine(second, 26f, "lation works")
+        val source = if (reverse) second else page
+        val loc = IntArray(2).also(source::getLocationOnScreen)
+        val time = SystemClock.uptimeMillis()
+        val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+        val path = if (reverse) points.asReversed() else points
+        path.forEachIndexed { i, xy ->
+            val action = when (i) {
+                0 -> MotionEvent.ACTION_DOWN
+                path.lastIndex -> if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val pt = MotionEvent.PointerCoords().apply {
+                x = xy.first - loc[0]
+                y = xy.second - loc[1]
+                pressure = 1f
+            }
+            val ev = MotionEvent.obtain(time, time + i * 9L, action, 1, arrayOf(props), arrayOf(pt),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+            try { assertTrue(source.dispatchTouchEvent(ev)) } finally { ev.recycle() }
+            if (i == path.lastIndex - 1) {
+                idle(40)
+                assertTrue(hasPendingSelection() && hasPendingSelection(second))
+            }
+        }
+        idle()
+        return second
+    }
+
+    @Test fun crossPageSelectionCancelsAndCommitsBothPagesOnlyOnColour() {
+        start()
+        val second = dragAcrossPages(cancel = true)
+        assertFalse(hasPendingSelection() || hasPendingSelection(second))
+        dragAcrossPages()
+        assertTrue(hasPendingSelection() && hasPendingSelection(second))
+        val hash = info!!.docHash
+        assertTrue(db.getIndexes(hash).isEmpty())
+        click("取消选区", popup("colorBarPopup"))
+        assertFalse(hasPendingSelection() || hasPendingSelection(second))
+        dragAcrossPages(reverse = true)
+        click("薄荷绿", popup("colorBarPopup"))
+        assertFalse(hasPendingSelection() || hasPendingSelection(second))
+        await("one highlight per page") { db.getIndexes(hash).size == 2 }
+        val highlights = db.getIndexes(hash).sortedBy { it.pageIndex }
+        assertEquals(listOf(0, 1), highlights.map { it.pageIndex })
+        assertEquals(listOf(1, 2), highlights.map { it.seqNo })
+        assertTrue(highlights.all { it.color == ColorBarPopup.PALETTE[1] && !it.hasAnyNote() })
+    }
+
+    @Test fun crossPageTranslationMergesInReadingOrderWithoutHighlights() {
+        start()
+        val phrase = "Deep translation works"
+        val key = "v2:hymt:${HyMtLocalEngine.targetLangCode() ?: "auto"}:$phrase"
+        db.putCachedTranslation(key, phrase, "跨页译文", "混元本地")
+        val second = dragAcrossPages(reverse = true)
+        click("翻译", popup("colorBarPopup"))
+        assertEquals(phrase, field(activity, "activeTranslateText"))
+        assertFalse(hasPendingSelection() || hasPendingSelection(second))
+        click("划词翻译")
+        dragAcrossPages()
+        assertEquals(phrase, field(activity, "activeTranslateText"))
+        assertTrue(db.getIndexes(info!!.docHash).isEmpty())
+    }
+
+    @Test fun librarySettingsAndTranslationAreOptIn() {
+        controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        idle()
+        fun dialog(): ViewGroup {
+            val window = ShadowDialog.getLatestDialog()
+            assertTrue(window.isShowing)
+            return (window.window!!.decorView as ViewGroup).also { assertTrue(it.height > 40) }
+        }
+        val config = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
+        assertEquals("混元本地", config.displayLabel(app))
+        assertFalse(config.isPaperContextEnabled(app))
+        assertFalse(config.isTmEnabled(app))
+        click("阅读设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
+        val preferences = dialog()
+        assertFalse(preferences.descendants.filterIsInstance<TextView>().any { it.text.toString() == "导出带批注的 PDF" })
+        click("翻译设置", preferences)
+        val settings = dialog()
+        screenshot("translation-settings", settings)
+        click("测试连接", settings)
+        assertTrue(settings.descendants.filterIsInstance<TextView>().any { it.text.toString() == "请先输入密钥" })
+        click("自定义术语", settings)
+        val terms = dialog()
+        val editors = terms.descendants.filterIsInstance<EditText>().toList()
+        editors[0].setText("ablation")
+        editors[1].setText("消融实验")
+        click("添加或更新", terms)
+        val store = com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
+        assertEquals("消融实验", store.getCustomTerms(app).single().second)
+        click("返回翻译设置", dialog())
+        click("使用 Qwen-MT 在线翻译", dialog())
+        assertEquals("Qwen-MT", config.displayLabel(app))
+        ShadowDialog.getLatestDialog().dismiss()
+        click("演示论文")
+        await("open paper") { info != null && page.hasPageText() }
+        selectText()
+        click("翻译", popup("colorBarPopup"))
+        await("no credential feedback") {
+            root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == "打开翻译设置" }
+        }
+        click("打开翻译设置")
+        click("使用 Qwen-MT 在线翻译", dialog())
+        ShadowDialog.getLatestDialog().dismiss()
+        assertEquals("混元本地", config.displayLabel(app))
+        val text = field(activity, "activeTranslateText") as String
+        db.putCachedTranslation("v2:hymt:${HyMtLocalEngine.targetLangCode() ?: "auto"}:$text", text, "本地重试", "混元本地")
+        click("重新翻译")
+        await("retry on local engine") {
+            root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == "本地重试" }
+        }
+        assertTrue(db.getIndexes(info!!.docHash).isEmpty())
     }
 }

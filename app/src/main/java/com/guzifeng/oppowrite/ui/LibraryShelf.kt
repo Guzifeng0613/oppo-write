@@ -43,6 +43,7 @@ internal class LibraryShelf(
     private val onOpen: (PdfDocInfo) -> Unit,
     private val onDelete: (PdfDocInfo) -> Unit,
     private val onEdit: (LibraryEdit) -> Unit,
+    onSettings: () -> Unit,
     onClose: () -> Unit
 ) : FrameLayout(context) {
     private val panel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; frost() }
@@ -109,6 +110,7 @@ internal class LibraryShelf(
             section.ellipsize = TextUtils.TruncateAt.END
             section.setPadding(px(6), 0, 0, 0)
             addView(section, flex())
+            addView(context.icon(R.drawable.ic_settings_2, "阅读设置", onSettings), px(42), px(46))
             addView(create, px(42), px(46))
             addView(manage, px(42), px(46))
             addView(close, px(42), px(46))

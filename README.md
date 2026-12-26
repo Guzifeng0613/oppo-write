@@ -20,10 +20,10 @@
 
 - **本地文献库**支持多级目录、移动、标题搜索、阅读进度和从其他应用打开 PDF。根据文件内容识别重复导入，SQLite 保存笔记、批注、纸面笔迹和阅读位置。
 - **PDF 阅读**使用系统 PdfRenderer 和邻页缓存。优先读取内嵌书签，无书签时尝试从文字层提取章节。划词优先使用 PDFBox 字符框，API 37 上可回退至系统文字接口。无文字层的扫描件支持页面浏览和自由书写。
-- **选区与高亮**支持柠檬黄、薄荷绿、天空蓝、樱花粉和薰衣草紫。取消或翻译会清除临时选区。仅有高亮时保留色块，添加笔记后显示小铅笔。点击索引卡片会定位原文并打开编辑区。
-- **笔记**以富文本和手写为主，更多菜单保留纯文本、Markdown 和图片。各格式独立保存，横屏在右栏编辑，竖屏在覆盖式抽屉内编辑。
+- **选区与高亮**支持五色标注、跨行、双栏和相邻两页划词。跨页翻译会按阅读顺序合并原文，点色则按页保存。取消或翻译会清除临时选区。添加笔记后高亮旁显示小铅笔。
+- **笔记**默认使用富文本。手写画布支持笔尾擦除、橡皮擦和撤销，新笔迹随画布等比缩放。更多菜单保留纯文本、Markdown 和图片。横屏在右栏编辑，竖屏在覆盖式抽屉内编辑。
 - **纸面批注**支持黑、红、蓝等宽圆珠笔、可调笔宽、停顿成形、橡皮擦和防误触。支持 OPPO Pencil 双击广播、按键 718 和笔尾橡皮事件。
-- **本地翻译**通过混元 Hy-MT1.5 模型运行。首次使用需按提示导入或下载权重。右栏显示原文和可复制的译文。
+- **翻译**默认使用混元 Hy-MT1.5，本地模型需按提示导入或下载。可在「阅读设置 → 翻译设置」配置自定义术语，或用自己的百炼密钥启用 Qwen-MT。在线翻译会向百炼发送选中文字和已启用的辅助内容，可能产生费用。
 - **导出**生成含标准 PDF `/Highlight` 和 `/Ink` 批注的文件，通过系统分享。图片和笔记手写画布在 PDF 中以数量摘要表示。
 
 ## 分支与代码
@@ -35,8 +35,9 @@
 | 文献导入、去重、存储 | `data/ReaderRepository.kt`、`data/IndexDatabase.kt`、`data/Folder.kt` |
 | PDF 渲染、目录与导出 | `pdf/PdfEngine.kt`、`pdf/PdfOutline.kt`、`pdf/PdfAnnotations.kt` |
 | 文献库与自适应阅读 | `ui/LibraryShelf.kt`、`ui/ReaderWorkspace.kt`、`ui/ReaderNavigation.kt`、`ui/ReaderInspector.kt` |
-| 划词、选色与编辑 | `ui/PdfPageView.kt`、`ui/popup/ColorBarPopup.kt`、`ui/popup/NoteEditor.kt` |
-| 手写、翻译与硬件 | `stylus/`、`ink/`、`translate/hymt/`、`gpu/` |
+| 划词、选色与编辑 | `pdf/ReadingFlowCore.kt`、`pdf/TextRecognition.kt`、`ui/PdfPageView.kt`、`ui/popup/` |
+| 手写与硬件 | `stylus/`、`ink/`、`gpu/` |
+| 翻译与设置 | `translate/hymt/`、`translate/qwenmt/`、`ui/TranslationSettings.kt` |
 
 ## 构建与测试
 
@@ -58,6 +59,9 @@ run_reader_tests --tests '*ReaderFlowTest.translate*' --tests '*ReaderFlowTest.p
 run_reader_tests --tests '*ReaderFlowTest.highlight*' --tests '*ReaderFlowTest.panel*'
 run_reader_tests --tests '*ReaderFlowTest.settings*' --tests '*ReaderFlowTest.every*'
 run_reader_tests --tests '*ReaderFlowTest.later*' --tests '*ReaderFlowTest.recolour*'
+run_reader_tests --tests '*ReaderFlowTest.crossPage*'
+run_reader_tests --tests '*ReaderFlowTest.inkBoard*' --tests '*ReaderFlowTest.coldSettings*'
+run_reader_tests --tests '*ReaderFlowTest.librarySettings*'
 ```
 
 主机测试通过 PDFBox 绘制实际 PDF，截图写到 `app/build/reports/reader/`。该测试代码仅在启用 `-PreaderTests` 时编译，不进入 APK。已准备 Robolectric 离线依赖时，可加 `-PreaderSdkDir=/path/to/jars`。

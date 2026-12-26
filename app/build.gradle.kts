@@ -12,8 +12,8 @@ android {
         applicationId = "com.guzifeng.oppowrite"
         minSdk = 29
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.2.1"
+        versionCode = 14
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
     }

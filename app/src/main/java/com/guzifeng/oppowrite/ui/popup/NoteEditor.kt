@@ -450,18 +450,31 @@ internal class NoteEditor(
         val chips = colors.mapIndexed { index, color ->
             InkSwatch(context, names[index], color, 20).apply { mark(index == 0) }
         }
+        val erase = toolChip("橡皮擦", false) {}.apply {
+            setOnClickListener {
+                inkCanvas?.isEraser = true
+                isSelected = true
+                background = context.surface(0x20375994, 12, Glass.blue)
+                chips.forEach { it.mark(false) }
+            }
+        }
         chips.forEachIndexed { index, chip ->
             chip.setOnClickListener {
                 inkCanvas?.setColor(colors[index])
+                erase.isSelected = false
+                erase.background = context.surface(0x0e375994, 12)
                 chips.forEach { it.mark(it == chip) }
             }
             toolbar.addView(chip, dp(44f), dp(44f))
         }
         val undo = toolChip("撤销", false) { inkCanvas?.undoLast() }
         val clear = toolChip("清空", false) { inkCanvas?.clear() }
+        toolbar.addView(erase)
         toolbar.addView(undo)
         toolbar.addView(clear)
         inkCanvas = InkNoteCanvas(context).apply {
+            fingerDrawingEnabled = context.getSharedPreferences("ink_write_prefs", Context.MODE_PRIVATE)
+                .getBoolean("finger_drawing_enabled", false)
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
             background = context.surface(Color.WHITE, 14, Glass.line)
             setOnTouchListener { view, event ->
