@@ -418,6 +418,10 @@ class MainActivity : Activity() {
         }
     }
 
+    // API 33+ registers the platform callback in updateBackHandler. API 29–32 still need this
+    // Activity entry point. Keep the library's default system back action when no reader is open.
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    @Deprecated("Legacy Android 10–12 back dispatch")
     override fun onBackPressed() {
         if (shelfOpen) super.onBackPressed() else backToLibrary()
     }

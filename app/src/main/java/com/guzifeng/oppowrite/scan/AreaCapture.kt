@@ -15,9 +15,11 @@ import kotlin.math.roundToInt
 /** Only invoked following a user drag and a second unsuccessful text-layer lookup. */
 internal object AreaCapture {
     suspend fun capture(service: ScreenScanAccessibilityService, target: ScanTarget, area: ScanArea): Bitmap {
-        check(Build.VERSION.SDK_INT >= 30) { "框选截图需要 Android 11 或更高版本" }
         check(area == area.intersect(target.area) && area.width > 0 && area.height > 0) { "请在文档内重新框选" }
-        return withTimeoutOrNull(3500) { request(service, target, area) } ?: error("截图超时，请重试")
+        return withTimeoutOrNull(3500) {
+            if (Build.VERSION.SDK_INT < 30) error("框选截图需要 Android 11 或更高版本")
+            request(service, target, area)
+        } ?: error("截图超时，请重试")
     }
 
     @RequiresApi(30)
@@ -44,10 +46,10 @@ internal object AreaCapture {
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    val message = when (errorCode) {
-                        AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "操作过快，请稍后重新框选"
-                        AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "受保护的窗口不允许截图"
-                        AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "请检查全局扫译无障碍权限"
+                    val message = when {
+                        errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "操作过快，请稍后重新框选"
+                        errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "受保护的窗口不允许截图"
+                        errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "请检查全局扫译无障碍权限"
                         else -> "无法截取当前窗口，请切回文档后重试"
                     }
                     if (continuation.isActive) continuation.resumeWithException(IllegalStateException(message))

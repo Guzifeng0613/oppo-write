@@ -200,7 +200,7 @@ internal class ReaderNavigation(
             orientation = if (thumbnail) VERTICAL else HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             if (thumbnail) {
-                addView(image, MATCH_PARENT, context.px(148))
+                addView(image.view, MATCH_PARENT, context.px(148))
                 name.gravity = Gravity.CENTER
             }
             name.maxLines = 2
@@ -224,9 +224,9 @@ internal class ReaderNavigation(
             if (!thumbnail) return
             val doc = document ?: return
             val same = shownPage == chapter.page && source === doc
-            image.contentDescription = "第 ${chapter.page + 1} 页缩略图"
+            image.view.contentDescription = "第 ${chapter.page + 1} 页缩略图"
             val marks = marksFor(chapter.page)
-            if (same && (task?.isActive == true || image.drawable != null)) {
+            if (same && (task?.isActive == true || image.view.drawable != null)) {
                 image.update(marks)
                 return
             }

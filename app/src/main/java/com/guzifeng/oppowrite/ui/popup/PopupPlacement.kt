@@ -31,7 +31,9 @@ internal fun View.popupArea(): Rect {
     }
     // Older split-screen builds may only report the keyboard through the visible frame.
     val frame = Rect().also(::getWindowVisibleDisplayFrame)
-    if (!frame.isEmpty) bounds.intersect(fromScreen(frame))
+    if (!frame.isEmpty && !bounds.intersect(fromScreen(frame)) && bounds.isEmpty) {
+        bounds.set(0, 0, width, height)
+    }
     val gap = minOf(context.px(10), bounds.width() / 12, bounds.height() / 12).coerceAtLeast(0)
     bounds.inset(gap, gap)
     return bounds

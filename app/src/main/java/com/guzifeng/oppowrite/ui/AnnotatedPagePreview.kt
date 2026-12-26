@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.InkStroke
@@ -14,38 +15,46 @@ internal data class PageMarks(
     val strokes: List<InkStroke>, val thickness: Float
 )
 
-/** Page and overlay use one FIT_CENTER transform. Do not redraw a mounted View into a second bitmap. */
-internal class AnnotatedPagePreview(context: Context) : ImageView(context) {
+/** The ImageView scales a single annotated drawable. No second page-sized bitmap is needed. */
+internal class AnnotatedPagePreview(context: Context) {
+    val view = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val drawing = PageInkDrawing()
     private var marks: PageMarks? = null
     private var bitmap: Bitmap? = null
-    init { scaleType = ScaleType.FIT_CENTER }
 
     fun bind(image: Bitmap?, overlay: PageMarks?) {
         if (bitmap !== image) {
             bitmap = image
-            setImageBitmap(image)
+            view.setImageDrawable(image?.let { page ->
+                object : BitmapDrawable(view.resources, page) {
+                    override fun draw(canvas: Canvas) {
+                        if (page.isRecycled) return
+                        super.draw(canvas)
+                        val state = canvas.save()
+                        canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+                        drawMarks(canvas, bounds.width(), bounds.height())
+                        canvas.restoreToCount(state)
+                    }
+                }
+            })
         }
         update(overlay)
     }
 
     fun update(overlay: PageMarks?) {
-        if (marks?.strokes !== overlay?.strokes) drawing.reset()
+        val old = marks?.strokes
+        val next = overlay?.strokes
+        if (old !== next && (old == null || next == null || old.size != next.size ||
+                old.indices.any { old[it] !== next[it] })) drawing.reset()
         marks = overlay
-        invalidate()
+        view.invalidate()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        if (bitmap?.isRecycled != false) return
-        super.onDraw(canvas)
-        val image = drawable ?: return
+    private fun drawMarks(canvas: Canvas, width: Int, height: Int) {
         val page = marks ?: return
         if (page.widthPt <= 0f || page.heightPt <= 0f) return
-        val state = canvas.save()
-        canvas.translate(paddingLeft.toFloat(), paddingTop.toFloat())
-        canvas.concat(imageMatrix)
-        canvas.scale(image.intrinsicWidth / page.widthPt, image.intrinsicHeight / page.heightPt)
+        canvas.scale(width / page.widthPt, height / page.heightPt)
         canvas.clipRect(0f, 0f, page.widthPt, page.heightPt)
         for (item in page.highlights) {
             fill.color = item.color
@@ -55,8 +64,7 @@ internal class AnnotatedPagePreview(context: Context) : ImageView(context) {
                 canvas.drawRoundRect(rect.left, rect.top - extra, rect.right, rect.bottom + extra, 1.5f, 1.5f, fill)
             }
         }
-        val scale = minOf(width / page.widthPt, height / page.heightPt)
+        val scale = minOf(view.width / page.widthPt, view.height / page.heightPt)
         drawing.draw(canvas, page.strokes, .95f / scale.coerceAtLeast(.001f))
-        canvas.restoreToCount(state)
     }
 }

@@ -133,12 +133,23 @@ class InkPadView @JvmOverloads constructor(
     private val activePointsPt = ArrayList<PointF>()
     private var activePointerId: Int = INVALID_POINTER_ID
     private var activeIsEraser: Boolean = false
-    private var previewSnap: SnapResult? = null
+    private var previewSnap: Path? = null
+    private val snapPaint = BallpointStroke.createPenPaint(0, 1f).apply {
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val eraserFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x2464748B
+        style = Paint.Style.FILL
+    }
+    private val eraserRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xAA475569.toInt()
+        style = Paint.Style.STROKE
+    }
 
     private val shapeHold = ShapeHoldSnap(
         holdDelayMs = 500L,
         onPreviewSnap = { result ->
-            previewSnap = result
+            previewSnap = result?.points?.takeIf { it.isNotEmpty() }?.let(BallpointStroke::buildSmoothPath)
             invalidate()
         },
         onCommitSnap = {}
@@ -509,18 +520,14 @@ class InkPadView @JvmOverloads constructor(
         }
 
         val snap = previewSnap
-        if (snap != null && !activeIsEraser && snap.points.isNotEmpty()) {
-            val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = penColor
-                alpha = 165
-                style = Paint.Style.STROKE
-                strokeWidth = (penWidthPt * scale * 1.25f).coerceAtLeast(1.5f)
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-                pathEffect = DashPathEffect(floatArrayOf(12f * scale, 8f * scale), 0f)
-            }
-            val previewPx = snap.points.map { PointF(it.x * scale, it.y * scale) }
-            canvas.drawPath(BallpointStroke.buildSmoothPath(previewPx), previewPaint)
+        if (snap != null && !activeIsEraser) {
+            val state = canvas.save()
+            canvas.scale(scale, scale)
+            snapPaint.color = penColor
+            snapPaint.alpha = 165
+            snapPaint.strokeWidth = (penWidthPt * 1.25f).coerceAtLeast(1.5f / scale)
+            canvas.drawPath(snap, snapPaint)
+            canvas.restoreToCount(state)
         }
 
         val center = eraserCenterPt
@@ -528,19 +535,9 @@ class InkPadView @JvmOverloads constructor(
             val cx = center.x * scale
             val cy = center.y * scale
             val radius = eraserRadiusPt * scale
-            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF64748B.toInt()
-                alpha = 36
-                style = Paint.Style.FILL
-            }
-            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF475569.toInt()
-                alpha = 170
-                style = Paint.Style.STROKE
-                strokeWidth = 1.5f * scale
-            }
-            canvas.drawCircle(cx, cy, radius, fillPaint)
-            canvas.drawCircle(cx, cy, radius, ringPaint)
+            eraserRing.strokeWidth = 1.5f * scale
+            canvas.drawCircle(cx, cy, radius, eraserFill)
+            canvas.drawCircle(cx, cy, radius, eraserRing)
         }
     }
 

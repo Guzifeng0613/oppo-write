@@ -157,7 +157,8 @@ class PdfPageView @JvmOverloads constructor(
         }
 
     // 小笔图标命中热区（视觉图标极小极淡，点击热区独立保持足够大方便点中）
-    private val badgeHitCenters = ArrayList<Triple<String, Float, Float>>()
+    private data class Badge(val item: InkIndex, var x: Float = Float.NaN, var y: Float = Float.NaN)
+    private var badges: List<Badge> = emptyList()
     private val badgeRadiusPx: Float get() = 6.5f * resources.displayMetrics.density
 
 
@@ -223,7 +224,7 @@ class PdfPageView @JvmOverloads constructor(
         this.pageIndex = pageIndex
         this.pageWidthPt = widthPt
         this.pageHeightPt = heightPt
-        this.highlights = highlights.filter { it.pageIndex == pageIndex }
+        setHighlights(highlights)
         inkPadView.setStrokes(savedStrokes)
         clearPreview()
         invalidateOverlay()
@@ -277,6 +278,7 @@ class PdfPageView @JvmOverloads constructor(
     fun setHighlights(list: List<InkIndex>) {
         overlayView.invalidateBridges()
         highlights = list.filter { it.pageIndex == pageIndex }
+        badges = highlights.filter { it.quads.isNotEmpty() && it.hasAnyNote() }.map { Badge(it) }
         invalidateOverlay()
     }
 
@@ -603,10 +605,8 @@ class PdfPageView @JvmOverloads constructor(
 
     private fun hitTestHighlightOrBadge(xPx: Float, yPx: Float): InkIndex? {
         // 优先命中“小笔图标”（即便图标在高亮外侧也能精准点到）
-        for ((id, cx, cy) in badgeHitCenters) {
-            if (hypot(xPx - cx, yPx - cy) <= badgeRadiusPx * 1.7f) {
-                highlights.firstOrNull { it.indexId == id }?.let { return it }
-            }
+        for ((item, cx, cy) in badges) {
+            if (hypot(xPx - cx, yPx - cy) <= badgeRadiusPx * 1.7f) return item
         }
         val scale = currentScalePxPerPt
         // 优先点中最上层（最后创建/最后显示）的高亮
@@ -657,6 +657,8 @@ class PdfPageView @JvmOverloads constructor(
             color = Color.argb(76, 71, 85, 105)
         }
 
+        private val box = RectF()
+        private val tip = Path()
         private var previewList: List<RectF> = emptyList()
         private val bridges = mutableMapOf<String, Path>()
         private var previewBridge = Path()
@@ -701,18 +703,16 @@ class PdfPageView @JvmOverloads constructor(
         }
 
         /** 以矩形垂直中线为中心按 highlightWidthScale 上下对称扩展荧光厚度。 */
-        private fun withThickness(r: RectF): RectF {
-            val scale = highlightWidthScale
-            if (kotlin.math.abs(scale - 1f) < 0.01f) return r
-            val extra = (r.height() * (scale - 1f)) * 0.5f
-            return RectF(r.left, r.top - extra, r.right, r.bottom + extra)
+        private fun withThickness(r: RectF, scale: Float = 1f): RectF {
+            val extra = r.height() * (highlightWidthScale - 1f) * .5f
+            box.set(r.left * scale, (r.top - extra) * scale, r.right * scale, (r.bottom + extra) * scale)
+            return box
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val density = resources.displayMetrics.density
             val s = currentScalePxPerPt
-            badgeHitCenters.clear()
 
             // 1. 已保存荧光高亮（纯荧光色块；无笔记时绝无任何方框数字或图标！）
             for (item in highlights) {
@@ -722,7 +722,7 @@ class PdfPageView @JvmOverloads constructor(
                     drawBridge(canvas, bridges.getOrPut(item.indexId) { bridgePath(item.quads, 1f) }, fillPaint)
                 }
                 for (q in item.quads) {
-                    val r = withThickness(RectF(q.left * s, q.top * s, q.right * s, q.bottom * s))
+                    val r = withThickness(q, s)
                     if (r.width() > 0.5f && r.height() > 0.5f) {
                         canvas.drawRoundRect(r, 2.5f * density, 2.5f * density, fillPaint)
                     }
@@ -740,9 +740,8 @@ class PdfPageView @JvmOverloads constructor(
             }
 
             // 3. 小笔图标（铁律：只有写过笔记 hasAnyNote() == true 的高亮才显示小笔图标！极小极淡贴在高亮右上角外侧）
-            for (item in highlights) {
-                if (!item.hasAnyNote() || item.quads.isEmpty()) continue
-                val first = item.quads.first()
+            for (badge in badges) {
+                val first = badge.item.quads.first()
                 val maxX = width - 4f * density
                 val minX = 4f * density
                 var cx = first.right * s + 4.5f * density
@@ -751,7 +750,8 @@ class PdfPageView @JvmOverloads constructor(
                 // 放在第一行顶边略上方的行间空隙，避免压住后面的正文汉字
                 val cy = (first.top * s - 0.5f * density).coerceIn(4f * density, (height - 4f * density).coerceAtLeast(4f * density))
                 drawPenBadge(canvas, cx, cy)
-                badgeHitCenters.add(Triple(item.indexId, cx, cy))
+                badge.x = cx
+                badge.y = cy
             }
 
             // 4. 回溯闪烁高亮外框（索引列表点击回溯时闪动提示位置）
@@ -765,7 +765,7 @@ class PdfPageView @JvmOverloads constructor(
                     strokePaint.alpha = alpha
                     strokePaint.strokeWidth = (2.5f + 2.5f * wave) * density
                     for (q in target.quads) {
-                        val r = withThickness(RectF(q.left * s, q.top * s, q.right * s, q.bottom * s))
+                        val r = withThickness(q, s)
                         r.inset(-2.5f * density, -2.5f * density)
                         canvas.drawRoundRect(r, 4f * density, 4f * density, strokePaint)
                     }
@@ -784,8 +784,9 @@ class PdfPageView @JvmOverloads constructor(
             val bodyW = 1.8f * density
             val left = -bodyW / 2f
             val top = -3.2f * density
-            canvas.drawRoundRect(RectF(left, top, left + bodyW, top + 5.2f * density), 0.6f * density, 0.6f * density, subtlePenPaint)
-            val tip = Path().apply {
+            canvas.drawRoundRect(left, top, left + bodyW, top + 5.2f * density, 0.6f * density, 0.6f * density, subtlePenPaint)
+            tip.apply {
+                rewind()
                 moveTo(left, top + 5.2f * density)
                 lineTo(left + bodyW, top + 5.2f * density)
                 lineTo(0f, top + 7.2f * density)

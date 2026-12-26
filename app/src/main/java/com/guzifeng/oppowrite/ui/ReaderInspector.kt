@@ -56,7 +56,7 @@ internal class ReaderInspector(
     private val preview = LinearLayout(context).apply { orientation = VERTICAL }
     private val previewTitle = context.caption("", 15f, bold = true)
     private val previewImage = AnnotatedPagePreview(context).apply {
-        contentDescription = "当前页预览"
+        view.contentDescription = "当前页预览"
     }
 
     init {
@@ -82,7 +82,7 @@ internal class ReaderInspector(
             addView(previewTitle, LayoutParams(0, MATCH_PARENT, 1f))
             addView(context.icon(R.drawable.ic_chevron_right, "预览下一页") { jump(1) }, context.px(48), context.px(48))
         }, MATCH_PARENT, context.px(60))
-        preview.addView(previewImage, LayoutParams(MATCH_PARENT, 0, 1f))
+        preview.addView(previewImage.view, LayoutParams(MATCH_PARENT, 0, 1f))
         for (pane in listOf(notes, editor, translation, preview)) addView(pane, LayoutParams(MATCH_PARENT, 0, 1f))
         showTab(0)
     }
