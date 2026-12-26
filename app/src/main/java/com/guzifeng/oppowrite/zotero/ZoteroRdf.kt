@@ -40,6 +40,14 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
         )
         private val structural = setOf("organization", "person", "series", "journal", "periodical", "newspaper",
             "collection", "automatictag", "address", "seq", "bag", "uri", "lcc", "annotation", "conference", "event", "part")
+        private val creatorLabels = mapOf(
+            "z:translators" to "译者", "bib:contributors" to "贡献者", "z:bookauthors" to "原书作者",
+            "z:serieseditors" to "丛书编辑", "z:reviewedauthors" to "被评作者", "z:recipients" to "收件人",
+            "z:interviewees" to "受访者", "z:interviewers" to "采访者", "z:sponsors" to "发起人",
+            "z:attorneys" to "律师", "z:directors" to "导演", "z:producers" to "制片人", "z:performers" to "表演者",
+            "z:inventors" to "发明人", "z:programmers" to "程序员", "z:presenters" to "报告人",
+            "z:artists" to "艺术家", "z:composers" to "作曲者", "z:cartographers" to "制图者",
+            "z:podcasters" to "播客主持人", "z:hosts" to "主持人", "z:guests" to "嘉宾")
     }
 
     private fun Node.type() = value("z:itemtype").ifBlank { kind() }.lowercase()
@@ -89,8 +97,19 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
             }
         }
         put(TYPE, labels[kind] ?: kind)
-        put(AUTHOR, people(node, "bib:authors", "dc:creator", "z:authors", "z:inventors", "z:programmers",
-            "z:directors", "z:presenters").ifBlank { node.value("z:author") })
+        val creators = node.children.map { it.key }.distinct()
+            .filter { it in creatorLabels || (it.startsWith("z:") && it.endsWith("s") && it != "z:authors") }
+            .mapNotNull { role ->
+                if (role !in creatorLabels && g.values(node, role).none { it.kind() == "person" }) return@mapNotNull null
+                people(node, role).takeIf(String::isNotBlank)?.let { role to it }
+            }.toMap()
+        put(AUTHOR, people(node, "bib:authors", "dc:creator", "z:authors").ifBlank {
+            node.value("z:author")
+        }.ifBlank {
+            listOf("z:inventors", "z:programmers", "z:directors", "z:presenters", "z:interviewees", "z:artists",
+                "z:composers", "z:performers", "z:cartographers", "z:podcasters", "z:hosts", "z:sponsors")
+                .firstNotNullOfOrNull { creators[it] }.orEmpty()
+        })
         put(EDITOR, people(node, "bib:editors", "z:editors").ifBlank { journal?.let { people(it, "bib:editors") }.orEmpty() })
         put(DATE, node.value("dc:date", "dcterms:issued", "z:date", "z:issuedate"))
         put(PUBLICATION, node.value("z:publicationtitle", "z:proceedingstitle", "z:booktitle", "z:websitetitle",
@@ -119,8 +138,10 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
         put(URL, node.url())
         val extras = linkedSetOf<String>()
         node.value("dc:coverage").takeIf { it.isNotBlank() }?.let { extras.add("馆藏位置  $it") }
-        if (!node.isNote() && !node.isFile()) node.value("dc:description", "z:extra").takeIf { it.isNotBlank() }?.let(extras::add)
-        val handled = setOf("z:path", "z:itemtype", "z:note", "z:displaytitle", "z:mimetype", "z:contenttype")
+        if (!node.isNote() && !node.isFile()) node.value("dc:description").takeIf { it.isNotBlank() }?.let(extras::add)
+        node.value("z:extra").takeIf(String::isNotBlank)?.let(extras::add)
+        val handled = setOf("z:path", "z:extra", "z:itemtype", "z:note", "z:displaytitle", "z:mimetype", "z:contenttype") +
+            creators.keys
         for (entry in node.children + containers.flatMap { it.children }) {
             if (entry.key in handled || entry.key in setOf("dc:title", "dc:subject", "dc:description", "rdf:value")) continue
             if (entry.text.isNotBlank() && entry.text !in result.values &&
@@ -128,9 +149,17 @@ internal class ZoteroRdf private constructor(private val g: RdfGraph) {
                     "dcterms:dateaccepted", "dcterms:medium", "dcterms:alternative", "prism:edition")))
                 extras.add(entry.key.substringAfter(':') + "  " + entry.text)
         }
-        for ((key, name) in listOf("z:translators" to "译者", "bib:contributors" to "贡献者")) {
-            people(node, key).takeIf { it.isNotBlank() }?.let { extras.add("$name  $it") }
+        for ((key, names) in creators) {
+            val role = creatorLabels[key] ?: key.substringAfter(':')
+            extras.add("$role  $names")
         }
+        fun extra(label: String, value: String?) {
+            if (!value.isNullOrBlank() && value !in result.values) extras.add("$label  $value")
+        }
+        extra("章节", containers.firstOrNull { it.kind() == "part" }?.value("dc:title"))
+        extra("丛书编号", series?.value("dc:identifier"))
+        extra("丛书说明", series?.value("dc:description"))
+        extra("会议名称", g.values(node, "bib:presentedat").firstOrNull()?.value("dc:title"))
         g.values(node, "dc:subject").filter { it.kind() == "lcc" }.forEach { extras.add("索书号  ${it.literal()}") }
         put(EXTRA, extras.joinToString("\n"))
         return result

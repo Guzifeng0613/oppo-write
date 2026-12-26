@@ -94,6 +94,7 @@ internal object ZoteroPdf {
         val pages = pdf.numberOfPages
         require(pages > 0) { "PDF 没有可阅读的页面" }
         val marks = mutableListOf<PositionedMark>()
+        val annotationIds = hashSetOf<String>()
         val strokes = mutableMapOf<Int, MutableList<InkStroke>>()
         val pending = input.distinctBy { it.key }.associateBy { it.key }.toMutableMap()
         val found = mutableMapOf<String, PositionedMark>()
@@ -124,7 +125,12 @@ internal object ZoteroPdf {
             val native = mutableListOf<PositionedMark>()
             val detached = mutableSetOf<PDAnnotation>()
             for ((index, annotation) in annotations.withIndex()) {
-                val id = annotation.annotationName?.takeIf(String::isNotBlank) ?: "$number-$index"
+                // PDF annotation names only identify entries on one page. Keep the first
+                // imported ID stable and disambiguate repetitions on other pages.
+                val name = annotation.annotationName?.takeIf(String::isNotBlank) ?: "$number-$index"
+                var id = name
+                var suffix = 0
+                while (!annotationIds.add(id)) id = "$name:$number:$index:${suffix++}"
                 val comment = annotation.contents.orEmpty().trim()
                 val color = annotation.rgb()
                 when {

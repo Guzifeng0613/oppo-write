@@ -35,7 +35,14 @@ internal class RdfGraph private constructor(
         fun expand(edge: Node, depth: Int) {
             if (depth > 8 || result.size > 10000) error("RDF 引用层级过深或出现循环")
             val target = resources[edge.ref] ?: edge
-            if (target.key in containers || target.key == "rdf:li" || target.key.startsWith("rdf:_")) {
+            if (target.key in containers || (target.key == "rdf:description" && "rdf:${target.kind()}" in containers)) {
+                // Some RDF serializers reference an external typed sequence with numbered
+                // predicates. XML order is only authoritative for unnumbered rdf:li entries.
+                val entries = target.children.filter { it.key == "rdf:li" || it.key.startsWith("rdf:_") }
+                val ordered = if (entries.all { it.key == "rdf:li" }) entries else
+                    entries.sortedBy { it.key.removePrefix("rdf:_").toIntOrNull() ?: Int.MAX_VALUE }
+                ordered.forEach { expand(it, depth + 1) }
+            } else if (target.key == "rdf:li" || target.key.startsWith("rdf:_")) {
                 if (target.children.isEmpty()) result.add(target)
                 else target.children.forEach { expand(it, depth + 1) }
             } else result.add(target)

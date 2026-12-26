@@ -67,6 +67,32 @@ class ZoteroImportTest {
         assertTrue(standalone.notes.single().html.contains("<h2>独立研究笔记"))
     }
 
+    @Test fun numberedCreatorsAndSeriesDetailsAreRetainedWithRichText() {
+        val xml = ZoteroFixture.rdf
+            .replace(Regex("<bib:authors>[\\s\\S]*?</bib:authors>"), """
+                <bib:authors rdf:nodeID="people"/>
+                <z:translators><rdf:Seq><rdf:li rdf:nodeID="author"/></rdf:Seq></z:translators>
+                <z:seriesEditors><rdf:Seq><rdf:li><foaf:Person><foaf:name>课程组</foaf:name></foaf:Person></rdf:li></rdf:Seq></z:seriesEditors>
+                <z:extra>项目编号 027</z:extra>""")
+            .replace("</bib:Journal>", """
+                <dcterms:isPartOf rdf:resource="#series"/></bib:Journal>
+                <bib:Series rdf:about="#series"><dc:title>认知科学</dc:title>
+                <dc:identifier>12</dc:identifier><dc:description>特别篇</dc:description></bib:Series>
+                <rdf:Description rdf:nodeID="people">
+                <rdf:type rdf:resource="http://www.w3.org/1999/02/22-rdf-syntax-ns#Seq"/>
+                <rdf:_2 rdf:nodeID="author"/>
+                <rdf:_1><foaf:Person><foaf:name>研究小组</foaf:name></foaf:Person></rdf:_1></rdf:Description>""")
+        val source = ZoteroFixture.zip(zip, xml)
+        ZoteroImporter.importFile(app, source)
+        val item = db.listDocs().single { it.hasPdf }
+        assertEquals("研究小组；Ada North", item.metadata[AUTHOR])
+        assertEquals("认知科学", item.metadata[SERIES])
+        val extras = item.metadata[EXTRA].lines()
+        for (entry in listOf("译者  Ada North", "丛书编辑  课程组", "丛书编号  12", "丛书说明  特别篇", "项目编号 027"))
+            assertEquals(extras.toString(), 1, extras.count { entry in it })
+        assertTrue(db.getIndexes(item.docHash).any { it.richText().contains("研究问题") })
+    }
+
     @Test fun xmlLiteralRichNotesKeepTheirBodyPaletteAndPublisherLocation() {
         val xml = ZoteroFixture.rdf
             .replace("<dc:publisher>", "<dc:coverage>藏书室 B</dc:coverage><dc:publisher>")
@@ -203,6 +229,48 @@ class ZoteroImportTest {
         assertEquals(0, repeat.added + repeat.notes + repeat.highlights + repeat.strokes + repeat.attachments)
         assertEquals(existing, db.readableDatabase.libraryFiles())
         verify()
+    }
+
+    @Test fun repeatedImportRepairsMissingFilesWithoutReplacingLocalWork() {
+        val source = ZoteroFixture.zip(zip)
+        ZoteroImporter.importFile(app, source)
+        val doc = db.listDocs().single { it.hasPdf }
+        val note = db.getIndexes(doc.docHash).single { it.quads.isEmpty() }
+        db.upsertIndex(note.copy(noteRichHtml = "<b>本地记录</b>"))
+        val ink = db.getPageInk(doc.docHash, 1).single().copy(color = 0xffaa3300.toInt())
+        db.savePageInk(doc.docHash, 1, listOf(ink))
+        val missing = listOf(doc.filePath, note.imagePaths.single()) + doc.metadata.attachments.map { it.path }
+        missing.forEach { assertTrue(File(it).delete()) }
+        val result = ZoteroImporter.importFile(app, source)
+        assertEquals(result.details(), missing.size, result.repaired)
+        assertEquals(0, result.attached + result.strokes + result.attachments + result.notes + result.highlights)
+        val restored = db.getDoc(doc.docHash)!!
+        assertEquals(doc.docHash, PdfEngine.computeSha256(File(restored.filePath)))
+        assertEquals(ink.color, db.getPageInk(doc.docHash, 1).single().color)
+        val memo = db.getIndexes(doc.docHash).single { it.indexId == note.indexId }
+        assertEquals("本地记录", memo.richText())
+        assertTrue(File(memo.imagePaths.single()).isFile)
+        assertEquals(2, restored.metadata.attachments.size)
+        restored.metadata.attachments.forEach { assertEquals(it.digest, PdfEngine.computeSha256(File(it.path))) }
+        assertTrue(db.readableDatabase.libraryFiles().none { it in missing })
+        LibraryArchive.write(app, File(app.cacheDir, "recovered.zip").outputStream())
+        assertEquals(0, ZoteroImporter.importFile(app, source).repaired)
+    }
+
+    @Test fun sameAnnotationNamesOnDifferentPagesKeepBothHighlights() {
+        val bytes = java.io.ByteArrayOutputStream().also { out ->
+            PDDocument.load(ZoteroFixture.pdf()).use { pdf ->
+                for (page in pdf.pages) page.annotations.first { it.subtype == "Highlight" }.annotationName = "highlight-1"
+                pdf.save(out)
+            }
+        }.toByteArray()
+        val source = ZoteroFixture.zip(zip, paper = bytes)
+        val first = ZoteroImporter.importFile(app, source)
+        assertEquals(first.details(), 2, first.highlights)
+        assertEquals(0, ZoteroImporter.importFile(app, source).highlights)
+        val doc = db.listDocs().single { it.hasPdf }
+        val marks = db.getIndexes(doc.docHash).filter { it.quads.isNotEmpty() }
+        assertEquals(listOf(0, 1), marks.map { it.pageIndex }.sorted())
     }
 
     @Test fun rdfThenFilesRetainsLocalEditsAndTrash() {

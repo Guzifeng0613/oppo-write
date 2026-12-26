@@ -132,19 +132,38 @@ internal class ZoteroWriter(private val db: IndexDatabase, private val report: Z
         val before = previous?.metadata ?: PaperMetadata()
         val others = saved?.metadata ?: PaperMetadata()
         val ids = (before.zoteroIds + others.zoteroIds + listOfNotNull(paper.key, originalKey)).distinct()
-        val assets = (before.attachments + others.attachments + paper.assets).distinctBy { it.digest to it.name }
-        report.attachments += assets.size - (before.attachments + others.attachments).distinctBy { it.digest to it.name }.size
+        val assets = (before.attachments + others.attachments).distinctBy { it.digest to it.name }
+            .associateByTo(linkedMapOf()) { it.digest to it.name }
+        for (asset in paper.assets) {
+            val key = asset.digest to asset.name
+            val old = assets[key]
+            if (old == null || !File(old.path).isFile) {
+                assets[key] = asset
+                if (old == null) report.attachments++ else report.repaired++
+            }
+        }
         val metadata = before.copy(
             fields = item.fields + others.fields + before.fields,
             tags = (before.tags + others.tags + item.tags).distinctBy { it.lowercase() },
             reference = if (before.reference.enabled) before.reference else others.reference,
-            extracted = others.extracted, zoteroIds = ids, attachments = assets, demo = before.demo || others.demo
+            extracted = others.extracted, zoteroIds = ids, attachments = assets.values.toList(), demo = before.demo || others.demo
         )
         require(metadata.encode().toByteArray().size <= 1_600_000) { "条目信息超出本机存储限制，请拆分后重试" }
         val groups = (previous?.collections.orEmpty() + saved?.collections.orEmpty() + targets).toList()
+        // This key also ties the page geometry, handwriting and archive checksums to the PDF.
+        // A missing file may be repaired only by an identical reading copy.
+        val path = saved?.filePath.orEmpty()
+        val pdfPath = when {
+            path.isBlank() -> paper.pdf?.file?.absolutePath.orEmpty()
+            paper.pdf != null && paper.digest == hash && !File(path).isFile -> {
+                report.repaired++
+                paper.pdf.file.absolutePath
+            }
+            else -> path
+        }
         val doc = (saved ?: previous ?: PdfDocInfo(hash, paper.title, "", 0)).copy(
             docHash = hash, title = previous?.title ?: paper.title, metadata = metadata,
-            filePath = saved?.filePath?.takeIf { it.isNotEmpty() } ?: paper.pdf?.file?.absolutePath.orEmpty(),
+            filePath = pdfPath,
             pageCount = saved?.pageCount?.takeIf { it > 0 } ?: paper.pdf?.pages ?: 0,
             folderId = groups.firstOrNull() ?: 0, otherFolders = groups.drop(1).toSet()
         )
@@ -176,10 +195,20 @@ internal class ZoteroWriter(private val db: IndexDatabase, private val report: Z
                 // Supply previously missing data, without touching user edits to the rich text or colour.
                 if (images.isNotEmpty() && !imageWasRemoved(id)) {
                     val old = JSONArray(original.first).strings()
-                    val digests = old.filter { File(it).isFile }.mapTo(hashSetOf()) { PdfEngine.computeSha256(File(it)) }
+                    val present = old.filter { File(it).isFile }
+                    val digests = present.mapTo(hashSetOf()) { PdfEngine.computeSha256(File(it)) }
                     val added = images.filter { digests.add(PdfEngine.computeSha256(File(it))) }
-                    if (added.isNotEmpty()) sql.execSQL("UPDATE ink_index SET images_json=? WHERE index_id=?",
-                        arrayOf(JSONArray(old + added).toString(), id))
+                    if (added.isNotEmpty()) {
+                        val restored = added.iterator()
+                        val updated = old.map { path ->
+                            if (path !in present && restored.hasNext()) {
+                                report.repaired++
+                                restored.next()
+                            } else path
+                        } + restored.asSequence().toList()
+                        sql.execSQL("UPDATE ink_index SET images_json=? WHERE index_id=?",
+                            arrayOf(JSONArray(updated).toString(), id))
+                    }
                 }
                 if (quads.isNotEmpty() && original.second == "[]") {
                     sql.execSQL("UPDATE ink_index SET page_index=?, quads_json=? WHERE index_id=?",
