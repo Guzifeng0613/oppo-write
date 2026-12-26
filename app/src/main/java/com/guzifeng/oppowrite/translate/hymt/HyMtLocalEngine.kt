@@ -491,15 +491,15 @@ object HyMtLocalEngine {
     suspend fun translate(
         context: Context,
         text: String,
-        onPartial: ((String) -> Unit)? = null
+        onPartial: ((String) -> Unit)? = null,
+        enhancement: HyMtPrompt.EnhancementInput? = null
     ): HyMtResult = withContext(Dispatchers.Default) {
         init(context)
         val trimmed = text.trim()
         if (trimmed.isBlank()) return@withContext HyMtResult("", 0L, 0, 0.0, "中文")
-        manualAbortRequested = false
-
         coroutineScope {
             opMutex.withLock {
+                manualAbortRequested = false
                 // 用 ensureActive 在循环里检查协程取消，并注册取消时回调 nativeAbort
                 val job = coroutineContext[Job]
                 val handle = job?.invokeOnCompletion { cause ->
@@ -531,8 +531,13 @@ object HyMtLocalEngine {
                         val src = if (tgt.code == "zh") HyMtPrompt.LANGUAGES[1] else HyMtPrompt.LANGUAGES[0]
                         src to tgt
                     }
-                    val prompt = HyMtPrompt.buildPrompt(trimmed, source, target)
-                    val maxTok = HyMtPrompt.estimatePredictLength(trimmed).coerceIn(64, 1536)
+                    val prompt = if (enhancement != null) {
+                        HyMtPrompt.buildEnhancedPrompt(trimmed, source, target, enhancement)
+                    } else {
+                        HyMtPrompt.buildPrompt(trimmed, source, target)
+                    }
+                    // n_ctx 固定 2048：按 prompt 实际长度估算 token 动态收紧输出上限，防止超长选句+前缀超窗
+                    val maxTok = HyMtPrompt.computeLocalMaxTokens(trimmed, prompt, enhancement != null)
 
                     withContext(inferenceDispatcher) inference@{
                         ensureBridgeLocked(ctx())

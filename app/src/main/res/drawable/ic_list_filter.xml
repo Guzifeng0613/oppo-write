@@ -1,0 +1,14 @@
+<!-- Lucide v0.468.0, ISC. See THIRD_PARTY_NOTICES.md. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#233042" android:strokeLineJoin="round"
+        android:strokeLineCap="round" android:strokeWidth="1.85"
+        android:pathData="M3 6h18" />
+    <path android:strokeColor="#233042" android:strokeLineJoin="round"
+        android:strokeLineCap="round" android:strokeWidth="1.85"
+        android:pathData="M7 12h10" />
+    <path android:strokeColor="#233042" android:strokeLineJoin="round"
+        android:strokeLineCap="round" android:strokeWidth="1.85"
+        android:pathData="M10 18h4" />
+</vector>
