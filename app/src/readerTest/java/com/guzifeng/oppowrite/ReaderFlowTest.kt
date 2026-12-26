@@ -22,6 +22,9 @@ import androidx.core.view.descendants
 import com.guzifeng.oppowrite.data.IndexDatabase
 import com.guzifeng.oppowrite.data.PaperField
 import com.guzifeng.oppowrite.data.trashItems
+import com.guzifeng.oppowrite.data.cached
+import com.guzifeng.oppowrite.data.cache
+import com.guzifeng.oppowrite.data.searchContents
 import com.guzifeng.oppowrite.translate.qwenmt.QwenMtContextStore
 import com.guzifeng.oppowrite.data.PdfDocInfo
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
@@ -523,6 +526,37 @@ class ReaderFlowTest {
         assertTrue(page.getHighlightsOnPage().isEmpty())
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h800dp-port-mdpi")
+    fun compactWindowStillShowsToolsAndZoteroPicker() {
+        start()
+        assertFalse(workspace.docked)
+        assertTrue(page.width <= workspace.viewport.width)
+        click("圆珠笔")
+        for (control in listOf("荧光笔", "圆珠笔", "橡皮擦", "划词翻译", "撤销页面手写", "重做页面手写", "清空本页手写")) {
+            val button = root.descendants.single { it.isShown && it.contentDescription == control }
+            assertTrue(control, button.width - button.paddingLeft - button.paddingRight >= 20)
+        }
+        screenshot("phone-tools")
+        click("放大")
+        assertTrue(page.width > workspace.viewport.width)
+        stroke(page, 60f, 160f, 170f)
+        val original = page.inkPadView.strokes.single().points.first().x
+        doubleTapZoom()
+        assertTrue(page.width <= workspace.viewport.width)
+        assertEquals(original, page.inkPadView.strokes.single().points.first().x, .001f)
+        click("撤销页面手写")
+        assertTrue(page.inkPadView.strokes.isEmpty())
+        click("重做页面手写")
+        assertEquals(1, page.inkPadView.strokes.size)
+        click("文献库")
+        await("compact library") {
+            root.descendants.any { it.isShown && it.contentDescription == "《${info!!.title}》的条目信息" }
+        }
+        screenshot("phone-library")
+        click("导入 Zotero")
+        screenshot("phone-zotero", dialog())
+    }
+
     @Test @Config(qualifiers = "zh-rCN-w840dp-h1200dp-port-mdpi")
     fun portraitKeepsWidthAndSavesDrawerDraft() {
         start()
@@ -572,6 +606,58 @@ class ReaderFlowTest {
         assertEquals("本地缓存译文", app.getSystemService(android.content.ClipboardManager::class.java)
             .primaryClip!!.getItemAt(0).text.toString())
         assertTrue(db.getIndexes(info!!.docHash).isEmpty())
+    }
+
+    @Test fun cachedBookmarksHeadingsAndTextSurviveReopenWithoutRecalculation() {
+        start()
+        val demo = info!!
+        fun hasTitle(title: String) = (workspace.navigation as ViewGroup).descendants
+            .filterIsInstance<TextView>().any { it.isShown && it.text.toString() == title }
+        fun reopen(doc: PdfDocInfo) {
+            val before = field(activity, "pdfDoc")
+            click("文献库")
+            val shelf = root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single()
+            await("document row") {
+                shelf.descendants.any { it.isShown && it.contentDescription == "《${doc.title}》的条目信息" }
+            }
+            click(doc.title, shelf)
+            await("cached document") {
+                info?.docHash == doc.docHash && field(activity, "pdfDoc") !== before && field(activity, "shelfOpen") == false
+            }
+        }
+        await("persist original outline and text") {
+            db.cached(demo.docHash, "outline:1")?.contains("Abstract") == true &&
+                db.cached(demo.docHash, "text:3") != null
+        }
+        assertTrue(demo.docHash in db.searchContents("Transformer"))
+        db.cache(demo.docHash, "outline:1", """[["Cached chapter",0,0,0]]""")
+        db.cache(demo.docHash, "text:3", "saved page text")
+        reopen(demo)
+        await("use cached bookmarks, no reparsing") { hasTitle("Cached chapter") }
+        assertEquals("saved page text", db.cached(demo.docHash, "text:3"))
+        val fluid = File(app.cacheDir, "without-bookmarks.pdf")
+        PDDocument.load(File(demo.filePath)).use { pdf ->
+            pdf.documentCatalog.documentOutline = null
+            pdf.documentInformation.title = "Second document"
+            pdf.save(fluid)
+        }
+        val uri = Uri.parse("content://test/without-bookmarks.pdf")
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { fluid.inputStream() }
+        click("文献库")
+        click("导入 PDF")
+        val request = shadowOf(activity).nextStartedActivityForResult
+        shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        await("infer headings after import") {
+            val hash = info?.docHash ?: return@await false
+            hash != demo.docHash && db.cached(hash, "heading:1:0")?.contains("Abstract") == true &&
+                db.cached(hash, "heading:1:3") != null
+        }
+        val second = info!!
+        assertEquals("[]", db.cached(second.docHash, "outline:1"))
+        db.cache(second.docHash, "heading:1:0", """[["Cached heading",0,0,0]]""")
+        reopen(second)
+        await("use saved inferred headings") { hasTitle("Cached heading") }
+        assertEquals("saved page text", db.cached(demo.docHash, "text:3"))
     }
 
     @Test fun folderImportSearchExternalReopenAndDeduplication() {
@@ -770,9 +856,9 @@ class ReaderFlowTest {
             com.guzifeng.oppowrite.data.CharBox(n, ch, n * 10f, 1f, n * 10f + 10f, 15f)
         }, titleText)
         val repair = MainActivity::class.java.getDeclaredMethod("computeAnchorRepairsForPage",
-            Int::class.javaPrimitiveType, model.javaClass).apply { isAccessible = true }
+            List::class.java, model.javaClass).apply { isAccessible = true }
         assertTrue("Zotero titles and native coordinates must stay unmodified",
-            (repair.invoke(activity, 0, model) as List<*>).isEmpty())
+            (repair.invoke(activity, db.getIndexes(doc.docHash), model) as List<*>).isEmpty())
     }
 
     @Test fun backupPickerRoundTripAndSnapshotRestore() {

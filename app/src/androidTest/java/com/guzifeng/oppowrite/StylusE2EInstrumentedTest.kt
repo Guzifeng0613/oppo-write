@@ -489,10 +489,18 @@ class StylusE2EInstrumentedTest {
         assertNotNull("再次点击已标注高亮/小笔图标应打开笔记编辑区", noteRoot)
         assertTrue(clickByDescription(noteRoot!!, "图片与其他格式"))
         instrument.waitForIdleSync()
-        val markdown = instrument.uiAutomation.rootInActiveWindow
-            ?.findAccessibilityNodeInfosByText("Markdown")?.firstOrNull()
-        assertTrue("切到 Markdown", markdown?.performAction(
-            android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+        // A framework PopupMenu exposes its text in a child, while its parent owns the click.
+        // Inject a real tap so both menu implementations take the same route as the user.
+        val menuBounds = android.graphics.Rect()
+        val timeout = SystemClock.uptimeMillis() + 4000
+        while (menuBounds.isEmpty && SystemClock.uptimeMillis() < timeout) {
+            instrument.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText("Markdown")
+                ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == "Markdown" }
+                ?.getBoundsInScreen(menuBounds)
+            if (menuBounds.isEmpty) sleep(80)
+        }
+        assertFalse("找不到 Markdown 选项", menuBounds.isEmpty)
+        tapAt(menuBounds.exactCenterX(), menuBounds.exactCenterY(), stylus = false)
         sleep(300)
         // 确保处于编辑态而非预览态（若有编辑/预览切换按钮，检查 EditText 是否存在）
         var mdEdit = findViewInRoot(noteRoot, { it is EditText }) as EditText?

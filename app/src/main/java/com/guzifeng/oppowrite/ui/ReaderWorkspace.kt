@@ -238,12 +238,24 @@ internal class ReaderWorkspace(
         library.visibility = if (namedLibrary) GONE else VISIBLE
         libraryLabel.visibility = if (namedLibrary) VISIBLE else GONE
         val compact = w < context.px(480)
-        val zoomWidth = context.px(if (compact) 54 else 142)
+        val iconWidth = context.px(if (compact) 40 else 48)
+        val actions = iconWidth * 2
+        for (button in arrayOf(library, left, end.getChildAt(0), right)) {
+            button.layoutParams.width = iconWidth
+            val side = context.px(if (compact) 9 else 12)
+            button.setPadding(side, context.px(12), side, context.px(12))
+        }
+        val zoomAction = context.px(if (compact) 36 else 44)
+        val zoomLabel = context.px(if (compact) 48 else 54)
+        val zoomWidth = zoomLabel + 2 * zoomAction
         for (i in 0 until zoomBar.childCount) {
             val child = zoomBar.getChildAt(i)
-            if (child !== zoom) child.visibility = if (compact) GONE else VISIBLE
+            child.layoutParams.width = if (child === zoom) zoomLabel else zoomAction
+            if (child !== zoom) {
+                val side = context.px(if (compact) 8 else 12)
+                child.setPadding(side, context.px(12), side, context.px(12))
+            }
         }
-        val actions = context.px(96)
         val space = if (spec.stacked) w - gap * 2 else w - 2 * (actions + zoomWidth + gap)
         val dockW = minOf(space, context.px(if (expandedTools) 464 else 366))
         val dockLeftEdge = (w - dockW) / 2

@@ -57,6 +57,7 @@ import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.LibraryShelf
 import com.guzifeng.oppowrite.ui.PageMarks
+import com.guzifeng.oppowrite.ui.ReaderPageLayout
 import com.guzifeng.oppowrite.ui.LibraryTransfers
 import com.guzifeng.oppowrite.ink.InkHistory
 import com.guzifeng.oppowrite.ui.LibraryNotes
@@ -223,7 +224,9 @@ class MainActivity : Activity() {
 
     // 缩放与页面宽度状态
     private var userZoomFactor: Float? = null // null = 适应宽度
-    private var currentPxPerPt: Float = 1.8f
+    private var pageLayout = ReaderPageLayout(emptyArray(), 0, 1f, 0)
+    private val readerWidth: Int
+        get() = workspace.viewport.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
 
     // 双击接收器与弹窗实例
     private var doubleClickReceiver: OppoDoubleClickReceiver? = null
@@ -544,6 +547,8 @@ class MainActivity : Activity() {
                 } else if (mode == ToolMode.HIGHLIGHT) inspector.showTab(0)
                 workspace.closeDrawer()
             }
+            // Keep a 22 dp glyph when the ten drawing controls share a narrow split window.
+            button.setPadding(dp(3f), dp(12f), dp(3f), dp(12f))
             modeButtons[mode] = button
             bar.addView(button, LinearLayout.LayoutParams(0, dp(46f), 1f))
         }
@@ -578,7 +583,7 @@ class MainActivity : Activity() {
             }
         }
         for (target in listOf(pageUndo, pageRedo, pageClear)) {
-            target.setPadding(dp(8f), dp(11f), dp(8f), dp(11f))
+            target.setPadding(dp(3f), dp(12f), dp(3f), dp(12f))
             bar.addView(target, LinearLayout.LayoutParams(0, dp(46f), 1f))
         }
         bar.addView(View(this).apply { setBackgroundColor(Glass.line) },
@@ -713,7 +718,7 @@ class MainActivity : Activity() {
     private fun rememberReadingPosition() {
         val hash = currentDocInfo?.docHash ?: return
         val page = currentCenterPage(lookAhead = 0)
-        val scale = currentPxPerPt
+        val scale = pageLayout.scale(page)
         val zoom = userZoomFactor ?: 1f
         val offset = (pdfScrollView.scrollY - estimatedOffsetForPage(page)).coerceAtLeast(0) / scale
         writes.launch { writeSafely { db.updateDocPosition(hash, page, scale, zoom, offset) } }
@@ -822,6 +827,7 @@ class MainActivity : Activity() {
         pageViews.clear()
         pageOuterContainers.clear()
         pageSizesPt.clear()
+        pageLayout = ReaderPageLayout(emptyArray(), 0, 1f, 0)
         pageTextCache.clear()
         pageStrokeCache.clear()
         pageInkHistory.reset()
@@ -938,14 +944,12 @@ class MainActivity : Activity() {
         bundle.savedIndexes.forEach { highlightById[it.indexId] = it }
         pageHighlights = bundle.savedIndexes.groupBy { it.pageIndex }
 
-        val firstSize = pageSizesPt[0] ?: (595.28f to 841.89f)
         userZoomFactor = bundle.info.zoomFactor.takeUnless { it == 1f }
         selectedIndexId = null
         inspector.reset()
         inspector.translation.updateEngineBadge(QwenMtConfig.displayLabel(this))
-        navigation.bind(bundle.doc, bundle.info.lastPage)
-        val defaultScale = computeFitPxPerPt(firstSize.first)
-        currentPxPerPt = userZoomFactor?.let { (defaultScale * it).coerceIn(0.5f, 6f) } ?: defaultScale
+        navigation.bind(bundle.doc, bundle.info.lastPage, bundle.index)
+        pageLayout = ReaderPageLayout(bundle.sizes, readerWidth, userZoomFactor ?: 1f, dp(18f))
         workspace.viewport.scrollTo(0, 0)
         currentPageVisible = bundle.info.lastPage
         lastPageWindowCenter = -1
@@ -966,7 +970,7 @@ class MainActivity : Activity() {
             pdfPagesColumn.doOnNextLayout {
                 if (generation != docLoadGeneration) return@doOnNextLayout
                 val y = estimatedOffsetForPage(bundle.info.lastPage) +
-                    (bundle.info.offsetPt * currentPxPerPt).toInt()
+                    (bundle.info.offsetPt * pageLayout.scale(bundle.info.lastPage)).toInt()
                 pdfScrollView.scrollTo(0, y)
                 syncPageWindow(force = true)
             }
@@ -989,7 +993,7 @@ class MainActivity : Activity() {
             if (genNow == docLoadGeneration) restorePosition()
         }
 
-        startBackgroundTextAndBitmapPreload(bundle.info.pageCount, generation)
+        startBackgroundIndexing(bundle.info.pageCount, generation)
     }
 
     private fun ensureOuterInColumn(p: Int): FrameLayout {
@@ -1000,9 +1004,8 @@ class MainActivity : Activity() {
             }
             return existing
         }
-        val sizePt = pageSizesPt[p] ?: (595.28f to 841.89f)
-        val wPx = (sizePt.first * currentPxPerPt).toInt().coerceAtLeast(64)
-        val hPx = (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64)
+        val wPx = pageLayout.width(p)
+        val hPx = pageLayout.height(p)
         val outer = FrameLayout(this).apply {
             tag = p
             layoutParams = LinearLayout.LayoutParams(wPx, hPx).apply { bottomMargin = dp(18f) }
@@ -1029,34 +1032,10 @@ class MainActivity : Activity() {
         return lo
     }
 
-    private fun estimatedOffsetForPage(page: Int): Int {
-        val p = page.coerceIn(0, (currentDocInfo?.pageCount ?: 1) - 1)
-        val marginBottom = dp(18f)
-        var y = pdfPagesColumn.paddingTop
-        for (i in 0 until p) {
-            val sizePt = pageSizesPt[i] ?: (595.28f to 841.89f)
-            y += (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64) + marginBottom
-        }
-        return y.coerceAtLeast(0)
-    }
+    private fun estimatedOffsetForPage(page: Int) = pdfPagesColumn.paddingTop + pageLayout.top(page)
 
-    private fun currentCenterPage(lookAhead: Int = dp(120f)): Int {
-        val info = currentDocInfo ?: return 0
-        val n = info.pageCount
-        if (n <= 1) return 0
-        // 纯算术估算当前 scrollY 落在哪一页（O(n) 简单加法或近似公式，不碰 View 测量），极快
-        val scrollY = pdfScrollView.scrollY
-        val targetY = scrollY + lookAhead
-        var acc = pdfPagesColumn.paddingTop
-        val mb = dp(18f)
-        for (p in 0 until n) {
-            val sizePt = pageSizesPt[p] ?: (595.28f to 841.89f)
-            val h = (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64)
-            if (targetY <= acc + h) return p
-            acc += h + mb
-        }
-        return (n - 1).coerceAtLeast(0)
-    }
+    private fun currentCenterPage(lookAhead: Int = dp(120f)): Int =
+        pageLayout.pageAt(pdfScrollView.scrollY + lookAhead - pdfPagesColumn.paddingTop)
 
     private fun setupPdfScrollListener() {
         pdfScrollView.viewTreeObserver.addOnScrollChangedListener {
@@ -1108,8 +1087,8 @@ class MainActivity : Activity() {
         if (existing != null && existing.parent === outer) return
 
         val sizePt = pageSizesPt[p] ?: (595.28f to 841.89f)
-        val wPx = (sizePt.first * currentPxPerPt).toInt().coerceAtLeast(64)
-        val hPx = (sizePt.second * currentPxPerPt).toInt().coerceAtLeast(64)
+        val wPx = pageLayout.width(p)
+        val hPx = pageLayout.height(p)
         val pv = PdfPageView(this@MainActivity)
         pv.bind(hash, p, sizePt.first, sizePt.second,
             pageHighlights[p].orEmpty(),
@@ -1144,10 +1123,10 @@ class MainActivity : Activity() {
             pvLp.height = hPx
         }
         pv.tag = outer
-        pv.applyScale(currentPxPerPt)
+        pv.applyScale(pageLayout.scale(p))
         pageViews[p] = pv
 
-        val cacheKey = "$hash:$p:$wPx"
+        val cacheKey = "$hash:$p:${pageLayout.rasterWidth(p)}"
         val cached = bitmapCache.get(cacheKey)
         if (cached != null && !cached.isRecycled) {
             pv.setRenderedBitmap(cached)
@@ -1158,6 +1137,7 @@ class MainActivity : Activity() {
 
     private fun unmountPage(p: Int) {
         val pv = pageViews.remove(p) ?: return
+        pageTextCache.remove(p)
         pageRenderJobs.remove(p)?.cancel()
         pv.releaseResources()
         val outer = pv.tag as? ViewGroup ?: pageOuterContainers[p]
@@ -1174,9 +1154,7 @@ class MainActivity : Activity() {
                 try { PdfEngine.pageText(doc, p) } catch (_: Exception) { null }
             } ?: return@launch
             if (gen != docLoadGeneration || currentDocInfo?.docHash != hash) return@launch
-            pageTextCache[p] = model
-            navigation.indexText(p, model)
-            pageViews[p]?.setPageText(model)
+            publishText(p, model)
             // 若该页当前挂载的仍是同一 View 实例，立即重试识别该笔划过的区域
             if (pageViews[p] === pageView) retry()
         }
@@ -1192,9 +1170,7 @@ class MainActivity : Activity() {
             try {
                 val model = withContext(WorkThreads.io) { PdfEngine.pageText(doc, page) }
                 if (pdfDoc === doc && currentDocInfo?.docHash == hash) {
-                    pageTextCache[page] = model
-                    navigation.indexText(page, model)
-                    pageViews[page]?.setPageText(model)
+                    publishText(page, model)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -1203,13 +1179,38 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun computeFitPxPerPt(pageWidthPt: Float): Float {
-        val width = workspace.viewport.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        return (width.toFloat() / pageWidthPt.coerceAtLeast(1f)).coerceAtMost(6f)
+    private fun publishText(page: Int, model: PageTextModel) {
+        navigation.indexText(page, model)
+        pageViews[page]?.let { view ->
+            if (pageTextCache.put(page, model) !== model) view.setPageText(model)
+        }
+        if (model.text.isBlank()) return
+        val anchors = pageHighlights[page].orEmpty().filter {
+            it.quads.isNotEmpty() && it.charEnd > it.charStart
+        }.map { it.copy() }
+        if (anchors.isEmpty()) return
+        val generation = docLoadGeneration
+        uiScope.launch {
+            val repaired = withContext(WorkThreads.compute) { computeAnchorRepairsForPage(anchors, model) }
+            if (generation != docLoadGeneration || repaired.isEmpty()) return@launch
+            for (item in repaired) {
+                val current = highlightById[item.indexId] ?: continue
+                if (current.quotedText != item.quotedText) continue
+                current.charStart = item.charStart
+                current.charEnd = item.charEnd
+                current.quads = item.quads
+                current.textHash = item.textHash
+                persist(current)
+            }
+            pageViews[page]?.setHighlights(pageHighlights[page].orEmpty())
+            navigation.refreshMarks(page)
+            inspector.refreshPreview()
+        }
     }
 
     private fun resetFitWidth() {
         userZoomFactor = null
+        workspace.viewport.scrollTo(0, 0)
         applyLayoutAndRenderForScale()
     }
 
@@ -1222,27 +1223,24 @@ class MainActivity : Activity() {
 
     private fun applyLayoutAndRenderForScale() {
         val info = currentDocInfo ?: return
-        val scale: Float
-        run {
-            val firstSize = pageSizesPt[0] ?: (595.28f to 841.89f)
-            val baseFit = computeFitPxPerPt(firstSize.first)
-            scale = if (userZoomFactor != null) (baseFit * (userZoomFactor ?: 1f)).coerceIn(0.5f, 6f) else baseFit
+        val before = pageLayout
+        val zoom = userZoomFactor ?: 1f
+        if (before.viewportWidth == readerWidth && before.zoom == zoom) {
+            updatePageIndicator()
+            return
         }
-        if (scale == currentPxPerPt) { updatePageIndicator(); return }
         val page = currentCenterPage(lookAhead = 0)
-        val heightPt = pageSizesPt[page]?.second ?: 841.89f
+        val layout = before.resize(readerWidth, zoom)
         val offset = pdfScrollView.scrollY - estimatedOffsetForPage(page)
-        val restoredOffset = ReaderSizing.scrollAfterResize(offset,
-            (heightPt * currentPxPerPt).toInt(), (heightPt * scale).toInt())
-        currentPxPerPt = scale
+        val restoredOffset = ReaderSizing.scrollAfterResize(offset, before.height(page), layout.height(page))
+        pageLayout = layout
         pageRenderJobs.values.forEach { it.cancel() }
         pageRenderJobs.clear()
 
         // 主线程只按内存中已缓存的尺寸批量更新容器与已挂载页的宽高，不做逐页 IO 切换，也不全量渲染位图
         for (p in 0 until info.pageCount) {
-            val sizePt = pageSizesPt[p] ?: continue
-            val wPx = (sizePt.first * scale).toInt().coerceAtLeast(64)
-            val hPx = (sizePt.second * scale).toInt().coerceAtLeast(64)
+            val wPx = layout.width(p)
+            val hPx = layout.height(p)
             val outer = pageOuterContainers[p]
             if (outer != null) {
                 val lp = outer.layoutParams
@@ -1255,11 +1253,11 @@ class MainActivity : Activity() {
             val pv = pageViews[p]
             if (pv != null) {
                 pv.penWidthPt = currentPenWidthPt
-                pv.applyScale(scale)
+                pv.applyScale(layout.scale(p))
             }
         }
         pdfPagesColumn.doOnNextLayout {
-            if (currentDocInfo !== info || currentPxPerPt != scale) return@doOnNextLayout
+            if (currentDocInfo?.docHash != info.docHash || pageLayout !== layout) return@doOnNextLayout
             pdfScrollView.scrollTo(0, estimatedOffsetForPage(page) + restoredOffset)
             if (userZoomFactor == null) workspace.viewport.scrollTo(0, 0)
             syncPageWindow(force = true)
@@ -1268,47 +1266,30 @@ class MainActivity : Activity() {
         pdfPagesColumn.requestLayout()
     }
 
-    private fun startBackgroundTextAndBitmapPreload(pageCount: Int, generation: Int) {
-        // 只后台顺序预取文本层（供荧光划词秒识别），绝不预渲染全部页位图！
+    private fun startBackgroundIndexing(pageCount: Int, generation: Int) {
         docPreloadJob?.cancel()
         docPreloadJob = uiScope.launch {
             val doc = pdfDoc ?: return@launch
-            val hash = currentDocInfo?.docHash ?: return@launch
-            for (p in 0 until pageCount) {
+            for (page in 0 until pageCount) {
                 if (generation != docLoadGeneration || !isActive) return@launch
-                if (pageTextCache.containsKey(p)) continue
-                // 当前可见页 ±2 交给 mountPage 的高优先后台提取处理
-                if (kotlin.math.abs(p - currentPageVisible) <= 2) {
-                    prefetchPageTextNow(p)
+                if (pageTextCache.containsKey(page) || navigation.indexed(page) ||
+                    (generation to page) in priorityTextPages) continue
+                if (pageViews.containsKey(page)) {
+                    prefetchPageTextNow(page)
                     continue
                 }
-                try {
-                    val model = withContext(WorkThreads.io) {
-                        try { PdfEngine.pageText(doc, p) } catch (_: Exception) { null }
-                    } ?: continue
-                    if (generation != docLoadGeneration || !isActive) return@launch
-                    pageTextCache[p] = model
-                    navigation.indexText(p, model)
-                    pageViews[p]?.setPageText(model)
-
-                    val repaired = withContext(WorkThreads.compute) {
-                        computeAnchorRepairsForPage(p, model)
-                    }
-                    if (repaired.isNotEmpty() && generation == docLoadGeneration) {
-                        repaired.filter { highlightById[it.indexId] === it }.forEach(::persist)
-                        pageViews[p]?.setHighlights(highlightById.values.filter { it.pageIndex == p })
-                    }
-                    kotlinx.coroutines.delay(15L)
-                } catch (_: Throwable) {}
+                val model = withContext(WorkThreads.io) {
+                    try { PdfEngine.pageText(doc, page) } catch (_: Exception) { null }
+                } ?: continue
+                if (generation != docLoadGeneration || !isActive) return@launch
+                publishText(page, model)
+                kotlinx.coroutines.delay(15L)
             }
         }
     }
 
     /** 纯后台计算的锚点自愈：返回需要更新的高亮项列表（无改动返回空列表），不触碰任何 View 或数据库。 */
-    private fun computeAnchorRepairsForPage(pageIndex: Int, model: PageTextModel): List<InkIndex> {
-        if (model.text.isBlank()) return emptyList()
-        val pageItems = highlightById.values.filter { it.pageIndex == pageIndex }
-        if (pageItems.isEmpty()) return emptyList()
+    private fun computeAnchorRepairsForPage(pageItems: List<InkIndex>, model: PageTextModel): List<InkIndex> {
         val changedList = mutableListOf<InkIndex>()
         for (item in pageItems) {
             // Standalone notes and PDF-native annotations have no character anchors to repair.
@@ -1324,11 +1305,9 @@ class MainActivity : Activity() {
             if (idx < 0) idx = model.text.indexOf(expected)
             if (idx >= 0) {
                 val endIdx = (idx + expected.length).coerceAtMost(model.text.length)
-                item.charStart = idx
-                item.charEnd = endIdx
-                item.quads = model.quadsForRange(idx, endIdx)
-                item.textHash = Integer.toHexString(expected.hashCode())
-                changedList.add(item)
+                val rects = model.quadsForRange(idx, endIdx)
+                if (rects.isNotEmpty()) changedList.add(item.copy(charStart = idx, charEnd = endIdx,
+                    quads = rects, textHash = Integer.toHexString(expected.hashCode())))
             }
         }
         return changedList
@@ -1357,9 +1336,9 @@ class MainActivity : Activity() {
         updatePageIndicator()
         val outer = ensureOuterInColumn(targetPage)
         ensurePageMounted(targetPage)
-        val scrollTarget = (if (outer.top > 0) outer.top else estimatedOffsetForPage(targetPage)) + (offsetPt * currentPxPerPt).toInt()
+        val scrollTarget = (if (outer.top > 0) outer.top else estimatedOffsetForPage(targetPage)) + (offsetPt * pageLayout.scale(targetPage)).toInt()
         if (smooth) pdfScrollView.smoothScrollTo(0, scrollTarget) else pdfScrollView.scrollTo(0, scrollTarget)
-        val scale = currentPxPerPt
+        val scale = pageLayout.scale(targetPage)
         val zoom = userZoomFactor ?: 1f
         writes.launch { writeSafely { db.updateDocPosition(info.docHash, targetPage, scale, zoom, offsetPt) } }
         renderNearPages(targetPage)
@@ -1372,7 +1351,7 @@ class MainActivity : Activity() {
         workspace.updatePage(label, zoom)
         refreshInkActions()
         val y = pdfScrollView.scrollY - (pageOuterContainers[currentPageVisible]?.top ?: 0)
-        navigation.update(currentPageVisible, y / currentPxPerPt)
+        navigation.update(currentPageVisible, y / pageLayout.scale(currentPageVisible))
         inspector.refreshPreview()
     }
 
@@ -1479,8 +1458,7 @@ class MainActivity : Activity() {
             if (pageViews[p] == null) continue
             val running = pageRenderJobs[p]
             if (running != null && running.isActive) continue
-            val sizePt = pageSizesPt[p] ?: continue
-            val widthPx = (sizePt.first * currentPxPerPt).toInt().coerceAtLeast(64)
+            val widthPx = pageLayout.rasterWidth(p)
             val hash = info.docHash
             val cacheKey = "$hash:$p:$widthPx"
             val cached = bitmapCache.get(cacheKey)
@@ -1742,11 +1720,14 @@ class MainActivity : Activity() {
         val info = currentDocInfo ?: return
         val preferred = currentPageVisible
         val contextOn = QwenMtConfig.isPaperContextEnabled(this)
-        val pages = if (contextOn) ((preferred - 2..preferred + 2) + listOf(0, 1))
-            .associateWith { pageTextCache[it]?.text.orEmpty() } else emptyMap()
+        val nearby = if (contextOn) ((preferred - 2..preferred + 2) + listOf(0, 1))
+            .filter { it in 0 until info.pageCount }.associateWith { pageTextCache[it]?.text } else emptyMap()
         translateJob = uiScope.launch {
             try {
-                val hint = (if (contextOn) withContext(WorkThreads.compute) {
+                val hint = (if (contextOn) withContext(WorkThreads.io) {
+                    val pages = nearby.mapValues { (page, text) ->
+                        text ?: ReaderIndex.cachedText(db, info.docHash, page)
+                    }
                     val (_, page) = PaperContextExtractor.selectBestPageText(pages, preferred, clean)
                     QwenMtContextStore.PageContextHint(
                         info.title,

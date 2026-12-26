@@ -24,6 +24,7 @@ import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.abs
@@ -46,8 +47,13 @@ internal class PdfSession(
     val renderer: PdfRenderer
 ) {
     val lock = ReentrantLock()
-    val pageSizes = HashMap<Int, Pair<Float, Float>>()
-    val textCache = HashMap<Int, PageTextModel>()
+    val pageSizes = ConcurrentHashMap<Int, Pair<Float, Float>>()
+    var closed = false
+        private set
+    // Full character geometry is only needed near the current page. Searchable text is cached on disk.
+    val textCache = object : LinkedHashMap<Int, PageTextModel>(24, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageTextModel>?) = size > 24
+    }
 
     @Volatile
     private var pdfBoxDoc: PDDocument? = null
@@ -56,6 +62,7 @@ internal class PdfSession(
 
     /** 供 API<37 分支复用同一个 PDDocument 读取文本（调用方需在 session.lock 内调用） */
     fun obtainPdfBoxDoc(): PDDocument? {
+        if (closed) return null
         if (pdfBoxDoc != null && !pdfBoxDoc!!.document.isClosed) return pdfBoxDoc
         if (pdfBoxLoadTried && pdfBoxDoc == null) return null
         pdfBoxLoadTried = true
@@ -71,11 +78,13 @@ internal class PdfSession(
 
     fun close() {
         lock.withLock {
+            if (closed) return
+            closed = true
             try { pdfBoxDoc?.close() } catch (_: Exception) {}
             pdfBoxDoc = null
             try { renderer.close() } catch (_: Exception) {}
             try { pfd.close() } catch (_: Exception) {}
-            textCache.clear()
+            synchronized(textCache) { textCache.clear() }
             pageSizes.clear()
         }
     }
@@ -212,6 +221,7 @@ object PdfEngine {
         val s = doc.session
         s.pageSizes[idx]?.let { return it }
         s.lock.withLock {
+            check(!s.closed) { "文档已关闭" }
             s.pageSizes[idx]?.let { return it }
             val page = s.renderer.openPage(idx)
             try {
@@ -227,21 +237,19 @@ object PdfEngine {
     fun renderPage(doc: PdfDoc, pageIndex: Int, widthPx: Int, scale: Float = 1f): Bitmap {
         val idx = pageIndex.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
         val (wPt, hPt) = pageSizePt(doc, idx)
-        val finalWidth = (widthPx * scale).toInt().coerceAtLeast(64)
-        val finalHeight = (finalWidth.toFloat() * (hPt / wPt.coerceAtLeast(1f))).toInt().coerceAtLeast(64)
-
-        val bitmap = Bitmap.createBitmap(finalWidth, finalHeight, Bitmap.Config.ARGB_8888)
-        bitmap.eraseColor(Color.WHITE)
+        val aspect = hPt.coerceAtLeast(1f) / wPt.coerceAtLeast(1f)
+        val finalWidth = PdfRaster.width((widthPx * scale).toInt(), wPt, hPt)
+        val finalHeight = (finalWidth * aspect).toInt().coerceIn(1, PdfRaster.MAX_HEIGHT)
         val s = doc.session
         s.lock.withLock {
-            val page = s.renderer.openPage(idx)
-            try {
+            check(!s.closed) { "文档已关闭" }
+            val bitmap = Bitmap.createBitmap(finalWidth, finalHeight, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(Color.WHITE)
+            s.renderer.openPage(idx).use { page ->
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            } finally {
-                page.close()
             }
+            return bitmap
         }
-        return bitmap
     }
 
     fun pageText(doc: PdfDoc, pageIndex: Int): PageTextModel {
@@ -251,6 +259,17 @@ object PdfEngine {
             s.textCache[idx]?.let { return it }
         }
 
+        // Foreground selection can catch up with prefetch while waiting on the PDF session.
+        return s.lock.withLock {
+            check(!s.closed) { "文档已关闭" }
+            synchronized(s.textCache) { s.textCache[idx]?.let { return it } }
+            val result = readPageText(doc, idx)
+            synchronized(s.textCache) { s.textCache[idx] = result }
+            result
+        }
+    }
+
+    private fun readPageText(doc: PdfDoc, idx: Int): PageTextModel {
         // 首选 PdfBox 逐字符精确坐标（左上原点 pt，坐标与渲染像素严格一一对应）。
         // 注意：Android 17 原生 getTextContents() 返回的是「整行/整段大矩形 bounds」而非逐字符框，
         // 按行外接框估算单字位置在复杂排版、跨行断词、上下标场景下会发生坐标漂移，导致荧光划词命中错位，
@@ -270,14 +289,10 @@ object PdfEngine {
             } ?: model
         }
 
-        val result = model ?: run {
+        return model ?: run {
             val (wPt, hPt) = pageSizePt(doc, idx)
             PageTextModel(wPt, hPt, emptyList(), "")
         }
-        synchronized(s.textCache) {
-            s.textCache[idx] = result
-        }
-        return result
     }
 
     @RequiresApi(37)

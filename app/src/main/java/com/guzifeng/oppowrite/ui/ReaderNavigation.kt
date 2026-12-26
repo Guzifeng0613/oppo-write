@@ -16,8 +16,7 @@ import com.guzifeng.oppowrite.R
 import com.guzifeng.oppowrite.pdf.Chapter
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
-import com.guzifeng.oppowrite.pdf.readOutline
-import com.guzifeng.oppowrite.pdf.inferChapters
+import com.guzifeng.oppowrite.data.ReaderIndex
 import com.guzifeng.oppowrite.data.PageTextModel
 import com.guzifeng.oppowrite.util.WorkThreads
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +40,17 @@ internal class ReaderNavigation(
     private var manuallySelected = false
     private val detected = sortedMapOf<Int, List<Chapter>>()
     private var loading: Job? = null
+    private var refreshPending = false
+    private val showDetected = Runnable {
+        refreshPending = false
+        if (hasBookmarks != false) return@Runnable
+        chapters = detected.values.flatten()
+        tabs.getChildAt(0).apply { isEnabled = true; alpha = 1f }
+        if (!manuallySelected) tabs.select(0)
+        refreshList()
+    }
+    private var cache: ReaderIndex? = null
+    private val indexing = mutableSetOf<Int>()
     private val thumbnails = object : LruCache<Int, Bitmap>(6 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
     }
@@ -83,8 +93,13 @@ internal class ReaderNavigation(
         }, MATCH_PARENT, context.px(52))
     }
 
-    fun bind(doc: PdfDoc?, current: Int) {
+    fun bind(doc: PdfDoc?, current: Int, index: ReaderIndex? = null) {
+        removeCallbacks(showDetected)
+        refreshPending = false
         loading?.cancel()
+        loading = null
+        cache = index
+        indexing.clear()
         document = doc
         thumbnails.evictAll()
         chapters = emptyList()
@@ -96,10 +111,10 @@ internal class ReaderNavigation(
         tabs.select(0)
         tabs.getChildAt(0).isEnabled = false
         refreshList()
-        if (doc == null) return
-        loading = scope.launch {
-            val outline = withContext(WorkThreads.io) { runCatching { doc.readOutline() }.getOrDefault(emptyList()) }
-            if (document !== doc) return@launch
+        if (doc == null || index == null) return
+        detected.putAll(index.inferred)
+        fun display(outline: List<Chapter>) {
+            if (document !== doc) return
             hasBookmarks = outline.isNotEmpty()
             chapters = outline.ifEmpty { detected.values.flatten() }
             val toc = tabs.getChildAt(0)
@@ -108,20 +123,39 @@ internal class ReaderNavigation(
             if (chapters.isEmpty()) tabs.select(1)
             refreshList()
         }
+        if (index.bookmarks != null) display(index.bookmarks)
+        else loading = scope.launch {
+            display(withContext(WorkThreads.io) { runCatching { index.outline(doc) }.getOrDefault(emptyList()) })
+        }
     }
+
+    fun indexed(page: Int) = cache?.hasText(page) == true && (hasBookmarks == true || page in detected)
 
     fun indexText(page: Int, model: PageTextModel) {
         val doc = document ?: return
-        if (hasBookmarks == true || detected.containsKey(page)) return
+        val index = cache ?: return
+        if (indexed(page) || !indexing.add(page)) return
         scope.launch {
-            val lines = withContext(WorkThreads.compute) { inferChapters(page, model) }
-            if (document !== doc || hasBookmarks == true || lines.isEmpty()) return@launch
-            detected[page] = lines
-            if (hasBookmarks == false) {
-                chapters = detected.values.flatten()
-                tabs.getChildAt(0).apply { isEnabled = true; alpha = 1f }
-                if (!manuallySelected) tabs.select(0)
-                refreshList()
+            try {
+                loading?.join()
+                if (document !== doc || indexed(page)) return@launch
+                val save = !index.hasText(page)
+                val infer = hasBookmarks == false && page !in detected
+                val lines = withContext(WorkThreads.io) { index.index(page, model, save, infer) }
+                if (document !== doc) return@launch
+                index.markText(page)
+                if (infer) {
+                    detected[page] = lines
+                    if (lines.isNotEmpty() && !refreshPending) {
+                        // Show the first hit immediately. Batch subsequent list rebuilds for long books.
+                        if (chapters.isEmpty()) showDetected.run() else {
+                            refreshPending = true
+                            postDelayed(showDetected, 150)
+                        }
+                    }
+                }
+            } finally {
+                if (document === doc) indexing.remove(page)
             }
         }
     }

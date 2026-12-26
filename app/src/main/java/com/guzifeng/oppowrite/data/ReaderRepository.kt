@@ -27,7 +27,8 @@ internal class ReaderRepository(context: Context) {
         val info: PdfDocInfo,
         val savedIndexes: List<InkIndex>,
         val sizes: Array<Pair<Float, Float>>,
-        val strokesMap: Map<Int, MutableList<InkStroke>>
+        val strokesMap: Map<Int, MutableList<InkStroke>>,
+        val index: ReaderIndex
     )
 
     fun open(source: Source): OpenDocument {
@@ -86,7 +87,8 @@ internal class ReaderRepository(context: Context) {
                         size
                     } else PdfEngine.pageSizePt(doc, page)
                 }
-                val result = OpenDocument(doc, info, db.getIndexes(hash), sizes, db.getDocumentInk(hash))
+                val result = OpenDocument(doc, info, db.getIndexes(hash), sizes, db.getDocumentInk(hash),
+                    ReaderIndex.load(db, hash, count))
                 db.upsertDoc(info)
                 if (local == input) discardCopy = false
                 if (stored == null && count <= 24000) runCatching {
