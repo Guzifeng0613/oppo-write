@@ -92,9 +92,11 @@ class LibraryDataTest {
         val changed = PaperMetadata(PaperField.entries.filter { it != TITLE }.associateWith { it.label + "值" },
             PaperMetadata.parseTags("模型/训练, 实验；模型 / 训练"), PaperReference(true, true, true, mapOf("training" to "训练")), true)
         db.changeLibrary(LibraryEdit.Details(info.docHash, "人工校正", changed))
+        val expected = changed.copy(demo = true)
+        assertEquals(expected, db.getDoc(info.docHash)!!.metadata)
         val opened = repository.open(ReaderRepository.Source.Existing(info))
         try {
-            assertEquals(changed, opened.info.metadata)
+            assertEquals(expected, opened.info.metadata)
             assertEquals("人工校正", opened.info.title)
             assertEquals(2, opened.info.metadata.tags.size)
             assertTrue(opened.info.metadata.matchesTag("模型"))

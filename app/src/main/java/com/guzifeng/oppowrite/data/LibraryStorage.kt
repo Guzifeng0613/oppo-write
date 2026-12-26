@@ -203,8 +203,13 @@ internal fun IndexDatabase.applyLibraryEdit(edit: LibraryEdit) {
             }
             is LibraryEdit.Details -> {
                 require(edit.title.isNotBlank()) { "请输入文献标题" }
+                // An editor may have opened before a file import completed. Only the
+                // visible bibliography and reference options belong to that form.
+                val current = requireNotNull(getDoc(edit.hash)) { "文献已变更" }.metadata
+                val updated = current.copy(fields = edit.metadata.fields, tags = edit.metadata.tags,
+                    reference = edit.metadata.reference, extracted = current.extracted || edit.metadata.extracted)
                 val values = ContentValues().apply {
-                    put("metadata_json", edit.metadata.encode())
+                    put("metadata_json", updated.encode())
                     put("title", edit.title.trim())
                 }
                 check(update("documents", values, "doc_hash=?", arrayOf(edit.hash)) == 1) { "文献已变更" }

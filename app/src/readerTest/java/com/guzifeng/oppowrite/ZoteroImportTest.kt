@@ -235,6 +235,14 @@ class ZoteroImportTest {
         val source = ZoteroFixture.zip(zip)
         ZoteroImporter.importFile(app, source)
         val doc = db.listDocs().single { it.hasPdf }
+        // A bibliography form cannot remove files or change import IDs, even if opened
+        // with metadata that predates the arrival of the attachment bundle.
+        db.changeLibrary(LibraryEdit.Details(doc.docHash, "修订后的题名",
+            PaperMetadata(fields = doc.metadata.fields + (AUTHOR to "本地作者"), tags = doc.metadata.tags)))
+        val edited = db.getDoc(doc.docHash)!!
+        assertTrue(edited.metadata.zoteroIds.isNotEmpty())
+        assertEquals(doc.metadata.zoteroIds, edited.metadata.zoteroIds)
+        assertEquals(doc.metadata.attachments, edited.metadata.attachments)
         val note = db.getIndexes(doc.docHash).single { it.quads.isEmpty() }
         db.upsertIndex(note.copy(noteRichHtml = "<b>本地记录</b>"))
         val ink = db.getPageInk(doc.docHash, 1).single().copy(color = 0xffaa3300.toInt())
@@ -245,6 +253,8 @@ class ZoteroImportTest {
         assertEquals(result.details(), missing.size, result.repaired)
         assertEquals(0, result.attached + result.strokes + result.attachments + result.notes + result.highlights)
         val restored = db.getDoc(doc.docHash)!!
+        assertEquals("修订后的题名", restored.title)
+        assertEquals("本地作者", restored.metadata[AUTHOR])
         assertEquals(doc.docHash, PdfEngine.computeSha256(File(restored.filePath)))
         assertEquals(ink.color, db.getPageInk(doc.docHash, 1).single().color)
         val memo = db.getIndexes(doc.docHash).single { it.indexId == note.indexId }
