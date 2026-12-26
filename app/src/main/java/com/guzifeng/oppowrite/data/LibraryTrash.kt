@@ -164,7 +164,12 @@ internal fun IndexDatabase.restoreItem(item: TrashItem) {
 
 /** Enumerate only files owned by this library. Never remove content at a user-selected URI. */
 internal fun SQLiteDatabase.libraryFiles(): Set<String> = buildSet {
-    rawQuery("SELECT file_path FROM documents", null).use { c -> while (c.moveToNext()) add(c.getString(0)) }
+    rawQuery("SELECT file_path,metadata_json FROM documents", null).use { c ->
+        while (c.moveToNext()) {
+            c.getString(0).takeIf { it.isNotEmpty() }?.let { add(it) }
+            PaperMetadata.decode(c.getString(1)).attachments.forEach { add(it.path) }
+        }
+    }
     rawQuery("SELECT images_json FROM ink_index", null).use { c ->
         while (c.moveToNext()) addAll(JSONArray(c.getString(0)).strings())
     }
@@ -174,7 +179,7 @@ internal fun SQLiteDatabase.libraryFiles(): Set<String> = buildSet {
 }
 
 internal fun Context.removeOrphans(paths: Set<String>) {
-    val allowed = listOf("imported_pdfs", "note_images", "demo").map { File(filesDir, it).canonicalFile }
+    val allowed = listOf("imported_pdfs", "note_images", "demo", "attachments").map { File(filesDir, it).canonicalFile }
     paths.forEach { path ->
         runCatching {
             val file = File(path).canonicalFile

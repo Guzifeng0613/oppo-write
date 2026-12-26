@@ -21,11 +21,8 @@ import com.guzifeng.oppowrite.ui.px
 class ColorBarPopup(private val anchorView: View) {
 
     companion object {
-        /** 预设荧光色：黄/ 绿 / 蓝 / 粉 / 紫 */
-        val PALETTE: List<Int> = listOf(
-            0xFFFFD54F.toInt(), 0xFF80DE80.toInt(), 0xFF80D8FF.toInt(), 0xFFFF80AB.toInt(), 0xFFB39DDB.toInt()
-        )
-        val COLOR_NAMES = listOf("柠檬黄", "薄荷绿", "天空蓝", "樱花粉", "薰衣草紫")
+        val PALETTE = com.guzifeng.oppowrite.data.HighlightColors.palette
+        val COLOR_NAMES = com.guzifeng.oppowrite.data.HighlightColors.labels
         val DEFAULT_COLOR: Int = PALETTE[0]
     }
 
@@ -46,13 +43,13 @@ class ColorBarPopup(private val anchorView: View) {
         val anchor = parent.fromScreen(anchorScreenRect)
         val gap = context.px(6)
         val extra = if (translate == null) 0 else context.px(64)
-        val w = minOf(area.width(), context.px(300) + extra)
+        val w = minOf(area.width(), context.px(396) + extra)
         val h = minOf(area.height(), context.px(56))
         val content = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             frost(28, overlay = true)
             setPadding(gap, 0, gap, 0)
-            val chipSize = ((w - 2 * gap - extra) / 6 - context.px(10)).coerceIn(1, context.px(24))
+            val chipSize = ((w - 2 * gap - extra) / (PALETTE.size + 1) - context.px(6)).coerceIn(1, context.px(24))
             PALETTE.forEachIndexed { index, color ->
                 val button = InkSwatch(context, COLOR_NAMES[index], color,
                     (chipSize / resources.displayMetrics.density).toInt().coerceAtLeast(1)).apply {

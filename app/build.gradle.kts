@@ -53,6 +53,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // PDFBox-Android：用于 API < 37 设备/模拟器的字符级文本坐标提取，以及导出 PDF 标准高亮批注写回
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Parse and sanitize Zotero's HTML note fragments entirely offline.
+    implementation("org.jsoup:jsoup:1.21.2")
     // Bundled Latin recognizer. Image-only PDFs must work without Play Services or a model download.
     implementation("com.google.mlkit:text-recognition:16.0.1")
     // Small word-level CNN for stylus selections. Uses the packaged CPU runtime on both supported ABIs.

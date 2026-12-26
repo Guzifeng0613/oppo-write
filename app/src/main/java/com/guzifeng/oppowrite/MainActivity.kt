@@ -57,6 +57,8 @@ import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
 import com.guzifeng.oppowrite.ui.LibraryShelf
 import com.guzifeng.oppowrite.ui.LibraryTransfers
+import com.guzifeng.oppowrite.ui.LibraryNotes
+import com.guzifeng.oppowrite.ui.ZoteroTransfers
 import com.guzifeng.oppowrite.ui.ReadingPreferences
 import com.guzifeng.oppowrite.ui.PaperReferenceEditor
 import com.guzifeng.oppowrite.ui.confirmLibraryAction
@@ -253,6 +255,7 @@ class MainActivity : Activity() {
         buildMainLayout()
         setupPdfScrollListener()
         buildLeftShelfOverlay()
+        savedInstanceState?.let(zoteroTransfers::restoreState)
         applyRenderAccelSettings()
         scanSettings = GlobalScanSettings(rootContainer, uiScope)
 
@@ -309,6 +312,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("reading", !shelfOpen && currentDocInfo != null)
+        zoteroTransfers.saveState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -343,6 +347,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         if (ReaderScanSource.active === readerScan) ReaderScanSource.active = null
         activeNoteEditor?.saveDraft()
+        libraryNotes.saveDraft()
         rememberReadingPosition()
         inkSaveQueue.flushAllNowAsync()
         super.onPause()
@@ -356,6 +361,7 @@ class MainActivity : Activity() {
         pageRenderJobs.clear()
         inkSaveQueue.flushAllNowAsync()
         activeNoteEditor?.dismissSilently()
+        libraryNotes.close()
         if (Build.VERSION.SDK_INT >= 33) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             backCallback = null
@@ -578,9 +584,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private val zoteroTransfers by lazy {
+        ZoteroTransfers(this, rootContainer, uiScope) {
+            refreshShelfList(reset = true, reloadNotes = true)
+            ensureDailySnapshot()
+        }
+    }
+
+    private val libraryNotes by lazy {
+        LibraryNotes(rootContainer, uiScope, ::mutateLibrary, {
+            pendingImageEditor = it
+            launchNoteImagePicker()
+        }, zoteroTransfers::saveAttachment)
+    }
+
     private fun buildLeftShelfOverlay() {
         leftShelfOverlay = LibraryShelf(this, uiScope,
             onImport = { importFolder = leftShelfOverlay.importFolder; launchPdfPicker() },
+            onZotero = { zoteroTransfers.open(leftShelfOverlay.importFolder) },
+            onMaterials = libraryNotes::open,
             onDemo = { openDocument(Source.Demo) },
             onOpen = ::openExistingDoc,
             onDelete = ::confirmDeleteDocument,
@@ -1226,6 +1248,9 @@ class MainActivity : Activity() {
         if (pageItems.isEmpty()) return emptyList()
         val changedList = mutableListOf<InkIndex>()
         for (item in pageItems) {
+            // Standalone notes and PDF-native annotations have no character anchors to repair.
+            // Searching their titles can otherwise paint an unrelated occurrence of the same text.
+            if (item.quads.isEmpty() || item.charEnd <= item.charStart) continue
             val s = item.charStart.coerceIn(0, model.text.length)
             val e = item.charEnd.coerceIn(s, model.text.length)
             val currentText = if (e > s) model.text.substring(s, e).trim() else ""
@@ -1347,6 +1372,7 @@ class MainActivity : Activity() {
         if (preferencesPanel?.isShowing == true) return@openSettingsSafely
         val panel = ReadingPreferences(this, rootContainer, "文库设置")
         panel.section("文库与导出")
+        panel.action("导入 Zotero", "RDF 或 ZIP") { panel.dismiss(); zoteroTransfers.open(leftShelfOverlay.importFolder) }
         panel.action("备份与还原", "整库 ZIP") { panel.dismiss(); transfers.open() }
         panel.action("导出单篇论文", "带批注 PDF") { panel.dismiss(); choosePaperToExport() }
         panel.action("阅读设置") { panel.dismiss(); showSettingsDialog() }
@@ -1538,6 +1564,7 @@ class MainActivity : Activity() {
     }
 
     private fun jumpToIndex(item: InkIndex) {
+        if (item.quads.isEmpty()) return openNote(item)
         val pv = ensurePageMounted(item.pageIndex) ?: return
         currentPageVisible = item.pageIndex
         updatePageIndicator()
@@ -2212,7 +2239,7 @@ class MainActivity : Activity() {
         }
         if (resultCode != RESULT_OK || data == null) return
         val uri: Uri = data.data ?: return
-        if (transfers.handle(requestCode, uri)) return
+        if (transfers.handle(requestCode, uri) || zoteroTransfers.handle(requestCode, uri)) return
         if (requestCode == REQ_PICK_PDF) {
             importPdfFromUri(uri)
         } else if (requestCode == REQ_PICK_NOTE_IMAGE) {
@@ -2229,7 +2256,7 @@ class MainActivity : Activity() {
 
     private fun choosePaperToExport() {
         uiScope.launch {
-            val documents = withContext(WorkThreads.storage) { db.listDocs() }
+            val documents = withContext(WorkThreads.storage) { db.listDocs().filter { it.hasPdf } }
             if (documents.isEmpty()) {
                 showLightToast("请先导入 PDF")
                 return@launch

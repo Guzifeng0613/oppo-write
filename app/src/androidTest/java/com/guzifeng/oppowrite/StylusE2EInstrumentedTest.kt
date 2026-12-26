@@ -39,7 +39,7 @@ class StylusE2EInstrumentedTest {
         const val NOTE_TEXT_BODY = "核心批注：Self-Attention 能并行建模全局依赖，相比 RNN 更适合长文本训练。"
         const val NOTE_MD_BODY = "## 精读笔记\n- **复杂度**：O(n^2)\n- 对比 `FlashAttention` 分块计算\n> 适合长序列优化方向"
         val DEFAULT_HL_COLOR: Int = ColorBarPopup.DEFAULT_COLOR
-        val MINT_COLOR: Int = ColorBarPopup.PALETTE[1]
+        val MINT_COLOR: Int = ColorBarPopup.PALETTE[2]
     }
 
     private val instrument get() = InstrumentationRegistry.getInstrumentation()

@@ -138,7 +138,7 @@ data class InkIndex(
     val docHash: String,
     val seqNo: Int,
     val pageIndex: Int,
-    var color: Int = 0xFFFFD54F.toInt(),
+    var color: Int = HighlightColors.yellow,
     var quads: List<RectF>,
     var charStart: Int = 0,
     var charEnd: Int = 0,
@@ -205,7 +205,7 @@ data class InkIndex(
     }
 }
 
-/** 文献记录：以文件内容 SHA-256 作为主键 docHash。 */
+/** 有 PDF 时以文件内容 SHA-256 为主键，仅题录条目使用带来源前缀的摘要。 */
 data class PdfDocInfo(
     val docHash: String,
     val title: String,
@@ -223,6 +223,7 @@ data class PdfDocInfo(
     val addedAt: Long = updatedAt
 ) {
     val collections: Set<Long> get() = if (folderId == 0L) otherFolders else otherFolders + folderId
+    val hasPdf: Boolean get() = pageCount > 0 && filePath.isNotBlank()
 }
 
 /** 荧光笔覆盖识别出的一个连续文字块。 */

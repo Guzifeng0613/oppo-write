@@ -166,7 +166,7 @@ class ReaderFlowTest {
         await("grey line selection saved") { db.getIndexes(info!!.docHash).size == 1 }
         val marked = db.getIndexes(info!!.docHash).single()
         assertEquals(3, marked.quads.size)
-        assertEquals(0xffaab3bf.toInt(), marked.color)
+        assertEquals(0xffaaaaaa.toInt(), marked.color)
         assertEquals(text.take(3).joinToString(" "), marked.quotedText)
         assertFalse(hasPendingSelection())
         assertNull(field(activity, "colorBarPopup"))
@@ -629,6 +629,91 @@ class ReaderFlowTest {
         assertEquals("注意力机制", info!!.metadata.reference.terms["attention"])
     }
 
+    @Test fun zoteroZipPickerAndLibraryRichNoteEditing() {
+        controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        idle()
+        fun awaitDialog(title: String) = await(title) {
+            val dialog = ShadowDialog.getLatestDialog()
+            dialog?.isShowing == true && (dialog.window!!.decorView as ViewGroup).descendants
+                .filterIsInstance<TextView>().any { it.text.toString() == title }
+        }
+        click("导入 Zotero")
+        screenshot("zotero-picker", dialog())
+        click("选择导出文件夹", dialog())
+        val tree = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, tree.intent.action)
+        shadowOf(activity).callOnActivityResult(tree.requestCode, Activity.RESULT_CANCELED, Intent())
+        click("导入 Zotero")
+        click("选择 RDF 或 ZIP", dialog())
+        val request = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.action)
+        val uri = Uri.parse("content://test/zotero.zip")
+        val source = ZoteroFixture.zip(File(app.cacheDir, "zotero.zip"))
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { source.inputStream() }
+        shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        awaitDialog("Zotero 导入完成")
+        screenshot("zotero-summary", dialog())
+        ShadowDialog.getLatestDialog().dismiss()
+        val doc = db.listDocs().single { it.hasPdf }
+        val note = db.listDocs().single { !it.hasPdf }
+        await("Zotero items visible") {
+            root.descendants.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == doc.title }
+        }
+        click("《Learning & Memory》的条目信息")
+        screenshot("zotero-library")
+        click("笔记与附件  ·  3 条  ·  2 个附件")
+        awaitDialog("笔记与附件")
+        val markup = db.getIndexes(doc.docHash).single { it.quads.isEmpty() }.noteRichHtml
+        click("研究摘录", dialog())
+        awaitDialog("编辑笔记")
+        val body = dialog().descendants.filterIsInstance<EditText>().single { it.isShown }
+        assertTrue(body.text.contains("Study design"))
+        assertTrue(body.text.getSpans(0, body.length(), android.text.style.BackgroundColorSpan::class.java).isNotEmpty())
+        await("image preview ready") {
+            dialog().descendants.filterIsInstance<ImageView>().any {
+                it.contentDescription == "放大笔记图片 1" && it.drawable != null
+            }
+        }
+        screenshot("zotero-note", dialog())
+        click("完成并保存", dialog())
+        idle()
+        assertEquals(markup, db.getIndexes(doc.docHash).single { it.quads.isEmpty() }.noteRichHtml)
+        click(note.title)
+        awaitDialog("编辑笔记")
+        val edit = dialog().descendants.filterIsInstance<EditText>().single { it.isShown }
+        edit.append("新增实验")
+        fun paint(start: Int, end: Int, swatch: Int) {
+            edit.setSelection(start, end)
+            click("笔记荧光颜色", dialog())
+            val controller = (field(activity, "libraryNotes\$delegate") as Lazy<*>).value!!
+            val editor = field(controller, "editor")!!
+            val palette = field(editor, "richPalette")!!
+            val popup = field(palette, "popup") as PopupWindow
+            click(ColorBarPopup.COLOR_NAMES[swatch], popup.contentView as ViewGroup)
+        }
+        paint(0, 6, 0)
+        paint(2, 4, 5)
+        click("完成并保存", dialog())
+        await("save standalone note") { db.getIndexes(note.docHash).single().richText().contains("新增实验") }
+        val restored = android.text.Html.fromHtml(db.getIndexes(note.docHash).single().noteRichHtml,
+            android.text.Html.FROM_HTML_MODE_COMPACT)
+        fun at(n: Int) = restored.getSpans(n, n + 1, android.text.style.BackgroundColorSpan::class.java).single().backgroundColor
+        assertEquals(ColorBarPopup.PALETTE[0], at(0))
+        assertEquals(ColorBarPopup.PALETTE[5], at(3))
+        assertEquals(ColorBarPopup.PALETTE[0], at(5))
+        click("Learning & Memory")
+        await("read imported PDF") { info?.docHash == doc.docHash }
+        assertEquals(3, db.getIndexes(doc.docHash).size)
+        val titleText = "研究摘录 Study design"
+        val model = com.guzifeng.oppowrite.data.PageTextModel(600f, 800f, titleText.mapIndexed { n, ch ->
+            com.guzifeng.oppowrite.data.CharBox(n, ch, n * 10f, 1f, n * 10f + 10f, 15f)
+        }, titleText)
+        val repair = MainActivity::class.java.getDeclaredMethod("computeAnchorRepairsForPage",
+            Int::class.javaPrimitiveType, model.javaClass).apply { isAccessible = true }
+        assertTrue("Zotero titles and native coordinates must stay unmodified",
+            (repair.invoke(activity, 0, model) as List<*>).isEmpty())
+    }
+
     @Test fun backupPickerRoundTripAndSnapshotRestore() {
         start()
         val original = info!!
@@ -756,7 +841,7 @@ class ReaderFlowTest {
         start()
         highlight(0)
         val id = page.getHighlightsOnPage().single().indexId
-        for (color in 1..4) {
+        for (color in 1..ColorBarPopup.PALETTE.lastIndex) {
             selectText()
             click(ColorBarPopup.COLOR_NAMES[color], popup("colorBarPopup"))
             val item = page.getHighlightsOnPage().single()
@@ -832,7 +917,7 @@ class ReaderFlowTest {
         val highlights = db.getIndexes(hash).sortedBy { it.pageIndex }
         assertEquals(listOf(0, 1), highlights.map { it.pageIndex })
         assertEquals(listOf(1, 2), highlights.map { it.seqNo })
-        assertTrue(highlights.all { it.color == ColorBarPopup.PALETTE[1] && !it.hasAnyNote() })
+        assertTrue(highlights.all { it.color == ColorBarPopup.PALETTE[2] && !it.hasAnyNote() })
     }
 
     @Test fun crossPageTranslationMergesInReadingOrderWithoutHighlights() {

@@ -34,6 +34,8 @@ internal class LibraryShelf(
     context: Context,
     private val scope: CoroutineScope,
     onImport: () -> Unit,
+    onZotero: () -> Unit,
+    private val onMaterials: (PdfDocInfo) -> Unit,
     onDemo: () -> Unit,
     private val onOpen: (PdfDocInfo) -> Unit,
     private val onDelete: (PdfDocInfo) -> Unit,
@@ -157,8 +159,14 @@ internal class LibraryShelf(
         }
         panel.addView(filters, RowParams(MATCH_PARENT, dp(36)).apply { bottomMargin = dp(8) })
         commands.addView(context.libraryButton("导入 PDF", true) { endSearch(); onImport() }, flexWidth())
+        commands.addView(context.libraryButton("导入 Zotero") { endSearch(); onZotero() },
+            flexWidth().apply { marginStart = dp(6); weight = 1.3f })
         commands.addView(context.libraryButton("演示论文") { endSearch(); onDemo() },
-            flexWidth().apply { marginStart = dp(10) })
+            flexWidth().apply { marginStart = dp(6) })
+        for (index in 0 until commands.childCount) {
+            val item = commands.getChildAt(index) as android.widget.TextView
+            item.setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        }
         commands.addView(backup, RowParams(dp(44), dp(44)).apply { marginStart = dp(4) })
         panel.addView(commands, MATCH_PARENT, dp(44))
         browser.addView(count, flexWidth())
@@ -332,7 +340,7 @@ internal class LibraryShelf(
             trash && term.isEmpty() -> "回收站为空"
             trash -> "没有匹配的回收站项目"
             term.isNotEmpty() || tags.isNotEmpty() -> "没有找到匹配的文献"
-            else -> "从这里导入 PDF，或打开演示论文"
+            else -> "导入 PDF、Zotero 文库或打开演示论文"
         }
         val choice = rows.docs.firstOrNull { it.docHash == rows.selected } ?: rows.docs.firstOrNull()
         showInspector(choice)
@@ -359,7 +367,7 @@ internal class LibraryShelf(
             select(ALL)
             inspect(other)
             list.setSelection(rows.docs.indexOf(other) + list.headerViewsCount)
-        }, { onReference(doc) })
+        }, { onReference(doc) }, { onMaterials(doc) })
 
     private fun inspect(doc: PdfDocInfo) {
         endSearch()
@@ -373,7 +381,11 @@ internal class LibraryShelf(
 
     private fun read(doc: PdfDocInfo) {
         endSearch()
-        onOpen(doc)
+        when {
+            doc.hasPdf -> onOpen(doc)
+            (catalog.data.notes[doc.docHash] ?: 0) > 0 || doc.metadata.attachments.isNotEmpty() -> onMaterials(doc)
+            else -> inspect(doc)
+        }
     }
 
     fun open() {

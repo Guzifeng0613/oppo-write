@@ -9,6 +9,7 @@ import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDBorderStyleDictionary
 
@@ -60,8 +61,32 @@ internal fun PDDocument.appendAnnotations(indexes: List<InkIndex>, pageInks: Map
         if (number !in 0 until numberOfPages) continue
         val page = getPage(number)
         val annotations = page.annotations.toMutableList()
+        var notes = 0
         for (item in byPage[number].orEmpty()) {
-            if (item.quads.isEmpty()) continue
+            val content = listOf(item.noteText, item.richText(),
+                item.noteMarkdown, if (item.imagePaths.isEmpty()) "" else "图片批注（${item.imagePaths.size} 张）",
+                if (item.inkStrokes.isEmpty()) "" else "手写批注（${item.inkStrokes.size} 笔）")
+                .filter { it.isNotBlank() }.distinct().joinToString("\n\n")
+            if (item.quads.isEmpty()) {
+                // A standalone library note has no text selection to anchor. Export a standard PDF comment.
+                if (content.isNotEmpty()) {
+                    val box = page.cropBox
+                    val size = minOf(16f, box.width, box.height)
+                    val rows = (box.height / (size + 4)).toInt().coerceAtLeast(1)
+                    val left = (box.lowerLeftX + (notes / rows) * (size + 4)).coerceAtMost(box.upperRightX - size)
+                    val top = box.upperRightY - (notes % rows) * (size + 4)
+                    notes++
+                    annotations.add(PDAnnotationText().apply {
+                        this.page = page
+                        rectangle = PDRectangle(left, top - size, size, size)
+                        color = rgb(item.color)
+                        titlePopup = "InkIndex #${item.seqNo}"
+                        contents = content
+                        annotationName = item.indexId
+                    })
+                }
+                continue
+            }
             val xy = Coordinates(page, item.quads.size * 4)
             for (rect in item.quads) {
                 xy.add(rect.left, rect.top)
@@ -76,10 +101,7 @@ internal fun PDDocument.appendAnnotations(indexes: List<InkIndex>, pageInks: Map
             annotation.color = rgb(item.color)
             annotation.isPrinted = true
             annotation.titlePopup = "InkIndex #${item.seqNo}"
-            val content = listOf(item.noteText, item.richText(),
-                item.noteMarkdown, if (item.imagePaths.isEmpty()) "" else "图片批注（${item.imagePaths.size} 张）",
-                if (item.inkStrokes.isEmpty()) "" else "手写批注（${item.inkStrokes.size} 笔）")
-                .filter { it.isNotBlank() }.distinct().joinToString("\n\n")
+            annotation.annotationName = item.indexId
             annotation.contents = "[InkIndex #${item.seqNo}] " + content.ifBlank { "（纯荧光标记）" }
             annotation.constructAppearances(this)
             annotations.add(annotation)

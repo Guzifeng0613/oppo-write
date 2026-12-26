@@ -25,7 +25,8 @@ internal class PaperInspector(
     delete: () -> Unit,
     tag: (String) -> Unit,
     related: (PdfDocInfo) -> Unit,
-    reference: () -> Unit
+    reference: () -> Unit,
+    materials: () -> Unit
 ) : LinearLayout(context) {
     init {
         orientation = VERTICAL
@@ -35,14 +36,21 @@ internal class PaperInspector(
             setTextIsSelectable(true)
         })
         val modified = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(doc.addedAt))
-        addView(context.caption("${doc.pageCount} 页   ·   ${catalog.data.notes[doc.docHash] ?: 0} 条批注   ·   $modified 加入", 12f, Glass.muted)
+        val media = if (doc.hasPdf) "${doc.pageCount} 页" else meta[PaperField.TYPE].ifBlank { "题录" }
+        val notes = catalog.data.notes[doc.docHash] ?: 0
+        addView(context.caption("$media   ·   $notes 条笔记与批注   ·   $modified 加入", 12f, Glass.muted)
             .apply { setPadding(0, context.px(6), 0, context.px(14)) })
         addView(context.line().apply {
-            addView(context.libraryButton("打开阅读", true) { leave(); read() }, flexWidth())
+            addView(context.libraryButton(if (doc.hasPdf) "打开阅读" else "笔记与附件", true) {
+                leave()
+                if (doc.hasPdf) read() else materials()
+            }, flexWidth())
             addView(context.libraryButton("编辑条目") { leave(); dialogs.metadata(doc) },
                 flexWidth().apply { marginStart = context.px(8) })
         }, MATCH_PARENT, context.px(43))
 
+        if (doc.hasPdf) action(R.drawable.ic_notebook_pen,
+            "笔记与附件  ·  $notes 条  ·  ${meta.attachments.size} 个附件", block = materials)
         val fields = context.column().apply {
             background = context.surface(0xaaffffff.toInt(), 15, Color.WHITE)
             setPadding(context.px(12), context.px(5), context.px(12), context.px(9))
@@ -84,7 +92,7 @@ internal class PaperInspector(
             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
             Toast.makeText(context, "引用已复制", Toast.LENGTH_SHORT).show()
         }
-        action(R.drawable.ic_languages, if (meta.reference.enabled) "翻译参考 · 已启用" else "翻译参考", block = reference)
+        if (doc.hasPdf) action(R.drawable.ic_languages, if (meta.reference.enabled) "翻译参考 · 已启用" else "翻译参考", block = reference)
         action(R.drawable.ic_folder, "所属目录") { dialogs.collections(doc) }
         val paths = doc.collections.mapNotNull { catalog.entries[it]?.path }
         addView(context.caption(paths.joinToString("\n").ifBlank { "未分类" }, 13f, Glass.muted).apply {

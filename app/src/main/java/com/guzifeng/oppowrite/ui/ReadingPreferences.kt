@@ -88,6 +88,14 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
 
     fun content(view: View) = body.addView(view, MATCH_PARENT, WRAP_CONTENT)
 
+    /** Embed an editor that already owns its scroll view and pinned save button. */
+    fun editorContent(view: View) {
+        panel.removeViewAt(1)
+        panel.addView(view, LayoutParams(MATCH_PARENT, context.px(590), 1f).apply {
+            setMargins(context.px(16), 0, context.px(16), context.px(10))
+        })
+    }
+
     fun lockWhileWorking() {
         setCancelable(false)
         setCanceledOnTouchOutside(false)

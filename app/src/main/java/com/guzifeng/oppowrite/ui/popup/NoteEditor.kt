@@ -1,17 +1,20 @@
 package com.guzifeng.oppowrite.ui.popup
 
-import android.app.AlertDialog
 import android.content.Context
 import com.guzifeng.oppowrite.ui.confirmLibraryAction
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
 import android.text.Spannable
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.CharacterStyle
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
 import android.view.Gravity
@@ -32,7 +35,9 @@ import android.widget.Toast
 import com.guzifeng.oppowrite.R
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.NoteFormat
+import androidx.core.widget.doAfterTextChanged
 import com.guzifeng.oppowrite.ui.Glass
+import com.guzifeng.oppowrite.ui.ReadingPreferences
 import com.guzifeng.oppowrite.ui.caption
 import com.guzifeng.oppowrite.ui.icon
 import com.guzifeng.oppowrite.ui.surface
@@ -49,7 +54,8 @@ import kotlinx.coroutines.withContext
 internal class NoteEditor(
     private val context: Context,
     private val host: FrameLayout,
-    private val callbacks: Callbacks
+    private val callbacks: Callbacks,
+    private val inLibrary: Boolean = false
 ) {
     interface Callbacks {
         fun onSave(index: InkIndex)
@@ -71,6 +77,9 @@ internal class NoteEditor(
     // 各 Tab 视图引用
     private var textEdit: EditText? = null
     private var richEdit: EditText? = null
+    private var richChanged = false
+    private var richPalette: ColorBarPopup? = null
+    private var richImages: LinearLayout? = null
     private var mdEdit: EditText? = null
     private var mdPreview: TextView? = null
     private var mdToggle: TextView? = null
@@ -136,14 +145,16 @@ internal class NoteEditor(
         val closeBtn = context.icon(R.drawable.ic_x, "保存并关闭笔记") { dismiss() }
         bar.addView(dot, dp(10f), dp(10f))
         bar.addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(9f) })
-        for (action in listOf(translateBtn, deleteBtn, closeBtn)) bar.addView(action, dp(48f), dp(48f))
+        val actions = if (inLibrary) listOf(deleteBtn) else listOf(translateBtn, deleteBtn, closeBtn)
+        for (action in actions) bar.addView(action, dp(48f), dp(48f))
 
         return bar
     }
 
     private fun titleText(): String {
         val idx = current ?: return ""
-        return "#${idx.seqNo}"
+        if (idx.seqNo == 0) return "新建笔记"
+        return if (idx.quads.isEmpty()) "条目笔记  #${idx.seqNo}" else "#${idx.seqNo}"
     }
 
     private fun buildQuoteBar(): LinearLayout {
@@ -262,13 +273,43 @@ internal class NoteEditor(
         u.contentDescription = "下划线"
         u.paintFlags = u.paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
         clear.contentDescription = "清除格式"
-        listOf(b, i, u, clear).forEach { toolbar.addView(it) }
-        richEdit = styledEditText("输入富文本笔记…")
+        listOf(b, i, u).forEach { toolbar.addView(it) }
+        val highlighter = context.icon(R.drawable.ic_highlighter, "笔记荧光颜色") {
+            val edit = richEdit ?: return@icon
+            val (start, end) = selectionRange(edit).let { it.first to it.last }
+            if (end <= start) {
+                Toast.makeText(context, "请先选中要标记的文字", Toast.LENGTH_SHORT).show()
+                return@icon
+            }
+            val location = IntArray(2).also(toolbar::getLocationOnScreen)
+            val anchor = Rect(location[0], location[1], location[0] + toolbar.width, location[1] + toolbar.height)
+            val current = edit.text.getSpans(start, end, BackgroundColorSpan::class.java).firstOrNull()?.backgroundColor
+            richPalette?.dismiss()
+            richPalette = ColorBarPopup(toolbar).also { palette ->
+                palette.show(anchor, current) { color ->
+                    if (end <= edit.length() && edit === richEdit) {
+                        removeFormatting(edit.text, start, end, onlyBackground = true)
+                        edit.text.setSpan(BackgroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        richChanged = true
+                    }
+                }
+            }
+        }
+        toolbar.addView(highlighter, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(4f) })
+        toolbar.addView(clear)
+        richEdit = styledEditText("输入富文本笔记…").apply {
+            doAfterTextChanged { richChanged = true }
+        }
         col.addView(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(toolbar)
         })
         col.addView(richEdit!!, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
+        richImages = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        col.addView(HorizontalScrollView(context).apply {
+            addView(richImages)
+            isHorizontalScrollBarEnabled = false
+        })
         return col
     }
 
@@ -292,33 +333,53 @@ internal class NoteEditor(
     }
 
     private fun selectionRange(edit: EditText): IntRange {
-        val start = edit.selectionStart.coerceAtLeast(0)
-        val end = edit.selectionEnd.coerceAtLeast(start)
+        val start = minOf(edit.selectionStart, edit.selectionEnd).coerceAtLeast(0)
+        val end = maxOf(edit.selectionStart, edit.selectionEnd).coerceAtLeast(start)
         return start..end
     }
 
     private fun applyStyle(style: Int) {
         val edit = richEdit ?: return
         val (s, e) = selectionRange(edit).let { it.first to it.last }
-        if (e > s) edit.text.setSpan(StyleSpan(style), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (e > s) {
+            richChanged = true
+            edit.text.setSpan(StyleSpan(style), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
 
     private fun applyUnderline() {
         val edit = richEdit ?: return
         val (s, e) = selectionRange(edit).let { it.first to it.last }
-        if (e > s) edit.text.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (e > s) {
+            richChanged = true
+            edit.text.setSpan(UnderlineSpan(), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
 
     private fun clearFormat() {
         val edit = richEdit ?: return
         val (s, e) = selectionRange(edit).let { it.first to it.last }
         if (e <= s) return
-        val text = edit.text
-        text.getSpans(0, text.length, StyleSpan::class.java).forEach { span ->
-            if (text.getSpanEnd(span) > s && text.getSpanStart(span) < e) text.removeSpan(span)
-        }
-        text.getSpans(0, text.length, UnderlineSpan::class.java).forEach { span ->
-            if (text.getSpanEnd(span) > s && text.getSpanStart(span) < e) text.removeSpan(span)
+        richChanged = true
+        removeFormatting(edit.text, s, e, onlyBackground = false)
+    }
+
+    /** Keep the original style on both sides of a partially selected span. */
+    private fun removeFormatting(text: Spannable, start: Int, end: Int, onlyBackground: Boolean) {
+        for (span in text.getSpans(start, end, CharacterStyle::class.java)) {
+            if (onlyBackground && span !is BackgroundColorSpan) continue
+            val copy: () -> CharacterStyle = when (span) {
+                is BackgroundColorSpan -> { { BackgroundColorSpan(span.backgroundColor) } }
+                is ForegroundColorSpan -> { { ForegroundColorSpan(span.foregroundColor) } }
+                is StyleSpan -> { { StyleSpan(span.style) } }
+                is UnderlineSpan -> { { UnderlineSpan() } }
+                else -> continue
+            }
+            val left = text.getSpanStart(span)
+            val right = text.getSpanEnd(span)
+            text.removeSpan(span)
+            if (left < start) text.setSpan(copy(), left, start, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (right > end) text.setSpan(copy(), end, right, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
@@ -389,18 +450,35 @@ internal class NoteEditor(
         return col
     }
 
-    private fun refreshThumbnails() {
-        val row = imageThumbRow ?: return
+    private fun previewImage(path: String, number: Int) {
+        val dialog = ReadingPreferences(context, host, "笔记图片 $number", 780)
+        val image = ImageView(context).apply {
+            adjustViewBounds = true
+            contentDescription = "笔记图片 $number"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        dialog.content(image)
+        dialog.show()
+        popupScope?.launch {
+            val bitmap = withContext(WorkThreads.io) { decodeSampled(path, 1280) }
+            if (dialog.isShowing && bitmap != null) image.setImageBitmap(bitmap)
+        }
+    }
+
+    private fun refreshThumbnails(editable: Boolean = true) {
+        val row = (if (editable) imageThumbRow else richImages) ?: return
         row.removeAllViews()
         val size = dp(72f)
         val scope = popupScope
-        imagePaths.forEach { path ->
+        imagePaths.forEachIndexed { index, path ->
             val item = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(6f), 0, dp(6f), 0)
             }
             val iv = ImageView(context).apply {
                 tag = path
+                contentDescription = "放大笔记图片 ${index + 1}"
+                setOnClickListener { previewImage(path, index + 1) }
                 layoutParams = LinearLayout.LayoutParams(size, size)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 background = context.surface(Color.WHITE, 12, Glass.line)
@@ -414,7 +492,7 @@ internal class NoteEditor(
                 setColorFilter(0xffbd2637.toInt())
             }
             item.addView(iv)
-            item.addView(del)
+            if (editable) item.addView(del)
             row.addView(item)
 
             // 图片缩略图解码放到后台 IO 线程，绝不阻塞主线程
@@ -500,8 +578,10 @@ internal class NoteEditor(
         val idx = current ?: return
         when (currentTab) {
             NoteFormat.TEXT -> textEdit?.let { idx.noteText = it.text.toString() }
-            NoteFormat.RICH -> richEdit?.let {
+            // Android's HTML writer would flatten headings and list structure even on an untouched note.
+            NoteFormat.RICH -> if (richChanged) richEdit?.let {
                 idx.noteRichHtml = if (it.text.isBlank()) "" else Html.toHtml(it.text, Html.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
+                richChanged = false
             }
             NoteFormat.MARKDOWN -> mdEdit?.let { idx.noteMarkdown = it.text.toString() }
             NoteFormat.IMAGE -> {
@@ -524,10 +604,12 @@ internal class NoteEditor(
         tabView(format)
         when (format) {
             NoteFormat.TEXT -> textEdit?.setText(idx.noteText)
-            NoteFormat.RICH -> richEdit?.setText(
-                if (idx.noteRichHtml.isBlank()) ""
-                else Html.fromHtml(idx.noteRichHtml, Html.FROM_HTML_MODE_COMPACT)
-            )
+            NoteFormat.RICH -> {
+                richEdit?.setText(if (idx.noteRichHtml.isBlank()) ""
+                    else Html.fromHtml(idx.noteRichHtml, Html.FROM_HTML_MODE_COMPACT))
+                richChanged = false
+                refreshThumbnails(editable = false)
+            }
             NoteFormat.MARKDOWN -> {
                 mdEdit?.setText(idx.noteMarkdown)
                 if (mdPreviewMode) mdPreview?.text = MarkdownRenderer.render(idx.noteMarkdown)
@@ -592,7 +674,10 @@ internal class NoteEditor(
         contentBox = null
         tabButtons.clear()
         textEdit = null
+        richPalette?.dismiss()
+        richPalette = null
         richEdit = null
+        richImages = null
         mdEdit = null
         mdPreview = null
         mdToggle = null

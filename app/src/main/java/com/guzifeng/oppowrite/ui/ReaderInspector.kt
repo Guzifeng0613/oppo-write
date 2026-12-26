@@ -249,7 +249,8 @@ internal class ReaderInspector(
             dot.background = context.surface(item.color, 6)
             val note = item.hasAnyNote()
             val kind = if (note) item.lastFormat.label else "高亮"
-            meta.text = "#${item.seqNo}   ·   第 ${item.pageIndex + 1} 页   ·   $kind"
+            val location = if (item.quads.isEmpty()) "条目笔记" else "第 ${item.pageIndex + 1} 页"
+            meta.text = "#${item.seqNo}   ·   $location   ·   $kind"
             quote.text = item.quotedText
             summary.visibility = if (note) VISIBLE else GONE
             if (note) summary.text = item.notePreview(includeIcon = false)

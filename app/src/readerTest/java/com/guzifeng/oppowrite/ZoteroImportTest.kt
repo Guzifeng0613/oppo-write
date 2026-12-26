@@ -1,0 +1,209 @@
+package com.guzifeng.oppowrite
+
+import android.graphics.RectF
+import android.text.Html
+import android.text.style.BackgroundColorSpan
+import android.text.style.StyleSpan
+import com.guzifeng.oppowrite.data.*
+import com.guzifeng.oppowrite.data.PaperField.*
+import com.guzifeng.oppowrite.pdf.PdfEngine
+import com.guzifeng.oppowrite.pdf.appendAnnotations
+import com.guzifeng.oppowrite.zotero.*
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class ZoteroImportTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val db get() = IndexDatabase.get(app)
+    private val zip get() = File(app.cacheDir, "export.zip")
+    private val rdf get() = File(app.cacheDir, "export.rdf").apply { writeText(ZoteroFixture.rdf) }
+
+    @Before fun isolate() {
+        IndexDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
+        PdfEngine.init(app)
+    }
+
+    @After fun close() = db.close()
+
+    @Test fun graphReferencesRdfContainersInlineNodesAndHtml() {
+        val batch = ZoteroRdf.read(ZoteroFixture.rdf.byteInputStream())
+        assertEquals(2, batch.papers.size)
+        assertEquals(2, batch.collections.size)
+        val article = batch.papers.first()
+        assertEquals("Learning & Memory", article.title)
+        assertEquals(2, article.files.size)
+        assertEquals("王明；Ada North", article.fields[AUTHOR])
+        assertEquals("期刊论文", article.fields[TYPE])
+        assertEquals("示例出版社", article.fields[PUBLISHER])
+        assertEquals("上海", article.fields[PLACE])
+        assertEquals("Journal of Learning", article.fields[PUBLICATION])
+        assertEquals("21", article.fields[VOLUME])
+        assertEquals("6", article.fields[ISSUE])
+        assertEquals("1–10", article.fields[PAGES])
+        assertEquals("1800-0001", article.fields[ISSN])
+        assertEquals("10.1234/sample", article.fields[DOI])
+        assertEquals("如何复习", article.fields[ABSTRACT])
+        assertEquals("https://example.org/journal", article.fields[URL])
+        assertEquals(listOf("认知/学习", "记忆"), article.tags)
+        val memo = ZoteroNotes.convert(article.notes.single())
+        assertFalse(memo.html.contains("javascript") || memo.html.contains("blocked"))
+        val spanned = Html.fromHtml(memo.html, Html.FROM_HTML_MODE_COMPACT)
+        assertTrue(spanned.getSpans(0, spanned.length, StyleSpan::class.java).size >= 2)
+        assertEquals(HighlightColors.palette[3],
+            spanned.getSpans(0, spanned.length, BackgroundColorSpan::class.java).single().backgroundColor)
+        assertEquals("Study design", memo.marks.single().quote)
+        val standalone = batch.papers.last()
+        assertEquals("独立笔记", standalone.fields[TYPE])
+        assertTrue(standalone.notes.single().html.contains("<h2>独立研究笔记"))
+    }
+
+    @Test fun zipConvertsMarksWithoutDoublingAndSurvivesFullRestore() {
+        val file = ZoteroFixture.zip(zip)
+        val result = ZoteroImporter.importFile(app, file)
+        assertEquals(result.details(), 2, result.added)
+        assertEquals(result.details(), 2, result.notes)
+        assertEquals(result.details(), 1, result.attached)
+        assertEquals(result.details(), 2, result.highlights)
+        assertEquals(result.details(), 1, result.strokes)
+        assertTrue(result.details(), result.missing.isEmpty())
+        fun verify() {
+            val article = db.listDocs().single { it.hasPdf }
+            val note = db.listDocs().single { !it.hasPdf }
+            assertEquals(setOf(note.docHash), article.related)
+            assertEquals(setOf(article.docHash), note.related)
+            assertEquals(db.folders().map { it.id }.toSet(), article.collections)
+            assertEquals(db.folders().single { it.name == "文献阅读" }.id, note.folderId)
+            assertTrue(db.getIndexes(note.docHash).single().richText().contains("步骤一 & 步骤二"))
+            assertEquals(2, article.metadata.attachments.size)
+            for (asset in article.metadata.attachments) assertEquals(asset.digest, PdfEngine.computeSha256(File(asset.path)))
+            val original = article.metadata.attachments.single { it.name.endsWith(".pdf") }
+            PDDocument.load(File(original.path)).use { assertEquals(3, it.pages.sumOf { p -> p.annotations.size }) }
+            PDDocument.load(File(article.filePath)).use { assertTrue(it.pages.all { p -> p.annotations.isEmpty() }) }
+            val indexes = db.getIndexes(article.docHash)
+            assertEquals(3, indexes.size)
+            PDDocument.load(File(article.filePath)).use { pdf ->
+                pdf.appendAnnotations(indexes, db.getDocumentInk(article.docHash))
+                val all = pdf.pages.flatMap { it.annotations }
+                assertEquals(2, all.count { it.subtype == "Highlight" })
+                assertEquals(1, all.count { it.subtype == "Ink" })
+                assertTrue(all.single { it.subtype == "Text" }.contents.contains("研究问题"))
+            }
+            val memo = indexes.single { it.quads.isEmpty() }
+            assertEquals(NoteFormat.RICH, memo.lastFormat)
+            assertTrue(File(memo.imagePaths.single()).isFile)
+            assertTrue(memo.noteRichHtml.contains("background-color:#2ea8e5"))
+            val mark = indexes.single { it.quotedText == "Study design" }
+            assertEquals(HighlightColors.palette[3], mark.color)
+            assertTrue(mark.richText().contains("嵌入批注"))
+            assertEquals(RectF(24f, 80f, 204f, 100f), mark.quads.single())
+            val rotated = indexes.single { it.pageIndex == 1 }
+            assertEquals(HighlightColors.palette[6], rotated.color)
+            assertEquals(RectF(100f, 40f, 230f, 70f), rotated.quads.single())
+            assertEquals(44f, db.getPageInk(article.docHash, 1).single().points.last().x, 0.01f)
+        }
+        verify()
+        val archive = File(app.cacheDir, "backup.zip")
+        val before = LibraryArchive.write(app, archive.outputStream())
+        db.listDocs().forEach { db.deleteDoc(it.docHash) }
+        db.purgeItems(app, db.trashItems())
+        assertEquals(before, LibraryArchive.restore(app, archive))
+        verify()
+        val existing = db.readableDatabase.libraryFiles()
+        val repeat = ZoteroImporter.importFile(app, file)
+        assertEquals(0, repeat.added + repeat.notes + repeat.highlights + repeat.strokes + repeat.attachments)
+        assertEquals(existing, db.readableDatabase.libraryFiles())
+        verify()
+    }
+
+    @Test fun rdfThenFilesRetainsLocalEditsAndTrash() {
+        val first = ZoteroImporter.importFile(app, rdf)
+        assertEquals(3, first.missing.size)
+        assertEquals(2, db.listDocs().count { !it.hasPdf })
+        val article = db.listDocs().single { it.title.startsWith("Learning") }
+        val note = db.getIndexes(article.docHash).single()
+        note.noteRichHtml = "<p>本地修改</p>"
+        db.upsertIndex(note)
+        val standalone = db.listDocs().single { it != article }
+        db.deleteDoc(standalone.docHash)
+        val second = ZoteroImporter.importFile(app, ZoteroFixture.zip(zip))
+        assertEquals(1, second.recycled)
+        val imported = db.listDocs().single()
+        assertTrue(imported.hasPdf)
+        assertTrue(db.isTrashed(standalone.docHash))
+        assertEquals(setOf(standalone.docHash), imported.related)
+        val edited = db.getIndexes(imported.docHash).single { it.indexId == note.indexId }
+        assertTrue(edited.imagePaths.isNotEmpty())
+        assertEquals("本地修改", edited.richText())
+        db.deleteIndex(note.indexId)
+        ZoteroImporter.importFile(app, zip)
+        assertFalse(db.getIndexes(imported.docHash).any { it.indexId == note.indexId })
+        assertEquals(2, db.readDocuments(includeTrash = true).size)
+    }
+
+    @Test fun nestedFoldersAlternatePdfAndMissingImagesAreReconciled() {
+        val xml = ZoteroFixture.rdf
+            .replace("""<link:link rdf:resource="#item_3"/>""","""<link:link rdf:resource="#item_3"/>
+                <link:link><z:Attachment rdf:about="#appendix"><z:itemType>attachment</z:itemType>
+                <dc:title>附录</dc:title><z:path rdf:resource="files/7/another.pdf"/></z:Attachment></link:link>""")
+            .replace("""<img src="files/2/chart.png">""","""<img src="files/2/chart.png"><img src="files/2/extra.png">""")
+            .replace("<dc:title>文献阅读</dc:title>","""<dc:title>文献阅读</dc:title>
+                <dcterms:hasPart><z:Collection rdf:about="#nested">
+                    <dc:title>实验复核</dc:title><dcterms:hasPart rdf:resource="#item_1"/>
+                </z:Collection></dcterms:hasPart>""")
+        val second = java.io.ByteArrayOutputStream().also { stream ->
+            PDDocument().use { pdf ->
+                pdf.addPage(com.tom_roush.pdfbox.pdmodel.PDPage())
+                pdf.save(stream)
+            }
+        }.toByteArray()
+        val primary = ZoteroFixture.pdf()
+        val files = mapOf("Zotero/files/7/another.pdf" to second)
+        val first = ZoteroImporter.importFile(app, ZoteroFixture.zip(zip, xml, primary, files))
+        assertEquals(first.details(), 2, first.attached)
+        assertEquals(setOf("extra.png"), first.missing)
+        assertEquals(3, db.folders().size)
+        val doc = db.listDocs().single { it.pageCount == 2 }
+        val appendix = db.listDocs().single { it.pageCount == 1 }
+        assertTrue(appendix.title.endsWith("附录"))
+        assertTrue(appendix.docHash in doc.related)
+        assertEquals(3, doc.collections.size)
+        assertEquals(doc.collections, appendix.collections)
+        assertEquals(1, db.getIndexes(doc.docHash).single { it.quads.isEmpty() }.imagePaths.size)
+        val extra = java.io.ByteArrayOutputStream().also {
+            android.graphics.Bitmap.createBitmap(20, 20, android.graphics.Bitmap.Config.ARGB_8888)
+                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        val merged = ZoteroImporter.importFile(app, ZoteroFixture.zip(zip, xml, primary,
+            files + ("Zotero/files/2/extra.png" to extra)))
+        assertTrue(merged.missing.isEmpty())
+        assertEquals(0, merged.added + merged.notes + merged.highlights)
+        assertEquals(2, db.getIndexes(doc.docHash).single { it.quads.isEmpty() }.imagePaths.size)
+    }
+
+    @Test fun malformedFilesNeverEscapeSelectedDirectoryOrPartiallyUpdateDb() {
+        for (path in listOf("../../foo", "%2E%2E/bar", "content://other/test", "https://server/files/a", "C:\\secret.txt"))
+            assertNull(path, ZoteroSource.relative(path))
+        assertEquals("files/a b+c.pdf", ZoteroSource.relative("file:///legacy/files/a%20b+c.pdf"))
+        val malicious = """<!DOCTYPE x [ <!ENTITY file SYSTEM "file:///private"> ]><x>&file;</x>"""
+        assertTrue(runCatching { ZoteroRdf.read(malicious.byteInputStream()) }.isFailure)
+        ZoteroFixture.zip(zip, extra = mapOf("../outside" to "test".toByteArray()))
+        assertTrue(runCatching { ZoteroImporter.importFile(app, zip) }.isFailure)
+        val cyclic = ZoteroFixture.rdf.replace("""<dcterms:hasPart rdf:resource="#item_6"/>""",
+            """<dcterms:hasPart rdf:resource="#collection_1"/>""")
+        ZoteroFixture.zip(zip, xml = cyclic)
+        assertTrue(runCatching { ZoteroImporter.importFile(app, zip) }.isFailure)
+        assertTrue(db.folders().isEmpty())
+        assertTrue(db.listDocs().isEmpty())
+        assertFalse(app.filesDir.walkTopDown().any { it.isFile && it.name.startsWith("zotero-") })
+    }
+}

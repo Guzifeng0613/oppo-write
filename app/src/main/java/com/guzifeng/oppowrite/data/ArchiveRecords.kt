@@ -27,7 +27,19 @@ internal object ArchiveRecords {
 
     private fun remapFiles(table: String, row: JSONObject, path: (String, String?) -> String) {
         when (table) {
-            "documents" -> row.put("file_path", path(row.getString("file_path"), row.getString("doc_hash")))
+            "documents" -> {
+                val file = row.getString("file_path")
+                if (row.getInt("page_count") == 0) require(file.isEmpty())
+                else row.put("file_path", path(file, "papers/" + row.getString("doc_hash") + ".pdf"))
+                val metadata = PaperMetadata.decode(row.getString("metadata_json"))
+                if (metadata.attachments.isNotEmpty()) {
+                    val assets = metadata.attachments.map { asset ->
+                        require(asset.digest.matches(Regex("[0-9a-f]{64}")))
+                        asset.copy(path = path(asset.path, "attachments/" + asset.digest + ".bin"))
+                    }
+                    row.put("metadata_json", metadata.copy(attachments = assets).encode())
+                }
+            }
             "ink_index" -> {
                 val images = JSONArray(row.getString("images_json")).strings().map { path(it, null) }
                 row.put("images_json", JSONArray(images).toString())
@@ -57,8 +69,8 @@ internal object ArchiveRecords {
                                     else -> row.put(key, c.getString(i))
                                 }
                             }
-                            remapFiles(table, row) { original, hash ->
-                                val name = hash?.let { "papers/$it.pdf" }
+                            remapFiles(table, row) { original, destination ->
+                                val name = destination
                                     ?: images.getOrPut(original) { "images/${images.size + 1}.jpg" }
                                 files[name] = File(original)
                                 name
@@ -109,8 +121,8 @@ internal object ArchiveRecords {
                 val table = row.getString("table")
                 val columns = requireNotNull(tables[table]) { "未知的文库记录" }
                 require(row.length() == columns.size + 1)
-                remapFiles(table, row) { path, hash ->
-                    require(if (hash == null) path.startsWith("images/") else path == "papers/$hash.pdf")
+                remapFiles(table, row) { path, destination ->
+                    require(if (destination == null) path.startsWith("images/") else path == destination)
                     used.add(path)
                     files.getValue(path).absolutePath
                 }
@@ -145,8 +157,11 @@ internal object ArchiveRecords {
         when (table) {
             "documents" -> {
                 require(row.getString("title").isNotBlank())
-                require(row.getLong("page_count") in 1..Int.MAX_VALUE.toLong())
-                require(row.getLong("last_page") in 0 until row.getLong("page_count"))
+                val pages = row.getLong("page_count")
+                require(pages in 0..Int.MAX_VALUE.toLong())
+                require(row.getLong("last_page") in 0 until pages.coerceAtLeast(1))
+                if (pages == 0L) require(row.getString("file_path").isEmpty() &&
+                    PaperMetadata.decode(row.getString("metadata_json")).zoteroIds.isNotEmpty())
                 require(row.getDouble("last_scale") > 0 && row.getDouble("zoom_factor") > 0)
                 PaperMetadata.decode(row.getString("metadata_json"))
             }
@@ -220,7 +235,7 @@ internal object ArchiveRecords {
         checkEmpty("SELECT 1 FROM saved_searches WHERE folder_id > 0 AND folder_id NOT IN $folders")
         for (table in listOf("ink_index", "page_ink")) {
             checkEmpty("""SELECT 1 FROM $table a LEFT JOIN documents d ON a.doc_hash=d.doc_hash
-                WHERE d.doc_hash IS NULL OR a.page_index < 0 OR a.page_index >= d.page_count""")
+                WHERE d.doc_hash IS NULL OR a.page_index < 0 OR a.page_index >= ${if (table == "ink_index") "MAX(d.page_count,1)" else "d.page_count"}""")
         }
         checkEmpty("SELECT 1 FROM trash WHERE kind='PAPER' AND (doc_hash!=item_id OR doc_hash NOT IN $papers)")
         checkEmpty("""SELECT 1 FROM trash t WHERE kind='NOTE' AND NOT EXISTS

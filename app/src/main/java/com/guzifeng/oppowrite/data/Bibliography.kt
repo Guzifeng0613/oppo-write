@@ -21,11 +21,16 @@ data class PaperReference(
     val enabled get() = title || abstract || keywords || terms.isNotEmpty()
 }
 
+/** Additional local files supplied by a library import. Names never become filesystem paths. */
+data class PaperAttachment(val name: String, val type: String, val path: String, val digest: String)
+
 data class PaperMetadata(
     val fields: Map<PaperField, String> = emptyMap(),
     val tags: List<String> = emptyList(),
     val reference: PaperReference = PaperReference(),
-    val extracted: Boolean = false
+    val extracted: Boolean = false,
+    val zoteroIds: List<String> = emptyList(),
+    val attachments: List<PaperAttachment> = emptyList()
 ) {
     operator fun get(field: PaperField): String = fields[field].orEmpty()
     fun encode(): String {
@@ -36,6 +41,10 @@ data class PaperMetadata(
         return JSONObject()
             .put("fields", values)
             .put("tags", JSONArray(tags))
+            .put("zoteroIds", JSONArray(zoteroIds))
+            .put("attachments", JSONArray(attachments.map { asset -> JSONObject()
+                .put("name", asset.name).put("type", asset.type)
+                .put("path", asset.path).put("sha256", asset.digest) }))
             .put("extracted", extracted)
             .put("reference", JSONObject()
                 .put("title", reference.title)
@@ -58,7 +67,15 @@ data class PaperMetadata(
                 (0 until tags.length()).map { tags.getString(it) },
                 PaperReference(ref.optBoolean("title"), ref.optBoolean("abstract"), ref.optBoolean("keywords"),
                     terms.keys().asSequence().associateWith { terms.getString(it) }),
-                json.optBoolean("extracted")
+                json.optBoolean("extracted"),
+                json.optJSONArray("zoteroIds")?.strings().orEmpty(),
+                json.optJSONArray("attachments")?.let { assets ->
+                    List(assets.length()) { i ->
+                        val asset = assets.getJSONObject(i)
+                        PaperAttachment(asset.getString("name"), asset.getString("type"),
+                            asset.getString("path"), asset.getString("sha256"))
+                    }
+                }.orEmpty()
             )
         }
 

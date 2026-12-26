@@ -74,7 +74,7 @@ internal class LibraryRows(
         fun paper(doc: PdfDocInfo) {
             val hash = doc.docHash
             style(hash == selected)
-            icon.setImageResource(R.drawable.ic_book_open_text)
+            icon.setImageResource(if (doc.hasPdf) R.drawable.ic_book_open_text else R.drawable.ic_notebook_pen)
             title.text = doc.title
             val meta = doc.metadata
             byline.text = listOf(meta[PaperField.AUTHOR], meta[PaperField.DATE], meta[PaperField.PUBLICATION])
@@ -83,7 +83,9 @@ internal class LibraryRows(
             val page = (doc.lastPage + 1).coerceIn(1, doc.pageCount.coerceAtLeast(1))
             val status = if (hash == current) "正在阅读  ·  " else ""
             val tag = meta.tags.firstOrNull()?.let { "  ·  #$it" }.orEmpty()
-            detail.text = "$status$page / ${doc.pageCount} 页  ·  ${notes[hash] ?: 0} 条批注$tag"
+            val location = if (doc.hasPdf) "$status$page / ${doc.pageCount} 页" else meta[PaperField.TYPE].ifBlank { "题录" }
+            val noun = if (doc.hasPdf) "批注" else "笔记"
+            detail.text = "$location  ·  ${notes[hash] ?: 0} 条$noun$tag"
             more.contentDescription = "《${doc.title}》的条目信息"
             more.tooltipText = "条目信息"
             more.setOnClickListener { inspect(doc) }

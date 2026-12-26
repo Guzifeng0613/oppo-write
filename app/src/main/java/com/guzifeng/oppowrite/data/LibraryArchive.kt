@@ -16,7 +16,7 @@ import java.util.zip.ZipOutputStream
 internal object LibraryArchive {
     const val MIME = "application/zip"
     private const val FORMAT = "InkIndex.Library"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val MANIFEST = "manifest.json"
     private const val RECORDS = "library.ndjson"
     private const val MAX_MANIFEST = 12 * 1024 * 1024
@@ -24,6 +24,7 @@ internal object LibraryArchive {
     private const val MAX_SIZE = 64L * 1024 * 1024 * 1024
     private val paper = Regex("papers/[a-f0-9]{64}[.]pdf")
     private val image = Regex("images/[1-9][0-9]*[.]jpg")
+    private val attachment = Regex("attachments/[a-f0-9]{64}[.]bin")
 
     internal val lock = Any()
 
@@ -32,7 +33,7 @@ internal object LibraryArchive {
     private fun summary(counts: JSONObject, files: Set<String>) =
         Summary(counts.getInt("documents"), counts.getInt("ink_index"), files.count { image.matches(it) })
 
-    private fun validName(name: String) = name == RECORDS || paper.matches(name) || image.matches(name)
+    private fun validName(name: String) = name == RECORDS || paper.matches(name) || image.matches(name) || attachment.matches(name)
 
     private fun copy(input: InputStream, output: OutputStream, limit: Long, digest: MessageDigest? = null): Long {
         val buffer = ByteArray(64 * 1024)
@@ -72,6 +73,7 @@ internal object LibraryArchive {
                     val size = file.inputStream().use { copy(it, zip, MAX_SIZE - total, hash) }
                     val digest = hash.hex()
                     require(!paper.matches(path) || path == "papers/$digest.pdf") { "论文原文件已变更" }
+                    require(!attachment.matches(path) || path == "attachments/$digest.bin") { "附件原文件已变更" }
                     manifest.put(path, JSONObject().put("size", size).put("sha256", digest))
                     total += size
                     zip.closeEntry()
@@ -114,7 +116,7 @@ internal object LibraryArchive {
                 copy(input, bytes, MAX_MANIFEST.toLong())
                 JSONObject(bytes.toString("UTF-8"))
             }
-            require(manifest.getString("format") == FORMAT && manifest.getInt("version") == VERSION) { "不支持的备份版本" }
+            require(manifest.getString("format") == FORMAT && manifest.getInt("version") in 1..VERSION) { "不支持的备份版本" }
             val descriptors = manifest.getJSONObject("files")
             require(descriptors.keys().asSequence().toSet() == names - MANIFEST)
             var space = minOf(context.filesDir.usableSpace, MAX_SIZE)
@@ -127,8 +129,13 @@ internal object LibraryArchive {
                 space -= entry.size
                 val file = if (name == RECORDS) rows else {
                     val pdf = paper.matches(name)
-                    val folder = File(context.filesDir, if (pdf) "imported_pdfs" else "note_images").apply { mkdirs() }
-                    File.createTempFile("restored-", if (pdf) ".pdf" else ".jpg", folder).also { files[name] = it }
+                    val (directory, suffix) = when {
+                        pdf -> "imported_pdfs" to ".pdf"
+                        attachment.matches(name) -> "attachments" to ".bin"
+                        else -> "note_images" to ".jpg"
+                    }
+                    val folder = File(context.filesDir, directory).apply { mkdirs() }
+                    File.createTempFile("restored-", suffix, folder).also { files[name] = it }
                 }
                 val hash = MessageDigest.getInstance("SHA-256")
                 val size = zip.getInputStream(entry).use { input ->
@@ -136,6 +143,7 @@ internal object LibraryArchive {
                 }
                 val digest = hash.hex()
                 require(size == entry.size && digest == descriptor.getString("sha256") &&
+                    (!attachment.matches(name) || name == "attachments/$digest.bin") &&
                     (!paper.matches(name) || name == "papers/$digest.pdf")) { "备份文件校验失败" }
             }
             return manifest.getJSONObject("records")
