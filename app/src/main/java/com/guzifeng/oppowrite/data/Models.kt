@@ -216,8 +216,14 @@ data class PdfDocInfo(
     var updatedAt: Long = System.currentTimeMillis(),
     val zoomFactor: Float = 1f,
     val offsetPt: Float = 0f,
-    val folderId: Long = 0
-)
+    val folderId: Long = 0,
+    val metadata: PaperMetadata = PaperMetadata(),
+    val otherFolders: Set<Long> = emptySet(),
+    val related: Set<String> = emptySet(),
+    val addedAt: Long = updatedAt
+) {
+    val collections: Set<Long> get() = if (folderId == 0L) otherFolders else otherFolders + folderId
+}
 
 /** 荧光笔覆盖识别出的一个连续文字块。 */
 data class MatchBlock(

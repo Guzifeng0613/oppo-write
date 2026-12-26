@@ -5,7 +5,11 @@ data class Folder(val id: Long, val parent: Long, val name: String)
 sealed interface LibraryEdit {
     data class Name(val id: Long?, val parent: Long, val name: String) : LibraryEdit
     data class Move(val hash: String, val folder: Long) : LibraryEdit
-    data class Delete(val id: Long) : LibraryEdit
+    data class Collections(val hash: String, val ids: List<Long>) : LibraryEdit
+    data class Details(val hash: String, val title: String, val metadata: PaperMetadata) : LibraryEdit
+    data class Relate(val hash: String, val other: String, val connected: Boolean) : LibraryEdit
+    data class Reparent(val id: Long, val parent: Long) : LibraryEdit
+    data class Delete(val id: Long, val promoteChildren: Boolean = false) : LibraryEdit
 }
 
 /** Zero is unfiled. Negative one is the virtual list of every paper. */
@@ -31,6 +35,8 @@ internal class FolderTree(folders: List<Folder>) {
         if (id == -1L) return docs
         val included = mutableSetOf(id)
         if (id > 0) entries.forEach { if (it.folder.parent in included) included.add(it.folder.id) }
-        return docs.filter { it.folderId in included }
+        return docs.filter { doc ->
+            if (id == 0L) doc.collections.isEmpty() else doc.collections.any { it in included }
+        }
     }
 }

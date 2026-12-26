@@ -110,7 +110,7 @@ object PdfEngine {
         return null
     }
 
-    fun open(file: File): PdfDoc {
+    fun open(file: File, warmPages: Int = 24): PdfDoc {
         ensureContextReady()
         if (!file.exists()) throw IllegalArgumentException("文件不存在: ${file.absolutePath}")
         val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -124,7 +124,7 @@ object PdfEngine {
             }
             val session = PdfSession(file, pfd, renderer)
             // 预热前若干页尺寸缓存，避免打开时读几百页拖慢速度；剩余页按需懒读取
-            val warmCount = min(count, 24)
+            val warmCount = min(count, warmPages)
             for (p in 0 until warmCount) {
                 session.lock.withLock {
                     val page = renderer.openPage(p)

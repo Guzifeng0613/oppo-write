@@ -1,6 +1,10 @@
 package com.guzifeng.oppowrite.translate.qwenmt
 
 import android.content.Context
+import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.data.savePairs
+import com.guzifeng.oppowrite.data.termPairs
+import com.guzifeng.oppowrite.data.transaction
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -46,58 +50,19 @@ class DocumentContextBucket(capacityPerDoc: Int = 30) {
  * 管理自定义论文术语表（持久化）与上下文信息收集（论文标题、邻近页文本、最近已译句对）。
  */
 object QwenMtContextStore {
-    private const val PREFS = "qwen_mt_terms"
-    private const val KEY_CUSTOM_TERMS = "custom_terms_json"
-    private const val PREFS_DOC_MEMORY = "qwen_mt_doc_memory"
-    private const val KEY_MEMORY_JSON = "memory_json"
-
     data class PageContextHint(val docTitle: String = "", val nearbyText: String = "", val abstractSnippet: String = "", val precedingText: String = "", val documentId: String = "")
 
-    @Volatile
-    private var docMemoryLoaded = false
-    private val docMemoryLock = Any()
-    val docMemory = DocumentContextBucket(capacityPerDoc = 30)
-
-    private fun docPrefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS_DOC_MEMORY, Context.MODE_PRIVATE)
-
-    private fun ensureDocMemoryLoaded(context: Context) {
-        synchronized(docMemoryLock) {
-            if (docMemoryLoaded) return
-            val raw = docPrefs(context).getString(KEY_MEMORY_JSON, "{}") ?: "{}"
-            runCatching {
-                val root = JSONObject(raw)
-                val map = HashMap<String, MutableList<Pair<String, String>>>()
-                val keys = root.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val arr = root.optJSONArray(k) ?: continue
-                    val list = ArrayList<Pair<String, String>>()
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        list.add(o.optString("s", "") to o.optString("t", ""))
-                    }
-                    map[k] = list
-                }
-                docMemory.loadAll(map)
-            }
-            docMemoryLoaded = true
-        }
-    }
-
     fun recordTranslatedPair(context: Context, docKey: String, src: String, dst: String) {
-        if (docKey.isBlank()) return
-        if (!QwenMtConfig.isTmEnabled(context)) return
-        ensureDocMemoryLoaded(context)
-        val changed = docMemory.record(docKey, src, dst)
-        if (changed) {
-            val root = JSONObject()
-            docMemory.snapshot().forEach { (k, pairs) ->
-                val arr = JSONArray()
-                pairs.forEach { (s, d) -> arr.put(JSONObject().put("s", s).put("t", d)) }
-                root.put(k, arr)
+        if (docKey.isBlank() || !QwenMtConfig.isTmEnabled(context)) return
+        val db = IndexDatabase.get(context)
+        db.writableDatabase.transaction {
+            val memory = DocumentContextBucket()
+            memory.loadAll(mapOf(docKey to db.termPairs(docKey)))
+            if (memory.record(docKey, src, dst)) {
+                val pairs = JSONArray()
+                memory.recentFor(docKey, 30).forEach { (s, d) -> pairs.put(JSONObject().put("s", s).put("t", d)) }
+                savePairs(docKey, pairs)
             }
-            docPrefs(context).edit().putString(KEY_MEMORY_JSON, root.toString()).apply()
         }
     }
 
@@ -118,28 +83,14 @@ object QwenMtContextStore {
         return map.values.toList()
     }
 
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-
-    fun getCustomTerms(context: Context): List<Pair<String, String>> {
-        val raw = prefs(context).getString(KEY_CUSTOM_TERMS, "[]") ?: "[]"
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<Pair<String, String>>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val s = o.optString("s", "").trim()
-            val t = o.optString("t", "").trim()
-            if (s.isNotEmpty() && t.isNotEmpty()) out.add(s to t)
-        }
-        return out
-    }
+    fun getCustomTerms(context: Context): List<Pair<String, String>> = IndexDatabase.get(context).termPairs("")
 
     fun setCustomTerms(context: Context, terms: List<Pair<String, String>>) {
         val arr = JSONArray()
         terms.filter { it.first.isNotBlank() && it.second.isNotBlank() }.take(300).forEach { (s, t) ->
             arr.put(JSONObject().put("s", s.trim()).put("t", t.trim()))
         }
-        prefs(context).edit().putString(KEY_CUSTOM_TERMS, arr.toString()).apply()
+        IndexDatabase.get(context).writableDatabase.savePairs("", arr)
     }
 
     /** 支持一次粘贴多行 `英文 = 中文` 批量导入；同名术语覆盖更新 */
@@ -172,8 +123,7 @@ object QwenMtContextStore {
 
     fun buildTmList(context: Context, docKey: String, text: String): List<Pair<String, String>> {
         if (docKey.isBlank() || !QwenMtConfig.isTmEnabled(context)) return emptyList()
-        ensureDocMemoryLoaded(context)
-        val currentDocPairs = docMemory.recentFor(docKey, 16)
+        val currentDocPairs = IndexDatabase.get(context).termPairs(docKey).take(16)
         return QwenMtRequestBuilder.selectTmList(text, currentDocPairs, maxCount = 3)
     }
 
