@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="180 190 700 700">
+
+<defs>
+  <linearGradient id="porcelain" x1="0.15" y1="0" x2="0.85" y2="1">
+    <stop offset="0" stop-color="#FFFFFF"/>
+    <stop offset="0.48" stop-color="#FAFCFF"/>
+    <stop offset="1" stop-color="#ECF2FB"/>
+  </linearGradient>
+  <radialGradient id="porcelainGlow" cx="0.28" cy="0.14" r="0.85">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+    <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.15"/>
+    <stop offset="1" stop-color="#B7D4FA" stop-opacity="0.12"/>
+  </radialGradient>
+  <linearGradient id="iceGlass" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#E4F0FF"/>
+    <stop offset="0.6" stop-color="#D3E5FF"/>
+    <stop offset="1" stop-color="#C2D9FD"/>
+  </linearGradient>
+  <linearGradient id="paperWhite" x1="0" y1="0" x2="0.6" y2="1">
+    <stop offset="0" stop-color="#FFFFFF"/>
+    <stop offset="1" stop-color="#F7FAFF"/>
+  </linearGradient>
+  <linearGradient id="hlBlue" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#4CC3FF" stop-opacity="0.38"/>
+    <stop offset="0.5" stop-color="#38BDF8" stop-opacity="0.46"/>
+    <stop offset="1" stop-color="#0095FF" stop-opacity="0.34"/>
+  </linearGradient>
+  <linearGradient id="penBlue" x1="0" y1="0" x2="1" y2="0.4">
+    <stop offset="0" stop-color="#5CB5FF"/>
+    <stop offset="0.45" stop-color="#007AFF"/>
+    <stop offset="1" stop-color="#0053C7"/>
+  </linearGradient>
+  <linearGradient id="gripWhite" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#F8FAFF"/>
+    <stop offset="0.55" stop-color="#E5ECF7"/>
+    <stop offset="1" stop-color="#C9D5E8"/>
+  </linearGradient>
+  <linearGradient id="metal" x1="0" y1="0" x2="1" y2="0.2">
+    <stop offset="0" stop-color="#F9FBFF"/>
+    <stop offset="0.45" stop-color="#D5DFEE"/>
+    <stop offset="0.8" stop-color="#AEBBD0"/>
+    <stop offset="1" stop-color="#E6EDF7"/>
+  </linearGradient>
+  <linearGradient id="nibBlue" x1="0.2" y1="0" x2="0.8" y2="1">
+    <stop offset="0" stop-color="#5FB8FF"/>
+    <stop offset="0.42" stop-color="#007AFF"/>
+    <stop offset="1" stop-color="#0050C4"/>
+  </linearGradient>
+  <radialGradient id="nibGlow" cx="0.5" cy="0.52" r="0.5">
+    <stop offset="0" stop-color="#007AFF" stop-opacity="0.16"/>
+    <stop offset="1" stop-color="#007AFF" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="blueGlassBase" x1="0.18" y1="0" x2="0.85" y2="1">
+    <stop offset="0" stop-color="#55B0FF"/>
+    <stop offset="0.5" stop-color="#007AFF"/>
+    <stop offset="1" stop-color="#0052CC"/>
+  </linearGradient>
+  <linearGradient id="cTopSheen" x1="0" y1="0" x2="1" y2="0.35">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+    <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="glassBack" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.36"/>
+    <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.14"/>
+  </linearGradient>
+  <linearGradient id="bookmarkBlue" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#38A1FF"/>
+    <stop offset="1" stop-color="#0071E8"/>
+  </linearGradient>
+  <filter id="winShadow" x="-15%" y="-15%" width="130%" height="140%">
+    <feDropShadow dx="0" dy="24" stdDeviation="30" flood-color="#284B7E" flood-opacity="0.16"/>
+    <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#284B7E" flood-opacity="0.08"/>
+  </filter>
+  <filter id="paperShadow" x="-20%" y="-20%" width="140%" height="150%">
+    <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#254370" flood-opacity="0.15"/>
+  </filter>
+  <filter id="penShadow" x="-40%" y="-40%" width="180%" height="180%">
+    <feDropShadow dx="-8" dy="18" stdDeviation="18" flood-color="#12305E" flood-opacity="0.26"/>
+  </filter>
+</defs>
+<defs>
+  <linearGradient id="hlBody" x1="0" y1="0" x2="1" y2="0.3">
+    <stop offset="0" stop-color="#9BE2FF"/>
+    <stop offset="0.45" stop-color="#38BDF8"/>
+    <stop offset="1" stop-color="#0A84FF"/>
+  </linearGradient>
+  <linearGradient id="hlCap" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#DFF4FF"/>
+    <stop offset="0.55" stop-color="#B5E5FF"/>
+    <stop offset="1" stop-color="#86CFFF"/>
+  </linearGradient>
+  <linearGradient id="chiselBlue" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#4FD0FF"/>
+    <stop offset="1" stop-color="#0091EA"/>
+  </linearGradient>
+  <linearGradient id="pencilBody" x1="0" y1="0" x2="1" y2="0.12">
+    <stop offset="0" stop-color="#FFFFFF"/>
+    <stop offset="0.52" stop-color="#F7FAFF"/>
+    <stop offset="1" stop-color="#DCE6F4"/>
+  </linearGradient>
+  <filter id="pencilShadow" x="-50%" y="-40%" width="200%" height="190%">
+    <feDropShadow dx="-6" dy="16" stdDeviation="15" flood-color="#254473" flood-opacity="0.3"/>
+  </filter>
+</defs>
+<g transform="rotate(-10 430 490)" filter="url(#paperShadow)">
+  <rect x="242" y="248" width="352" height="476" rx="46" fill="url(#iceGlass)" stroke="#FFFFFF" stroke-opacity="0.9" stroke-width="3"/>
+  <rect x="278" y="292" width="104" height="14" rx="7" fill="#8FB8F2" opacity="0.6"/>
+  <rect x="278" y="320" width="68" height="12" rx="6" fill="#A6C5F6" opacity="0.55"/>
+</g>
+<g transform="rotate(-3 520 508)" filter="url(#paperShadow)">
+  <rect x="340" y="258" width="364" height="492" rx="46" fill="url(#paperWhite)" stroke="#FFFFFF" stroke-width="3"/>
+  <rect x="392" y="322" width="128" height="22" rx="11" fill="#263244"/>
+  <rect x="534" y="327" width="42" height="12" rx="6" fill="#BFE2FF"/>
+  <rect x="392" y="370" width="248" height="13" rx="6.5" fill="#D3DCE9"/>
+  <rect x="392" y="402" width="206" height="13" rx="6.5" fill="#DCE3EE"/>
+  <path d="M 382 452 L 654 442 Q 668 442 666 456 L 662 490 Q 660 502 648 502 L 386 508 Q 374 508 376 494 L 378 460 Q 378 452 382 452 Z" fill="url(#hlBlue)"/>
+  <rect x="392" y="470" width="232" height="13" rx="6.5" fill="#6B819E" opacity="0.58"/>
+  <rect x="392" y="534" width="220" height="13" rx="6.5" fill="#D9E2EE"/>
+  <rect x="392" y="566" width="160" height="12" rx="6" fill="#E6ECF5"/>
+  <path d="M 392 612 C 400 588 412 586 414 606 C 416 626 428 592 438 596 C 448 600 446 616 458 612 C 470 608 480 598 492 606 C 504 614 522 616 538 611 C 550 608 560 610 569 612" fill="none" stroke="#007AFF" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <path d="M 396 634 L 526 630" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" opacity="0.5"/>
+</g>
+
+<g transform="translate(668 486) rotate(38)" filter="url(#pencilShadow)">
+  <rect x="-24" y="-234" width="48" height="290" rx="24" fill="url(#pencilBody)" stroke="#D3DEED" stroke-width="1.6"/>
+  <rect x="-24.5" y="-210" width="49" height="9" rx="4.5" fill="url(#penBlue)"/>
+  <rect x="10" y="-188" width="3.5" height="194" rx="1.75" fill="#C3D1E5" opacity="0.62"/>
+  <rect x="-24" y="44" width="48" height="10" rx="5" fill="url(#metal)"/>
+  <path d="M -20 54 L 20 54 C 16 90 8 126 0 158 C -8 126 -16 90 -20 54 Z" fill="url(#metal)"/>
+  <path d="M 0 154 L 0 126" stroke="#8B9BB4" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="0" cy="152" r="4.5" fill="#007AFF"/>
+</g>
+</svg>
