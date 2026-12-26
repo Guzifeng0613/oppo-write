@@ -11,6 +11,7 @@ import android.view.View.MeasureSpec
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
@@ -20,7 +21,7 @@ import android.widget.TextView
 import com.guzifeng.oppowrite.R
 
 /** An always-accessible title bar above a scrollable list, sized to the reader's safe bounds. */
-internal class ReadingPreferences(context: Context, private val host: View) : Dialog(context) {
+internal class ReadingPreferences(context: Context, private val host: View, titleText: String = "阅读设置") : Dialog(context) {
     private val body = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(context.px(16), 0, context.px(16), context.px(16))
@@ -49,7 +50,7 @@ internal class ReadingPreferences(context: Context, private val host: View) : Di
         panel.addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.px(22), context.px(8), context.px(10), 0)
-            addView(context.caption("阅读设置", 19f, bold = true), LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(context.caption(titleText, 19f, bold = true), LayoutParams(0, WRAP_CONTENT, 1f))
             addView(context.icon(R.drawable.ic_x, "关闭阅读设置") { dismiss() }, context.px(48), context.px(48))
         }, MATCH_PARENT, WRAP_CONTENT)
         panel.addView(ScrollView(context).apply { addView(body) }, MATCH_PARENT, WRAP_CONTENT)
@@ -166,5 +167,78 @@ internal class ReadingPreferences(context: Context, private val host: View) : Di
             }
         }
         return status
+    }
+
+    /** Inline input row in the same group card style, right-aligned with soft blue tint. */
+    fun input(label: String, initial: String, hint: String = "", password: Boolean = false, onChange: (String) -> Unit): EditText {
+        val edit = EditText(context).apply {
+            setText(initial)
+            this.hint = hint
+            textSize = 14f
+            setTextColor(Glass.ink)
+            setHintTextColor(Glass.muted)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setSingleLine(true)
+            setPadding(context.px(10), 0, context.px(10), 0)
+            background = context.surface(0x0c2e4f7a, 10)
+            inputType = if (password) android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                else android.text.InputType.TYPE_CLASS_TEXT
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    onChange(s?.toString().orEmpty())
+                }
+            })
+        }
+        val r = row(label)
+        r.addView(edit, LayoutParams(0, context.px(40), 1.25f))
+        if (password) {
+            var plain = false
+            r.addView(context.caption("显示", 13f, Glass.blue).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener { v ->
+                    plain = !plain
+                    val pos = edit.selectionStart.coerceAtLeast(0)
+                    edit.inputType = if (plain) android.text.InputType.TYPE_CLASS_TEXT
+                        else android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    edit.setSelection(pos.coerceIn(0, edit.text.length))
+                    (v as TextView).text = if (plain) "隐藏" else "显示"
+                }
+            }, LayoutParams(context.px(46), context.px(40)).apply { marginStart = context.px(4) })
+        }
+        return edit
+    }
+
+    /** Persistent status or helper note row inside the current group card (for connection progress & results). */
+    fun statusNote(initial: String): TextView {
+        val tv = context.caption(initial, 13f, Glass.blue).apply {
+            setLineSpacing(context.px(3).toFloat(), 1.12f)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        row("").apply {
+            removeAt(0)
+            setPadding(context.px(15), context.px(10), context.px(14), context.px(10))
+            addView(tv, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        return tv
+    }
+
+    /** Open a simple text prompt sheet in the exact same Glass panel language (for adding one term pair). */
+    fun promptInput(title: String, hint: String, initial: String, onConfirm: (String) -> Unit) {
+        val sub = ReadingPreferences(context, host, title)
+        sub.section("填写内容")
+        lateinit var edit: EditText
+        edit = sub.input("内容", initial, hint) {}
+        sub.section("操作")
+        sub.action("确认保存", "立即生效") {
+            val value = edit.text.toString().trim()
+            if (value.isNotEmpty()) {
+                onConfirm(value)
+                sub.dismiss()
+            }
+        }
+        sub.action("取消") { sub.dismiss() }
+        sub.show()
     }
 }
