@@ -54,12 +54,12 @@ internal object LibrarySnapshots {
         create(context, "daily-$today.zip")
     }
 
-    internal fun checkpoint(context: Context) = synchronized(LibraryArchive.lock) {
+    internal fun checkpoint(context: Context, recovered: Map<String, File>) = synchronized(LibraryArchive.lock) {
         list(context)
-        create(context, "before-${LocalDate.now()}-${UUID.randomUUID()}.zip")
+        create(context, "before-${LocalDate.now()}-${UUID.randomUUID()}.zip", recovered)
     }
 
-    private fun create(context: Context, name: String): File? {
+    private fun create(context: Context, name: String, recovered: Map<String, File> = emptyMap()): File? {
         val db = IndexDatabase.get(context).readableDatabase
         val hasContent = db.rawQuery("""SELECT EXISTS(SELECT 1 FROM documents) OR EXISTS(SELECT 1 FROM folders)
             OR EXISTS(SELECT 1 FROM saved_searches) OR EXISTS(SELECT 1 FROM term_pairs)
@@ -68,7 +68,7 @@ internal object LibrarySnapshots {
         val target = File(directory(context), name)
         val temp = File(target.parentFile, "$name.part")
         try {
-            temp.outputStream().use { LibraryArchive.write(context, it) }
+            temp.outputStream().use { LibraryArchive.write(context, it, recovered) }
             check(temp.renameTo(target)) { "快照保存失败" }
             return target
         } finally {

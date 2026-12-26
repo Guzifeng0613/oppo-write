@@ -900,6 +900,12 @@ class ReaderFlowTest {
         ShadowDialog.getLatestDialog().dismiss()
         assertEquals(original.docHash, db.listDocs().single().docHash)
         assertEquals(ColorBarPopup.PALETTE[2], db.getIndexes(original.docHash).single().color)
+        click("演示论文")
+        await("restore demo reading identity") { info?.docHash == original.docHash && page.hasPageText() }
+        assertNotEquals(original.filePath, info!!.filePath)
+        assertEquals(1, db.listDocs().size)
+        assertEquals(ColorBarPopup.PALETTE[2], page.getHighlightsOnPage().single().color)
+        click("文献库")
         click("备份与还原")
         val snapshots = dialog()
         await("before restore copy") { snapshots.descendants.filterIsInstance<TextView>().any { it.text.endsWith("·  还原前") } }

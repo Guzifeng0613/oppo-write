@@ -30,7 +30,8 @@ data class PaperMetadata(
     val reference: PaperReference = PaperReference(),
     val extracted: Boolean = false,
     val zoteroIds: List<String> = emptyList(),
-    val attachments: List<PaperAttachment> = emptyList()
+    val attachments: List<PaperAttachment> = emptyList(),
+    val demo: Boolean = false
 ) {
     operator fun get(field: PaperField): String = fields[field].orEmpty()
     fun encode(): String {
@@ -46,6 +47,7 @@ data class PaperMetadata(
                 .put("name", asset.name).put("type", asset.type)
                 .put("path", asset.path).put("sha256", asset.digest) }))
             .put("extracted", extracted)
+            .put("demo", demo)
             .put("reference", JSONObject()
                 .put("title", reference.title)
                 .put("abstract", reference.abstract)
@@ -75,7 +77,8 @@ data class PaperMetadata(
                         PaperAttachment(asset.getString("name"), asset.getString("type"),
                             asset.getString("path"), asset.getString("sha256"))
                     }
-                }.orEmpty()
+                }.orEmpty(),
+                json.optBoolean("demo")
             )
         }
 

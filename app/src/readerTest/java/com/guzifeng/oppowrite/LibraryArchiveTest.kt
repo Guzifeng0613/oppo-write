@@ -120,6 +120,31 @@ class LibraryArchiveTest {
         assertEquals(survivor.docHash, db.listDocs().single().docHash)
     }
 
+    @Test fun missingOriginalsAreRepairedByHashAndTheNewerNotesAreStillRecoverable() {
+        val doc = paper()
+        val attachment = File(app.filesDir, "attachments/research.txt").apply {
+            parentFile!!.mkdirs()
+            writeText("补充材料")
+        }
+        val extra = PaperAttachment(attachment.name, "text/plain", attachment.path, PdfEngine.computeSha256(attachment))
+        db.upsertDoc(doc.copy(metadata = doc.metadata.copy(attachments = listOf(extra))))
+        LibraryArchive.write(app, backup.outputStream())
+        val note = InkIndex(docHash = doc.docHash, seqNo = 1, pageIndex = 0, quads = emptyList(),
+            quotedText = "备份后写入", noteRichHtml = "<b>保留这段笔记</b>", lastFormat = NoteFormat.RICH)
+        db.upsertIndex(note)
+        assertTrue(File(doc.filePath).delete())
+        attachment.writeText("")
+        assertThrows(Exception::class.java) { LibraryArchive.write(app, java.io.ByteArrayOutputStream()) }
+        LibraryArchive.restore(app, backup)
+        assertTrue(db.getIndexes(doc.docHash).isEmpty())
+        val restorePoint = LibrarySnapshots.list(app).single { it.beforeRestore }
+        LibraryArchive.restore(app, restorePoint.file)
+        val repaired = db.getDoc(doc.docHash)!!
+        assertEquals(doc.docHash, PdfEngine.computeSha256(File(repaired.filePath)))
+        assertEquals("补充材料", File(repaired.metadata.attachments.single().path).readText())
+        assertEquals(note.noteRichHtml, db.getIndexes(doc.docHash).single().noteRichHtml)
+    }
+
     @Test fun corruptedMissingOrInconsistentRecordsNeverReplaceTheLibrary() {
         val original = paper()
         LibraryArchive.write(app, backup.outputStream())

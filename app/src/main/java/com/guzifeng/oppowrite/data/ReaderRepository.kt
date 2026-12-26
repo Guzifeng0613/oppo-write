@@ -34,6 +34,9 @@ internal class ReaderRepository(context: Context) {
     fun open(source: Source): OpenDocument {
         val existing = when (source) {
             Source.Recent -> db.listDocs().firstOrNull { File(it.filePath).isFile }
+            // Restores always assign new private paths. The demo button must still reach the same notes.
+            Source.Demo -> db.readDocuments(includeTrash = true).firstOrNull { it.hasPdf && it.metadata.demo }
+                ?.also { require(!db.isTrashed(it.docHash)) { "演示论文在回收站中，请先还原" } }
             is Source.Existing -> requireNotNull(db.getDoc(source.info.docHash)) { "文献已移至回收站" }
             else -> null
         }
@@ -75,7 +78,8 @@ internal class ReaderRepository(context: Context) {
                     zoomFactor = (saved?.zoomFactor ?: 1f).coerceIn(0.6f, 3.2f),
                     offsetPt = saved?.offsetPt ?: 0f,
                     folderId = saved?.folderId ?: (source as? Source.Import)?.folderId ?: 0L,
-                    metadata = previous.copy(fields = fields, extracted = true),
+                    metadata = previous.copy(fields = fields, extracted = true,
+                        demo = previous.demo || source == Source.Demo || local.parentFile == File(app.filesDir, "demo")),
                     addedAt = saved?.addedAt ?: System.currentTimeMillis(),
                     otherFolders = saved?.otherFolders.orEmpty(), related = saved?.related.orEmpty()
                 )

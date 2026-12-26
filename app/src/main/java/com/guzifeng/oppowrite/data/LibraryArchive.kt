@@ -56,7 +56,7 @@ internal object LibraryArchive {
         return output.use { write(context, it) }
     }
 
-    fun write(context: Context, output: OutputStream): Summary = synchronized(lock) {
+    fun write(context: Context, output: OutputStream, recovered: Map<String, File> = emptyMap()): Summary = synchronized(lock) {
         val rows = File.createTempFile("library-", ".ndjson", context.cacheDir)
         try {
             val files = linkedMapOf(RECORDS to rows)
@@ -66,8 +66,14 @@ internal object LibraryArchive {
             var total = 0L
             ZipOutputStream(output.buffered(64 * 1024)).use { zip ->
                 zip.setLevel(Deflater.BEST_SPEED)
-                for ((path, file) in files) {
-                    require(validName(path) && file.isFile) { "缺少文献或图片，无法生成完整备份" }
+                for ((path, original) in files) {
+                    require(validName(path))
+                    // A pre-restore checkpoint can reuse a verified copy of a missing content-addressed file.
+                    // Image ordinals are local to each ZIP and must never be matched across backups.
+                    val replacement = if (paper.matches(path) || attachment.matches(path)) recovered[path] else null
+                    val file = if (replacement != null && (!original.isFile || original.length() == 0L))
+                        replacement else original
+                    require(file.isFile) { "缺少文献、附件或图片，无法生成完整备份" }
                     zip.putNextEntry(ZipEntry(path))
                     val hash = MessageDigest.getInstance("SHA-256")
                     val size = file.inputStream().use { copy(it, zip, MAX_SIZE - total, hash) }
@@ -158,7 +164,7 @@ internal object LibraryArchive {
         try {
             val counts = stage(context, source, rows, staged)
             val result = summary(counts, staged.keys)
-            LibrarySnapshots.checkpoint(context)
+            LibrarySnapshots.checkpoint(context, staged)
             val oldFiles = ArchiveRecords.replace(IndexDatabase.get(context).writableDatabase, rows, staged, counts)
             committed = true
             runCatching { context.removeOrphans(oldFiles) }
