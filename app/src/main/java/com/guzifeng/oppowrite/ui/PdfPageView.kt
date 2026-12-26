@@ -165,6 +165,9 @@ class PdfPageView @JvmOverloads constructor(
         overlayView.setPreviewRects(emptyList(), emptyList())
     }
 
+    /** 当前页面渲染缩放比例（像素/pt），供宿主跨页坐标映射使用。 */
+    fun currentScale(): Float = currentScalePxPerPt
+
     fun commitExternalTranslate(text: String, anchorRectInView: RectF) {
         callbacks?.onTranslateRequested(this@PdfPageView, text, anchorRectInView)
     }
