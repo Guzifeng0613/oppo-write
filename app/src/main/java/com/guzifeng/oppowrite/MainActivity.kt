@@ -48,6 +48,8 @@ import com.guzifeng.oppowrite.data.ToolMode
 import com.guzifeng.oppowrite.pdf.DemoPdfGenerator
 import com.guzifeng.oppowrite.pdf.PdfDoc
 import com.guzifeng.oppowrite.pdf.PdfEngine
+import com.guzifeng.oppowrite.pdf.ReadingFlowCore
+import com.guzifeng.oppowrite.pdf.StrokeTextRecognizer
 import com.guzifeng.oppowrite.gpu.GpuAccelActivity
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
 import com.guzifeng.oppowrite.stylus.OppoDoubleClickReceiver
@@ -117,6 +119,211 @@ class MainActivity : Activity() {
     }
 
     private val pageViews = mutableMapOf<Int, PdfPageView>()
+
+    /** 跨页自动换行协调器：一笔从当前页末尾划进相邻页开头时，荧光按页分别成索引自动续接、翻译跨页拼接为整句一次翻译。 */
+    private val crossPageCoordinator = object : PdfPageView.CrossPageCoordinator {
+        private var activeNeighborPage: Int? = null
+
+        private fun clearNeighborPreview(source: PdfPageView) {
+            activeNeighborPage?.let { pageViews[it]?.clearExternalPreview() }
+            activeNeighborPage = null
+        }
+
+        private fun mapPointsToNeighbor(source: PdfPageView, target: PdfPageView, localPointsPx: List<PointF>): List<PointF> {
+            val srcLoc = IntArray(2).also { source.getLocationOnScreen(it) }
+            val dstLoc = IntArray(2).also { target.getLocationOnScreen(it) }
+            val srcW = source.width.coerceAtLeast(1)
+            val srcH = source.height.coerceAtLeast(1)
+            // 只取源页最后 40% 段尾部与超出边界的轨迹点，避免把整页横向位移强加到下一页
+            val tailStart = (localPointsPx.size * 0.5f).toInt().coerceAtMost(maxOf(0, localPointsPx.size - 2))
+            val tail = localPointsPx.subList(tailStart, localPointsPx.size)
+            val mapped = ArrayList<PointF>()
+            for (p in tail) {
+                val screenX = srcLoc[0] + p.x
+                val screenY = srcLoc[1] + p.y
+                val lx = screenX - dstLoc[0]
+                val ly = screenY - dstLoc[1]
+                // 映射到目标页时按目标页宽度等比例换算 x（兼容缩放一致），并裁剪到目标页有效可视区域内
+                val scaleRatio = if (target.width > 0) target.width.toFloat() / srcW else 1f
+                val tx = (lx * scaleRatio).coerceIn(4f, target.width.coerceAtLeast(8) - 4f)
+                val ty = ly.coerceIn(0f, target.height.coerceAtLeast(1).toFloat())
+                mapped.add(PointF(tx, ty))
+            }
+            // 若轨迹刚越过页缝、在目标页内落点很少，补齐从页顶/页底进入目标页的入射点以稳定命中第一行/最后一行
+            val outside = localPointsPx.filter { it.y < -4f || it.y > source.height + 4f }
+            if (outside.size >= 2 && mapped.size >= 2) {
+                val extra = outside.takeLast(8).map { p ->
+                    val sx = srcLoc[0] + p.x
+                    val sy = srcLoc[1] + p.y
+                    val lx = (sx - dstLoc[0]) * (if (target.width > 0) target.width.toFloat() / srcW else 1f)
+                    val ly = sy - dstLoc[1]
+                    PointF(lx.coerceIn(4f, target.width.coerceAtLeast(8) - 4f), ly.coerceIn(0f, target.height.coerceAtLeast(1).toFloat()))
+                }
+                mapped.clear()
+                mapped.addAll(extra)
+            }
+            return mapped
+        }
+
+        override fun onCrossPageDragOutside(source: PdfPageView, localPointsPx: List<PointF>, isFinished: Boolean): Boolean {
+            val last = localPointsPx.lastOrNull() ?: return false
+            val dirDown = last.y >= source.height * 0.5f
+            val neighborIdx = if (dirDown) source.pageIndex + 1 else source.pageIndex - 1
+            val maxPage = currentDocInfo?.pageCount ?: 0
+            if (neighborIdx < 0 || neighborIdx >= maxPage) {
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            val targetPv = pageViews[neighborIdx] ?: ensurePageMounted(neighborIdx)
+            if (targetPv == null) {
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            activeNeighborPage = neighborIdx
+            val neighborPx = mapPointsToNeighbor(source, targetPv, localPointsPx)
+            if (neighborPx.size < 2) {
+                targetPv.clearExternalPreview()
+                if (isFinished) clearNeighborPreview(source)
+                return false
+            }
+            // 邻页尚未提取到文本层时先触发预热，避免跨页第一划没字
+            targetPv.showExternalPreviewPoints(neighborPx.map { PointF(it.x / targetPvScale(targetPv), it.y / targetPvScale(targetPv)) })
+            if (!isFinished) return true
+
+            // 松手：分别识别源页（页内部分）与邻页片段
+            targetPv.clearExternalPreview()
+            val density = resources.displayMetrics.density
+            val srcScale = targetPvScale(source)
+            val srcPtsPt = localPointsPx.filter { it.y >= -2f * density && it.y <= source.height + 2f * density }.map { PointF(it.x / srcScale, it.y / srcScale) }
+            val dstPtsPt = neighborPx.map { PointF(it.x / targetPvScale(targetPv), it.y / targetPvScale(targetPv)) }
+            val srcBlock = if (srcPtsPt.size >= 2) source.recognizeFragment(srcPtsPt) else null
+            val dstBlock = targetPv.recognizeFragment(dstPtsPt)
+
+            if (srcBlock == null && dstBlock == null) {
+                clearNeighborPreview(source)
+                return false // 两页都没识别到正文，回退给源页默认处理
+            }
+
+            if (toolMode == ToolMode.TRANSLATE) {
+                // 跨页自动换行拼接成完整连续句子一次翻译
+                val parts = listOfNotNull(
+                    srcBlock?.quotedText?.takeIf { it.isNotBlank() },
+                    dstBlock?.quotedText?.takeIf { it.isNotBlank() }
+                )
+                val mergedText = ReadingFlowCore.joinWrappedLines(parts)
+                val anchorInSource = if (srcBlock != null) {
+                    unionPtListRectInView(srcBlock.rectsPt, srcScale)
+                } else {
+                    RectF(20f, (source.height * 0.7f).toFloat(), source.width * 0.8f, (source.height * 0.7f + 30f).toFloat())
+                }
+                source.commitExternalTranslate(mergedText, anchorInSource)
+                clearNeighborPreview(source)
+                return true
+            }
+
+            // 荧光模式：按页拆分为独立 InkIndex（各自 pageIndex/quads 精确可回溯），作为同一跨页批次统一配色、只弹一次选色条
+            val drafts = ArrayList<Pair<InkIndex, android.graphics.Rect>>()
+            for ((pv, blk) in listOf(source to srcBlock, targetPv to dstBlock)) {
+                if (blk == null || blk.quotedText.isBlank() || blk.rectsPt.isEmpty()) continue
+                val model = try { getPageTextModelQuiet(pv.pageIndex) } catch (_: Throwable) { null }
+                val txt = model?.text; val prefix = if (txt != null) txt.take(blk.fromIndex.coerceIn(0, txt.length)).takeLast(24) else ""
+                val suffix = if (txt != null) txt.drop(blk.toIndexExclusive.coerceIn(0, txt.length)).take(24) else ""
+                val draft = InkIndex(
+                    docHash = currentDocInfo?.docHash ?: return false,
+                    seqNo = 0,
+                    pageIndex = pv.pageIndex,
+                    color = defaultHighlightColor,
+                    quads = blk.rectsPt,
+                    charStart = blk.fromIndex,
+                    charEnd = blk.toIndexExclusive,
+                    textHash = Integer.toHexString(blk.quotedText.hashCode()),
+                    quotedText = blk.quotedText,
+                    prefix = prefix,
+                    suffix = suffix
+                )
+                val rPt = unionPtListRectInView(blk.rectsPt, srcScale)
+                val loc = IntArray(2).also { pv.getLocationOnScreen(it) }
+                val sr = android.graphics.Rect(
+                    (loc[0] + rPt.left).toInt(), (loc[1] + rPt.top).toInt(),
+                    (loc[0] + rPt.right).toInt(), (loc[1] + rPt.bottom).toInt()
+                )
+                drafts.add(draft to sr)
+            }
+            if (drafts.isEmpty()) {
+                clearNeighborPreview(source)
+                return false
+            }
+            commitCrossPageHighlights(drafts)
+            clearNeighborPreview(source)
+            return true
+        }
+
+        override fun onCrossPageDragCleared(source: PdfPageView) {
+            clearNeighborPreview(source)
+        }
+    }
+
+    private fun targetPvScale(pv: PdfPageView): Float = pv.currentScale().coerceAtLeast(0.05f)
+
+    private fun unionPtListRectInView(rectsPt: List<android.graphics.RectF>, scalePxPerPt: Float): android.graphics.RectF {
+        return android.graphics.RectF(
+            rectsPt.minOf { it.left } * scalePxPerPt,
+            rectsPt.minOf { it.top } * scalePxPerPt,
+            rectsPt.maxOf { it.right } * scalePxPerPt,
+            rectsPt.maxOf { it.bottom } * scalePxPerPt
+        )
+    }
+
+    private fun getPageTextModelQuiet(page: Int): com.guzifeng.oppowrite.data.PageTextModel? = pageTextCache[page]
+
+    /** 跨页多段荧光一次性后台入库（保持一页一条可回溯索引，共享统一颜色，选色条改色时整组联动），只对主段弹一次色条。 */
+    private fun commitCrossPageHighlights(drafts: List<Pair<InkIndex, android.graphics.Rect>>) {
+        val info = currentDocInfo ?: return
+        uiScope.launch {
+            val saved = ArrayList<InkIndex>()
+            for ((draft, _) in drafts) {
+                val existingSame = highlightById.values.firstOrNull { old ->
+                    old.pageIndex == draft.pageIndex && overlapRatio(old.quads, draft.quads) > 0.72f
+                }
+                if (existingSame != null) {
+                    saved.add(existingSame)
+                } else {
+                    val newSeq = withContext(WorkThreads.io) { db.nextSeqNo(info.docHash) }
+                    val target = draft.copy(seqNo = newSeq, color = defaultHighlightColor)
+                    highlightById[target.indexId] = target
+                    withContext(WorkThreads.io) { db.upsertIndex(target) }
+                    saved.add(target)
+                }
+            }
+            refreshVisibleHighlights()
+            refreshIndexSidebar(highlightId = saved.firstOrNull()?.indexId)
+
+            // 跨页组内选色联动：用户在色条上换色时，同一跨页批次的所有页高亮一起改色
+            val first = saved.firstOrNull() ?: return@launch
+            val groupIds = saved.map { it.indexId }.toSet()
+            val anchorView = pageViews[first.pageIndex] ?: return@launch
+            colorBarPopup?.dismiss()
+            val bar = ColorBarPopup(anchorView)
+            colorBarPopup = bar
+            try {
+                bar.show(drafts.first().second) { pickedColor ->
+                    val changed = ArrayList<InkIndex>()
+                    for (id in groupIds) {
+                        val cur = highlightById[id] ?: continue
+                        cur.color = pickedColor
+                        highlightById[id] = cur
+                        changed.add(cur)
+                    }
+                    uiScope.launch(WorkThreads.io) { changed.forEach { runCatching { db.upsertIndex(it) } } }
+                    refreshVisibleHighlights()
+                    refreshIndexSidebar(highlightId = first.indexId)
+                }
+            } catch (t: Throwable) {
+                CrashLogger.record(applicationContext, Thread.currentThread(), t)
+            }
+        }
+    }
+
     /** 每页常驻的轻量外层占位容器（精确宽高、无阴影、无硬件层），真实 PdfPageView 按需挂进其中 */
     private val pageOuterContainers = mutableMapOf<Int, FrameLayout>()
     private val pageSizesPt = mutableMapOf<Int, Pair<Float, Float>>()
@@ -1159,6 +1366,7 @@ class MainActivity : Activity() {
         pv.fingerDrawingEnabled = fingerDrawingEnabled
         pv.shapeHoldEnabled = shapeHoldEnabled
         pv.highlightWidthScale = RenderAccelPrefs.getHighlightWidthScale(this@MainActivity)
+        pv.crossPageCoordinator = crossPageCoordinator
         pv.callbacks = pageCallbacks
         pageTextCache[p]?.let { pv.setPageText(it) }
         pv.applyHardwareLayerAcceleration(RenderAccelPrefs.isOverlayGpuLayerEnabled(this@MainActivity))
