@@ -63,8 +63,8 @@ object ReadingFlowCore {
             val gap = b[1] - a[3]
             if (gap < -avgH * 0.35f || gap > avgH * 1.05f) continue
             // 排除跨栏远距：两行横向完全分离（下一条整体在上一行右侧很远处）
-            if (b[0] - a[2] > avgH * 2.5f || a[0] - b[2] > avgH * 2.5f) continue
-            if (kotlin.math.abs(b[0] - a[0]) > avgH * 16f) continue
+            if (b[0] - a[2] > avgH * 2.5f) continue
+            // 左边界差由同栏判定与 b.left - a.right 控制，正常整行跨行换行左边界差可达半页宽，不能用 16 倍字高一刀切
 
             val overlapL = maxOf(a[0], b[0])
             val overlapR = minOf(a[2], b[2])
@@ -107,8 +107,16 @@ object ReadingFlowCore {
             val isAdjacentLine = verticalGap <= avgH * 0.95f && verticalGap >= -avgH * 0.4f
             val ya = (a[1] + a[3]) * 0.5f; val yb = (b[1] + b[3]) * 0.5f
             val dyOk = (yb - ya) >= -avgH * 0.4f && (yb - ya) <= avgH * 1.85f
-            val horizontalSeparation = maxOf(b[0] - a[2], a[0] - b[2])
-            val sameColumnFlow = horizontalSeparation <= avgH * 0.8f
+            // 跨栏护栏：「下一行起点严格在上一行末端右侧」才是向右跨栏/跨块；正常同栏换行折返时下一行左页边起点必然小于上行末端 X，
+            // 绝不能把折返产生的水平错位误判成跨栏而拒绝连接！若页面有双栏中缝 splitX，则直接以是否跨越中缝为准。
+            val splitX = detectSeamXFromFloatBoxes(charBoxes)
+            val aMidX = (a[0] + a[2]) * 0.5f
+            val bMidX = (b[0] + b[2]) * 0.5f
+            val sameColumnFlow = if (splitX != null) {
+                (aMidX < splitX) == (bMidX < splitX) && b[0] - a[2] <= avgH * 3.5f
+            } else {
+                b[0] - a[2] <= avgH * 1.2f
+            }
             var orderClose = true
             if (charBoxes.isNotEmpty()) {
                 var lastInA = -1; var firstInB = -1
@@ -199,5 +207,111 @@ object ReadingFlowCore {
             val rowChars = lines[r].sortedBy { it.x }.map { it.ch.toString() }.joinToString("").replace(Regex("\\s+"), " ").trim()
             rowChars
         }.filter { it.isNotEmpty() }
+    }
+
+    /** 从纯数值字符框估算双栏中缝 X（无足够双栏证据时返回 null），用于区分同栏换行折返与跨栏跳转。 */
+    fun detectSeamXFromFloatBoxes(charBoxes: List<FloatArray>): Float? {
+        val valid = charBoxes.filter { it.size >= 4 && it[2] > it[0] && it[3] > it[1] }
+        if (valid.size < 40) return null
+        val minL = valid.minOf { it[0] }
+        val maxR = valid.maxOf { it[2] }
+        val span = maxR - minL
+        if (span < 200f) return null
+        for (frac in 36..64 step 2) {
+            val x = minL + span * (frac * 0.01f)
+            val bandHalf = span * 0.025f
+            val nearCount = valid.count { val cx = (it[0] + it[2]) * 0.5f; cx in (x - bandHalf)..(x + bandHalf) }
+            val leftCount = valid.count { it[2] < x - bandHalf }
+            val rightCount = valid.count { it[0] > x + bandHalf }
+            if (leftCount >= 20 && rightCount >= 20 && nearCount <= (leftCount + rightCount) * 0.04f) return x
+        }
+        return null
+    }
+
+    /**
+     * 阅读流向桥接带（斜向梯形四边形，每项 8 个坐标 [x0,y0, x1,y1, x2,y2, x3,y3]）：
+     * 顺着阅读习惯把上一行选区的衔接端直接连到下一行选区的起点，形成一条连续折向下一行的荧光/预览带，绝不悬空错位。
+     */
+    fun flowBridgePolysForRowBoxes(rows: List<FloatArray>, charBoxes: List<FloatArray>): List<FloatArray> {
+        if (rows.size < 2) return emptyList()
+        val clean = rows.filter { it.size >= 4 && (it[2] - it[0]) > 0.5f && (it[3] - it[1]) > 0.5f }
+        if (clean.size != rows.size) return emptyList()
+        val flags = bridgeFlagsInternal(clean, charBoxes)
+        return flowBridgePolygonsPure(clean, flags)
+    }
+
+    /** 纯数值多边形生成（供 JVM 单测精确验证，不依赖 RectF/Path）。 */
+    fun flowBridgePolygonsPure(rows: List<FloatArray>, connectFlags: List<Boolean>): List<FloatArray> {
+        if (rows.size < 2 || connectFlags.isEmpty()) return emptyList()
+        val out = ArrayList<FloatArray>()
+        for (i in 0 until rows.size - 1) {
+            if (connectFlags.getOrElse(i) { false } != true) continue
+            val a = rows[i]; val b = rows[i + 1]
+            val avgH = (((a[3] - a[1]) + (b[3] - b[1])) * 0.5f).coerceAtLeast(4f)
+            val verticalGap = b[1] - a[3]
+            if (verticalGap < -avgH * 0.4f || verticalGap > avgH * 1.05f) continue
+
+            val overlapL = maxOf(a[0], b[0])
+            val overlapR = minOf(a[2], b[2])
+            val bandW = avgH * 0.88f
+            val hw = bandW * 0.5f
+            val ux: Float
+            val lx: Float
+            if (overlapR - overlapL >= bandW * 1.3f) {
+                val mid = (overlapL + overlapR) * 0.5f
+                ux = mid; lx = mid
+            } else {
+                // 跨行折返：上一行尾端（偏右）顺延衔接下一行行首（偏左）；若方向相反则连接另一内端
+                if (b[0] <= a[0]) {
+                    ux = a[2] - hw * 0.6f
+                    lx = b[0] + hw * 0.6f
+                } else {
+                    ux = a[0] + hw * 0.6f
+                    lx = b[2] - hw * 0.6f
+                }
+            }
+            val yTop = minOf(a[3], b[3]) - avgH * 0.2f
+            val yBot = maxOf(a[1], b[1]) + avgH * 0.2f
+            if (yBot <= yTop) continue
+            out.add(floatArrayOf(ux - hw, yTop, ux + hw, yTop, lx + hw, yBot, lx - hw, yBot))
+        }
+        return out
+    }
+
+    /** 与 bridgeRectsForRowBoxes 完全一致的 flags 计算核心。 */
+    private fun bridgeFlagsInternal(rows: List<FloatArray>, charBoxes: List<FloatArray>): List<Boolean> {
+        val avgH = rows.map { (it[3] - it[1]).coerceAtLeast(4f) }.average().toFloat()
+        val flags = ArrayList<Boolean>(maxOf(0, rows.size - 1))
+        val splitX = detectSeamXFromFloatBoxes(charBoxes)
+        for (i in 0 until rows.size - 1) {
+            val a = rows[i]; val b = rows[i + 1]
+            val verticalGap = b[1] - a[3]
+            val isAdjacentLine = verticalGap <= avgH * 0.95f && verticalGap >= -avgH * 0.4f
+            val ya = (a[1] + a[3]) * 0.5f; val yb = (b[1] + b[3]) * 0.5f
+            val dyOk = (yb - ya) >= -avgH * 0.4f && (yb - ya) <= avgH * 1.85f
+            val aMidX = (a[0] + a[2]) * 0.5f
+            val bMidX = (b[0] + b[2]) * 0.5f
+            val sameColumnFlow = if (splitX != null) {
+                (aMidX < splitX) == (bMidX < splitX) && b[0] - a[2] <= avgH * 3.5f
+            } else {
+                b[0] - a[2] <= avgH * 1.2f
+            }
+            var orderClose = true
+            if (charBoxes.isNotEmpty()) {
+                var lastInA = -1; var firstInB = -1
+                for (c in charBoxes) {
+                    if (c.size < 5) continue
+                    val cx = (c[0] + c[2]) * 0.5f; val cy = (c[1] + c[3]) * 0.5f
+                    val idx = c[4].toInt()
+                    if (idx >= 0) {
+                        if (cy in (a[1] - 1f)..(a[3] + 1f) && cx in (a[0] - 1f)..(a[2] + 1f)) lastInA = maxOf(lastInA, idx)
+                        if (cy in (b[1] - 1f)..(b[3] + 1f) && cx in (b[0] - 1f)..(b[2] + 1f) && firstInB < 0) firstInB = idx
+                    }
+                }
+                if (lastInA >= 0 && firstInB >= 0 && firstInB - lastInA > 120) orderClose = false
+            }
+            flags.add(isAdjacentLine && dyOk && orderClose && sameColumnFlow)
+        }
+        return flags
     }
 }

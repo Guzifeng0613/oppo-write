@@ -163,6 +163,9 @@ object StrokeTextCore {
                 val bx = strokePoints[seg + 1][0]; val by = strokePoints[seg + 1][1]
                 val segMinY = min(ay, by); val segMaxY = max(ay, by)
                 if (segMaxY < yTop || segMinY > yBot) continue
+                // 换行折返的斜向回勾线若从本行带上方贯穿到下方（起终点均不在本行带内），它只是路过连接段，
+                // 绝不能用它的横向跨度撑大本行选区（否则回勾一下整行没划的字都被误选）
+                if (kotlin.math.abs(by - ay) > bandH * 1.5f && segMinY < yTop && segMaxY > yBot) continue
                 // 裁剪线段到水平带 [yTop, yBot] 内，取交叠段两端的精确 X 坐标
                 val dx = bx - ax; val dy = by - ay
                 val t0 = if (kotlin.math.abs(dy) < 1e-5f) 0f else ((yTop - ay) / dy).coerceIn(0f, 1f)
@@ -241,7 +244,14 @@ object StrokeTextCore {
             // 斜向跨行/跨栏连线中途擦过无关行：若该行的带内笔迹停留长度很短（< 3.2 倍字高）且非整页首尾起止行，视为路过噪点剔除
             val isPassThrough = sp.pathLenInBand < bandAvgH[sp.bandIdx] * 3.2f && sp.directCount < 6 &&
                 sortedSpans.size >= 2 && sp.bandIdx != sortedSpans.first().bandIdx && sp.bandIdx != sortedSpans.last().bandIdx
-            if (!isIsolatedNoise && !isPassThrough) keptSpans.add(sp)
+            // 阅读流换行校准：只要本行被同栏两条主划动行上下夹在中间，就属于用户跨行阅读的必经中间行，必须整行保留，
+            // 绝不能因为斜向跨行时笔迹在该行停留距离短就把中间行删掉导致荧光断行
+            val colList = sortedSpans.filter { (spanCol[it.bandIdx] ?: 0) == (spanCol[sp.bandIdx] ?: 0) }
+            val strongMin = maxOf(3, (anchorHits * 0.3f).toInt())
+            val hasStrongAbove = colList.any { it.centerY < sp.centerY - bandAvgH[sp.bandIdx] * 0.6f && it.directCount >= strongMin }
+            val hasStrongBelow = colList.any { it.centerY > sp.centerY + bandAvgH[sp.bandIdx] * 0.6f && it.directCount >= strongMin }
+            val betweenMainLines = hasStrongAbove && hasStrongBelow
+            if (!isIsolatedNoise && (!isPassThrough || betweenMainLines)) keptSpans.add(sp)
         }
         if (keptSpans.isEmpty()) return null
 
