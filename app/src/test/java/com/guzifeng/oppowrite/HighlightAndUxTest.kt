@@ -134,7 +134,7 @@ class HighlightAndUxTest {
         sb.append("],\"r3\":[")
         s3.lineRects.forEachIndexed { i, r -> if (i > 0) sb.append(","); sb.append("[${r[0]},${r[1]},${r[2]},${r[3]}]") }
         sb.append("]}")
-        File("/tmp/inkindex_verify_rects.json").writeText(sb.toString())
+        File(System.getProperty("java.io.tmpdir"), "inkindex_verify_rects.json").writeText(sb.toString())
         println("Visual check rects written: ${sb}")
     }
 

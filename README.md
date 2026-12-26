@@ -24,6 +24,7 @@
 - **笔记**默认使用富文本。手写画布支持笔尾擦除、橡皮擦和撤销，新笔迹随画布等比缩放。更多菜单保留纯文本、Markdown 和图片。横屏在右栏编辑，竖屏在覆盖式抽屉内编辑。
 - **纸面批注**支持黑、红、蓝等宽圆珠笔、可调笔宽、停顿成形、橡皮擦和防误触。支持 OPPO Pencil 双击广播、按键 718 和笔尾橡皮事件。
 - **翻译**默认使用混元 Hy-MT1.5，本地模型需按提示导入或下载。可在「阅读设置 → 翻译设置」配置自定义术语，或用自己的百炼密钥启用 Qwen-MT。在线翻译会向百炼发送选中文字和已启用的辅助内容，可能产生费用。
+- **全局悬浮扫译**在「阅读设置 → 全局悬浮扫译」开启。授权后点悬浮球「译」翻译其他应用的可读文字，长按可勾选段落。图片和未开放无障碍文字的界面无法取词。
 - **导出**生成含标准 PDF `/Highlight` 和 `/Ink` 批注的文件，通过系统分享。图片和笔记手写画布在 PDF 中以数量摘要表示。
 
 ## 分支与代码
@@ -38,6 +39,7 @@
 | 划词、选色与编辑 | `pdf/ReadingFlowCore.kt`、`pdf/TextRecognition.kt`、`ui/PdfPageView.kt`、`ui/popup/` |
 | 手写与硬件 | `stylus/`、`ink/`、`gpu/` |
 | 翻译与设置 | `translate/hymt/`、`translate/qwenmt/`、`ui/TranslationSettings.kt` |
+| 全局悬浮扫译 | `scan/`、`ui/GlobalScanSettings.kt` |
 
 ## 构建与测试
 
@@ -62,6 +64,7 @@ run_reader_tests --tests '*ReaderFlowTest.later*' --tests '*ReaderFlowTest.recol
 run_reader_tests --tests '*ReaderFlowTest.crossPage*'
 run_reader_tests --tests '*ReaderFlowTest.inkBoard*' --tests '*ReaderFlowTest.coldSettings*'
 run_reader_tests --tests '*ReaderFlowTest.librarySettings*'
+run_reader_tests --tests '*GlobalScanServiceTest*' --tests '*ReaderFlowTest.globalScan*'
 ```
 
 主机测试通过 PDFBox 绘制实际 PDF，截图写到 `app/build/reports/reader/`。该测试代码仅在启用 `-PreaderTests` 时编译，不进入 APK。已准备 Robolectric 离线依赖时，可加 `-PreaderSdkDir=/path/to/jars`。

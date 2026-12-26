@@ -43,6 +43,7 @@ import com.guzifeng.oppowrite.pdf.PdfEngine
 import com.guzifeng.oppowrite.pdf.ReadingFlowCore
 import com.guzifeng.oppowrite.gpu.GpuAccelActivity
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
+import com.guzifeng.oppowrite.scan.GlobalScanOverlayService
 import com.guzifeng.oppowrite.stylus.OppoDoubleClickReceiver
 import com.guzifeng.oppowrite.stylus.OppoPencilDoubleTap
 import com.guzifeng.oppowrite.translate.ApiSettings
@@ -54,6 +55,7 @@ import com.guzifeng.oppowrite.translate.qwenmt.QwenMtMissingKeyException
 import com.guzifeng.oppowrite.translate.qwenmt.PaperContextExtractor
 import com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode
 import com.guzifeng.oppowrite.ui.TranslationSettings
+import com.guzifeng.oppowrite.ui.GlobalScanSettings
 import com.guzifeng.oppowrite.ui.TranslationPaneCallbacks
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.Glass
@@ -217,6 +219,7 @@ class MainActivity : Activity() {
     private var editingIndexId: String? = null
     private var activeTranslateText: String = ""
     private lateinit var translationSettings: TranslationSettings
+    private lateinit var scanSettings: GlobalScanSettings
     private var preferencesPanel: android.app.Dialog? = null
     private var pendingImageEditor: NoteEditor? = null
     private var selectedIndexId: String? = null
@@ -247,6 +250,7 @@ class MainActivity : Activity() {
         setupPdfScrollListener()
         buildLeftShelfOverlay()
         applyRenderAccelSettings()
+        scanSettings = GlobalScanSettings(rootContainer, uiScope)
 
         // 注册 OPPO Pencil 双击广播（无震动、无 AUTH_CODE）
         val receiver = OppoDoubleClickReceiver {
@@ -266,6 +270,7 @@ class MainActivity : Activity() {
         }
 
         subscribeHyMtStatusLabel()
+        handleScanShortcut(intent)
         // 进入软件后后台自动查找本机权重并预加载/预热混元模型（延迟 1.2s 避开首帧与 PDF 打开高峰，不阻塞主线程）
         uiScope.launch {
             kotlinx.coroutines.delay(1200L)
@@ -305,7 +310,15 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        openExternalPdf(intent)
+        if (!openExternalPdf(intent)) handleScanShortcut(intent)
+    }
+
+    private fun handleScanShortcut(request: Intent) {
+        if (!request.getBooleanExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS, false)) return
+        request.removeExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS)
+        preferencesPanel?.dismiss()
+        scanSettings.close()
+        showTranslationSettings()
     }
 
     private fun openExternalPdf(request: Intent): Boolean {
@@ -336,6 +349,7 @@ class MainActivity : Activity() {
             backCallback = null
         }
         preferencesPanel?.dismiss()
+        scanSettings.close()
         translationSettings.close()
         uiScope.cancel()
         try { doubleClickReceiver?.unregister(this) } catch (_: Exception) {}
@@ -1260,6 +1274,10 @@ class MainActivity : Activity() {
             panel.dismiss()
             showTranslationSettings()
         }
+        panel.action("全局悬浮扫译", if (GlobalScanOverlayService.running.value) "运行中" else "未开启") {
+            panel.dismiss()
+            openSettingsSafely("全局扫译", scanSettings::open)
+        }
         translateModeToggleView = panel.action("本地翻译模型", hyMtPhaseTag(model.phase)) { showLocalModelDialog() }
         panel.action("硬件加速与驱动") {
             panel.dismiss()
@@ -2165,6 +2183,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        scanSettings.refreshPermissions()
         updatePageIndicator()
         applyRenderAccelSettings()
     }

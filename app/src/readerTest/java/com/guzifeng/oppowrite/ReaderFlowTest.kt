@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -22,6 +23,7 @@ import androidx.core.view.descendants
 import com.guzifeng.oppowrite.data.IndexDatabase
 import com.guzifeng.oppowrite.data.PdfDocInfo
 import com.guzifeng.oppowrite.gpu.RenderAccelPrefs
+import com.guzifeng.oppowrite.scan.GlobalScanOverlayService
 import com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine
 import com.guzifeng.oppowrite.ui.PdfPageView
 import com.guzifeng.oppowrite.ui.ReaderWorkspace
@@ -43,6 +45,7 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowToast
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -178,6 +181,7 @@ class ReaderFlowTest {
         idle(350)
     }
 
+    @Config(instrumentedPackages = ["androidx.core.content"], shadows = [ReaderFileProviderShadow::class])
     @Test fun highlightInkImmediateExportAndErase() {
         start()
         highlight()
@@ -205,7 +209,10 @@ class ReaderFlowTest {
         val share = chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)!!
         assertEquals(Intent.ACTION_SEND, share.action)
         assertEquals("application/pdf", share.type)
-        assertEquals("content", share.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.scheme)
+        val uri = share.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)!!
+        assertEquals("content", uri.scheme)
+        assertEquals("${app.packageName}.fileprovider", uri.authority)
+        assertEquals(listOf("exports", output.name), uri.pathSegments)
         click("橡皮擦")
         stroke(page, 110f, 125f, 215f)
         assertTrue(page.inkPadView.strokes.isEmpty())
@@ -670,14 +677,57 @@ class ReaderFlowTest {
         assertTrue(db.getIndexes(info!!.docHash).isEmpty())
     }
 
+    @Test fun globalScanRequiresBothPermissionsAndRefreshesAfterReturning() {
+        controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        idle()
+        click("阅读设置", root.descendants.filterIsInstance<com.guzifeng.oppowrite.ui.LibraryShelf>().single())
+        click("全局悬浮扫译", dialog())
+        val scan = dialog()
+        fun hasText(text: String) = scan.descendants.filterIsInstance<TextView>().any { it.text.toString().contains(text) }
+        assertTrue(hasText("全局扫译"))
+        assertTrue(hasText("未开启"))
+        click("全局扫译悬浮球", scan)
+        assertTrue(hasText("请先在下方开启"))
+        assertNull(shadowOf(app).nextStartedService)
+        click("悬浮窗权限", scan)
+        assertEquals(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, shadowOf(activity).nextStartedActivity.action)
+        controller.pause()
+        ShadowSettings.setCanDrawOverlays(true)
+        controller.resume()
+        idle()
+        assertTrue(hasText("已允许"))
+        click("全局扫译悬浮球", scan)
+        assertNull(shadowOf(app).nextStartedService)
+        click("无障碍权限（读取屏幕文字）", scan)
+        assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS, shadowOf(activity).nextStartedActivity.action)
+        controller.pause().stop().destroy()
+        idle()
+        assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+    }
+
+    @Test fun globalScanKeyShortcutOpensSettingsOnColdAndWarmLaunch() {
+        fun shortcut() = Intent(app, MainActivity::class.java)
+            .putExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS, true)
+        controller = Robolectric.buildActivity(MainActivity::class.java, shortcut()).setup()
+        repeat(2) { attempt ->
+            if (attempt > 0) controller.newIntent(shortcut())
+            idle()
+            assertTrue(dialog().descendants.filterIsInstance<TextView>().any { it.text.toString() == "API Key" })
+            assertFalse(activity.intent.hasExtra(GlobalScanOverlayService.EXTRA_OPEN_TRANSLATION_SETTINGS))
+            ShadowDialog.getLatestDialog().dismiss()
+            idle()
+        }
+    }
+
+    private fun dialog(): ViewGroup {
+        val window = ShadowDialog.getLatestDialog()
+        assertTrue(window.isShowing)
+        return (window.window!!.decorView as ViewGroup).also { assertTrue(it.height > 40) }
+    }
+
     @Test fun librarySettingsAndTranslationAreOptIn() {
         controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         idle()
-        fun dialog(): ViewGroup {
-            val window = ShadowDialog.getLatestDialog()
-            assertTrue(window.isShowing)
-            return (window.window!!.decorView as ViewGroup).also { assertTrue(it.height > 40) }
-        }
         val config = com.guzifeng.oppowrite.translate.qwenmt.QwenMtConfig
         assertEquals("混元本地", config.displayLabel(app))
         assertFalse(config.isPaperContextEnabled(app))

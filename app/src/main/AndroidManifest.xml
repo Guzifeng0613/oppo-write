@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- OPPO / 一加 ColorOS 手写笔笔身双击系统广播权限（无需震动 SDK 鉴权） -->
     <uses-permission android:name="com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK" />
 
@@ -35,6 +39,26 @@
             android:name=".gpu.GpuAccelActivity"
             android:exported="false"
             android:label="硬件加速与驱动" />
+        <service
+            android:name=".scan.GlobalScanOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="user_initiated_global_screen_translate_overlay" />
+        </service>
+        <service
+            android:name=".scan.ScreenScanAccessibilityService"
+            android:label="全局扫译（InkIndex）"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_scan_accessibility_config" />
+        </service>
         <service
             android:name=".gpu.GpuProbeService"
             android:exported="false"

@@ -522,13 +522,14 @@ object TranslationManager {
         context: Context,
         text: String,
         hint: QwenMtContextStore.PageContextHint,
+        cacheResult: Boolean = true,
         onStatus: ((String) -> Unit)? = null,
         onPartial: ((String) -> Unit)? = null
     ): Pair<String, String> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return "" to ""
         if (QwenMtConfig.getEngineMode(context) == TranslationEngineMode.HYMT_LOCAL) {
-            return translateLocal(context, text, onStatus, onPartial, hint)
+            return translateLocal(context, text, onStatus, onPartial, hint, cacheResult)
         }
         val model = QwenMtConfig.getModel(context)
         val label = QwenMtConfig.engineBadgeLabel(model)
@@ -538,14 +539,14 @@ object TranslationManager {
             val domains = QwenMtContextStore.buildDomains(context, trimmed, hint)
             val body = QwenMtRequestBuilder.buildRequestJson(model, trimmed, terms, tm, domains)
             val cacheKey = "v4:qwenmt:" + shortHash(hint.documentId + "\n" + body)
-            val db = IndexDatabase.get(context)
-            val result = db.getCachedTranslation(cacheKey)?.takeIf { it.isNotBlank() } ?: run {
+            val db = if (cacheResult) IndexDatabase.get(context) else null
+            val result = db?.getCachedTranslation(cacheKey)?.takeIf { it.isNotBlank() } ?: run {
                 onStatus?.invoke("Qwen-MT 正在连接…")
                 QwenMtTranslator.translateRaw(
                     QwenMtConfig.DEFAULT_BASE_URL, QwenKey.read(context), model, body, onPartial
-                ).also { db.putCachedTranslation(cacheKey, trimmed, it, label) }
+                ).also { db?.putCachedTranslation(cacheKey, trimmed, it, label) }
             }
-            QwenMtContextStore.recordTranslatedPair(context, hint.documentId, trimmed, result)
+            if (cacheResult) QwenMtContextStore.recordTranslatedPair(context, hint.documentId, trimmed, result)
             label to result
         }
     }
@@ -568,7 +569,8 @@ object TranslationManager {
         text: String,
         onStatus: ((String) -> Unit)? = null,
         onPartial: ((String) -> Unit)? = null,
-        hint: QwenMtContextStore.PageContextHint = QwenMtContextStore.PageContextHint()
+        hint: QwenMtContextStore.PageContextHint = QwenMtContextStore.PageContextHint(),
+        cacheResult: Boolean = true
     ): Pair<String, String> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return (ENGINE_LABEL to "（无文本可翻译）")
@@ -589,7 +591,7 @@ object TranslationManager {
             "v2:hymt:$langTag:$trimmed"
         }
 
-        val cachedLocal = withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val cachedLocal = if (!cacheResult) null else withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { IndexDatabase.get(context).getCachedTranslation(cacheKey) }.getOrNull()
         }
         if (!cachedLocal.isNullOrBlank()) {
@@ -616,7 +618,7 @@ object TranslationManager {
 
         try {
             val result = com.guzifeng.oppowrite.translate.hymt.HyMtLocalEngine.translate(context, trimmed, onPartial, localEnhancement).text
-            if (result.isNotBlank()) {
+            if (cacheResult && result.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     runCatching { IndexDatabase.get(context).putCachedTranslation(cacheKey, trimmed, result, ENGINE_LABEL) }
                 }

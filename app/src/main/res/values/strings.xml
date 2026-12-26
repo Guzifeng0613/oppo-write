@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">墨迹论文 InkIndex</string>
+    <string name="global_scan_description">点按悬浮球时读取其他应用的可见文字，用于翻译。长按可选择段落。使用 Qwen-MT 时待译文字会发送至阿里云百炼。</string>
 </resources>

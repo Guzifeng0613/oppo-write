@@ -6,12 +6,24 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import androidx.core.content.FileProvider
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.rendering.PDFRenderer
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
+import java.io.File
 import java.io.FileInputStream
+
+/** FileProvider compares canonical paths using Android's '/' even on Windows hosts.
+ * Normalize the separator before that comparison, keeping its configured roots and URI logic. */
+@Implements(FileProvider::class, isInAndroidSdk = false)
+class ReaderFileProviderShadow {
+    companion object {
+        @JvmStatic @Implementation
+        fun removeTrailingSlash(path: String) = path.replace(File.separatorChar, '/').removeSuffix("/")
+    }
+}
 
 /** Host JVM file descriptors lack Android's native PDFium ownership APIs.
  * Read the actual selected file through PDFBox. Production uses the platform renderer. */
