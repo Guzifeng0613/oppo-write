@@ -25,6 +25,8 @@ import com.guzifeng.oppowrite.data.InkStroke
 import com.guzifeng.oppowrite.data.PageTextModel
 import com.guzifeng.oppowrite.data.ToolMode
 import com.guzifeng.oppowrite.pdf.StrokeTextRecognizer
+import com.guzifeng.oppowrite.pdf.ReadingFlowCore
+import com.guzifeng.oppowrite.data.MatchBlock
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -115,6 +117,58 @@ class PdfPageView @JvmOverloads constructor(
     // 划词/划翻译临时状态
     private var tracking: Boolean = false
     private var scrollHandoff: Boolean = false
+    interface CrossPageCoordinator {
+        /**
+         * 划词轨迹超出当前页上下边界时回调。
+         * isFinished=false 时协调器在相邻页刷新实时预览；
+         * isFinished=true 时若协调器已接管并完成跨页荧光或跨页翻译提交，返回 true（本页不再做单页提交）。
+         */
+        fun onCrossPageDragOutside(source: PdfPageView, localPointsPx: List<PointF>, isFinished: Boolean): Boolean
+        fun onCrossPageDragCleared(source: PdfPageView) {}
+    }
+
+    var crossPageCoordinator: CrossPageCoordinator? = null
+
+    private val previewBridgeRectsPx = ArrayList<RectF>()
+    private var strokeTouchedText: Boolean = false
+
+    /** 供跨页协调器调用：把轨迹点（本页 pt 坐标）识别为候选文本块，不入库。 */
+    fun recognizeFragment(pointsPt: List<PointF>): MatchBlock? {
+        val model = pageText ?: return null
+        if (pointsPt.size < 2) return null
+        return try {
+            StrokeTextRecognizer.recognizeBlock(model, pointsPt, strokeWidthPt = 14f)
+        } catch (_: Exception) { null }
+    }
+
+    /** 供跨页协调器调用：在相邻页实时显示淡灰色预览块（与松手后样式一致）。 */
+    fun showExternalPreviewPoints(pointsPt: List<PointF>) {
+        val model = pageText ?: return
+        val s = currentScalePxPerPt
+        val block = try {
+            StrokeTextRecognizer.recognizeBlock(model, pointsPt, strokeWidthPt = 14f)
+        } catch (_: Exception) { null }
+        previewRectsPx.clear()
+        previewBridgeRectsPx.clear()
+        if (block != null) {
+            val rectPx = block.rectsPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) }
+            previewRectsPx.addAll(rectPx)
+            val bridgesPt = ReadingFlowCore.bridgeRectsForQuads(block.rectsPt, model.chars)
+            previewBridgeRectsPx.addAll(bridgesPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
+        }
+        overlayView.setPreviewRects(previewRectsPx, previewBridgeRectsPx)
+    }
+
+    fun clearExternalPreview() {
+        previewRectsPx.clear()
+        previewBridgeRectsPx.clear()
+        overlayView.setPreviewRects(emptyList(), emptyList())
+    }
+
+    fun commitExternalTranslate(text: String, anchorRectInView: RectF) {
+        callbacks?.onTranslateRequested(this@PdfPageView, text, anchorRectInView)
+    }
+
     private val trackPointsPx = ArrayList<PointF>()
     private val previewRectsPx = ArrayList<RectF>()
     private var downX = 0f
@@ -301,7 +355,9 @@ class PdfPageView @JvmOverloads constructor(
         palmBlocked = false
         trackPointsPx.clear()
         previewRectsPx.clear()
-        overlayView.setPreviewRects(emptyList())
+        previewBridgeRectsPx.clear()
+        overlayView.setPreviewRects(emptyList(), emptyList())
+        crossPageCoordinator?.onCrossPageDragCleared(this)
     }
 
     // ==================== 触摸处理 ====================
@@ -363,6 +419,7 @@ class PdfPageView @JvmOverloads constructor(
                 palmBlocked = false
                 trackPointsPx.clear()
                 trackPointsPx.add(PointF(event.x, event.y))
+                strokeTouchedText = isPointNearText(event.x, event.y)
                 pendingClickIndex = hitTestHighlightOrBadge(event.x, event.y)
                 val tt = event.getToolType(0)
                 val stylusLike = com.guzifeng.oppowrite.stylus.TouchRoutingPolicy.canTriggerHighlightOrTranslate(tt)
@@ -400,7 +457,8 @@ class PdfPageView @JvmOverloads constructor(
                     return true
                 }
                 // 垂直浏览手势明显强于横向划词时，把事件转交给外层 ScrollView 滚动论文
-                if (trackPointsPx.size < 5 && abs(dy) > 24f * density && abs(dy) > abs(dx) * 2.2f) {
+                if (strokeTouchedText || isPointNearText(x, y)) strokeTouchedText = true
+                if (!strokeTouchedText && trackPointsPx.size < 5 && abs(dy) > 24f * density && abs(dy) > abs(dx) * 2.2f) {
                     scrollHandoff = true
                     previewRectsPx.clear()
                     overlayView.setPreviewRects(emptyList())
@@ -430,6 +488,9 @@ class PdfPageView @JvmOverloads constructor(
                 }
                 // 实时计算淡灰色预览（划过即淡灰提示正在标记）
                 updateLivePreview()
+                if (!fingerTouchOnly && crossPageCoordinator != null && (y < -10f * density || y > height + 10f * density)) {
+                    crossPageCoordinator?.onCrossPageDragOutside(this, trackPointsPx.map { PointF(it.x, it.y) }, isFinished = false)
+                }
                 return true
             }
 
@@ -442,7 +503,8 @@ class PdfPageView @JvmOverloads constructor(
                 tracking = false
                 pendingClickIndex = null
                 previewRectsPx.clear()
-                overlayView.setPreviewRects(emptyList())
+                previewBridgeRectsPx.clear()
+                overlayView.setPreviewRects(emptyList(), emptyList())
                 val totalDist = hypot(event.x - downX, event.y - downY)
                 // 轻点已有高亮（手写笔或手指）都直接打开笔记浮窗
                 if (clickCandidate != null && totalDist < 12f * density && event.actionMasked != MotionEvent.ACTION_CANCEL) {
@@ -465,6 +527,13 @@ class PdfPageView @JvmOverloads constructor(
                     return true
                 }
 
+                if (crossPageCoordinator != null && finalPoints.any { it.y < -6f * density || it.y > height + 6f * density }) {
+                    val handled = crossPageCoordinator?.onCrossPageDragOutside(this, finalPoints, isFinished = true) ?: false
+                    if (handled) return true
+                    crossPageCoordinator?.onCrossPageDragCleared(this)
+                } else {
+                    crossPageCoordinator?.onCrossPageDragCleared(this)
+                }
                 val ptPoints = finalPoints.map { PointF(it.x / currentScalePxPerPt, it.y / currentScalePxPerPt) }
                 handleCompletedSelection(ptPoints)
                 return true
@@ -485,63 +554,26 @@ class PdfPageView @JvmOverloads constructor(
     /** 划过过程中：实时计算被笔迹覆盖的字符区间并绘制淡灰色预览块。 */
     private fun updateLivePreview() {
         val model = pageText
-        if (model == null || trackPointsPx.size == 0) {
+        if (model == null || trackPointsPx.size < 2) {
             previewRectsPx.clear()
-            overlayView.setPreviewRects(emptyList())
+            previewBridgeRectsPx.clear()
+            overlayView.setPreviewRects(emptyList(), emptyList())
             return
         }
-        val brushRadiusPt = (10f * resources.displayMetrics.density) / currentScalePxPerPt
-        val hit = BooleanArray(model.chars.size)
+        // 与松手后使用完全相同的识别核心：预览灰线与最终荧光形状 100% 一致，跨行不断线
         val ptsPt = trackPointsPx.map { PointF(it.x / currentScalePxPerPt, it.y / currentScalePxPerPt) }
-
-        // 以轨迹线段为中心的胶囊距离判定字符是否被划过
-        for (segIdx in 0 until max(1, ptsPt.size - 1)) {
-            val ax = ptsPt[min(segIdx, ptsPt.size - 1)].x
-            val ay = ptsPt[min(segIdx, ptsPt.size - 1)].y
-            val bx = ptsPt[min(segIdx + 1, ptsPt.size - 1)].x
-            val by = ptsPt[min(segIdx + 1, ptsPt.size - 1)].y
-            for (c in model.chars) {
-                val i = c.index
-                if (i < 0 || i >= hit.size || hit[i]) continue
-                val cx = (c.left + c.right) * 0.5f
-                val cy = (c.top + c.bottom) * 0.5f
-                if (pointToSegmentDistance(cx, cy, ax, ay, bx, by) <= brushRadiusPt + (c.bottom - c.top) * 0.35f) {
-                    hit[i] = true
-                }
-            }
-        }
-
-        // 收集命中的字符下标并合并相距 <= 3 个字符的小间隙
-        val indices = (0 until model.chars.size).filter { hit[it] }
-        if (indices.isEmpty()) {
-            overlayView.setPreviewRects(emptyList())
-            return
-        }
-        val mergedRanges = ArrayList<IntRange>()
-        var start = indices.first()
-        var prev = start
-        for (k in 1 until indices.size) {
-            val cur = indices[k]
-            if (cur - prev <= 4) {
-                prev = cur
-            } else {
-                mergedRanges.add(start..prev)
-                start = cur
-                prev = cur
-            }
-        }
-        mergedRanges.add(start..prev)
-
-        val out = ArrayList<RectF>()
-        for (r in mergedRanges) {
-            val quads = model.quadsForRange(r.first, r.last + 1)
-            quads.forEach { q ->
-                out.add(RectF(q.left * currentScalePxPerPt, q.top * currentScalePxPerPt, q.right * currentScalePxPerPt, q.bottom * currentScalePxPerPt))
-            }
-        }
+        val block = try {
+            StrokeTextRecognizer.recognizeBlock(model, ptsPt, strokeWidthPt = 14f)
+        } catch (_: Exception) { null }
         previewRectsPx.clear()
-        previewRectsPx.addAll(out)
-        overlayView.setPreviewRects(out)
+        previewBridgeRectsPx.clear()
+        if (block != null) {
+            val s = currentScalePxPerPt
+            previewRectsPx.addAll(block.rectsPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
+            val bridgesPt = ReadingFlowCore.bridgeRectsForQuads(block.rectsPt, model.chars)
+            previewBridgeRectsPx.addAll(bridgesPt.map { RectF(it.left * s, it.top * s, it.right * s, it.bottom * s) })
+        }
+        overlayView.setPreviewRects(previewRectsPx, previewBridgeRectsPx)
     }
 
     private fun handleCompletedSelection(pointsPt: List<PointF>) {
@@ -632,6 +664,17 @@ class PdfPageView @JvmOverloads constructor(
         )
     }
 
+    private fun isPointNearText(xPx: Float, yPx: Float): Boolean {
+        val model = pageText ?: return false
+        val xPt = xPx / currentScalePxPerPt
+        val yPt = yPx / currentScalePxPerPt
+        for (c in model.chars) {
+            if (c.right < c.left || c.bottom < c.top) continue
+            if (xPt >= c.left - 6f && xPt <= c.right + 6f && yPt >= c.top - 5f && yPt <= c.bottom + 5f) return true
+        }
+        return false
+    }
+
     private fun pointToSegmentDistance(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
         val dx = bx - ax
         val dy = by - ay
@@ -670,9 +713,11 @@ class PdfPageView @JvmOverloads constructor(
         }
 
         private var previewList: List<RectF> = emptyList()
+        private var previewBridgeList: List<RectF> = emptyList()
 
-        fun setPreviewRects(rects: List<RectF>) {
+        fun setPreviewRects(rects: List<RectF>, bridgeRects: List<RectF> = emptyList()) {
             previewList = rects
+            previewBridgeList = bridgeRects
             invalidate()
         }
 
@@ -700,14 +745,27 @@ class PdfPageView @JvmOverloads constructor(
                         canvas.drawRoundRect(r, 2.5f * density, 2.5f * density, fillPaint)
                     }
                 }
+                // 阅读流相邻行之间无缝桥接：荧光带顺着阅读习惯延续到下一行，而不是断成一截截
+                val model = pageText
+                if (item.quads.size >= 2 && model != null) {
+                    val bridges = ReadingFlowCore.bridgeRectsForQuads(item.quads, model.chars)
+                    for (br in bridges) {
+                        val r = RectF(br.left * s, br.top * s, br.right * s, br.bottom * s)
+                        if (r.width() > 0.5f && r.height() > 0f) canvas.drawRect(r, fillPaint)
+                    }
+                }
             }
 
             // 2. 划过过程中的淡灰色预览块（提示正在标记，松手后才变默认黄）
+            // 先画行间桥接再画行主体，使灰色预览连成一条完整带（无切断接缝的内框线）
+            for (br in previewBridgeList) {
+                val r = withThickness(br)
+                if (r.width() > 0.5f) canvas.drawRect(r, previewPaint)
+            }
             for (raw in previewList) {
                 val r = withThickness(raw)
                 if (r.width() > 0.5f) {
-                    canvas.drawRoundRect(r, 2f * density, 2f * density, previewPaint)
-                    canvas.drawRoundRect(r, 2f * density, 2f * density, previewStrokePaint)
+                    canvas.drawRoundRect(r, 1.5f * density, 1.5f * density, previewPaint)
                 }
             }
 
