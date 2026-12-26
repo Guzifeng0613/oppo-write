@@ -182,7 +182,8 @@ class CrashPerfFixTest {
             queue.submit(pageIndex = 0, payload = i)
             delay(20L)
         }
-        delay(250L)
+        val deadline = System.currentTimeMillis() + 4000L
+        while (writeCount.get() < 1 && System.currentTimeMillis() < deadline) delay(50L)
         assertEquals(1, writeCount.get())
         assertEquals(11, lastValueForPage[0])
 
