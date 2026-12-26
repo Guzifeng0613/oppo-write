@@ -1,5 +1,7 @@
 package com.guzifeng.oppowrite
 
+import com.guzifeng.oppowrite.pdf.ReadingFlowCore
+
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -1982,12 +1984,13 @@ class MainActivity : Activity() {
         var baseUrlBuf = cfg.getBaseUrl(this)
 
         panel.section("翻译引擎")
-        panel.action("当前引擎", if (engineQwen) "Qwen-MT 在线" else "混元本地离线") { status ->
+        lateinit var curEngineStatus: TextView
+        curEngineStatus = panel.action("当前引擎", if (engineQwen) "Qwen-MT 在线" else "混元本地离线") {
             engineQwen = !engineQwen
             cfg.setEngineMode(this, if (engineQwen) com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.QWEN_MT
                 else com.guzifeng.oppowrite.translate.qwenmt.TranslationEngineMode.HYMT_LOCAL)
             val label = if (engineQwen) "Qwen-MT 在线" else "混元本地离线"
-            status.text = label
+            curEngineStatus.text = label
             inspector.translation.updateEngineBadge(if (engineQwen) "Qwen-MT" else "混元本地")
             if (activeTranslateText.isNotBlank()) launchTranslation(activeTranslateText)
         }
@@ -1995,10 +1998,11 @@ class MainActivity : Activity() {
         panel.section("Qwen-MT 接口（阿里云百炼）")
         val keyEt = panel.input("API Key", apiKeyBuf, "sk-...", password = true) { apiKeyBuf = it.trim() }
         panel.input("接口地址", baseUrlBuf, cfg.DEFAULT_BASE_URL) { baseUrlBuf = it.trim() }
-        panel.action("模型档位（点按切换）", modelSel) { status ->
+        lateinit var modelStatusTv: TextView
+        modelStatusTv = panel.action("模型档位（点按切换）", modelSel) {
             modelSel = if (modelSel.contains("plus")) "qwen-mt-flash" else "qwen-mt-plus"
             cfg.setModel(this, modelSel)
-            status.text = modelSel
+            modelStatusTv.text = modelSel
         }
 
         panel.section("术语与上下文增强")
@@ -2050,7 +2054,7 @@ class MainActivity : Activity() {
 
         trackGlassDialog(panel)
         panel.show()
-        if (autoFocusKey) panel.post { keyEt.requestFocus() }
+        if (autoFocusKey) keyEt.post { keyEt.requestFocus() }
     }
 
     private fun showTermManagerPanel() {
@@ -2093,11 +2097,12 @@ class MainActivity : Activity() {
         val panel = com.guzifeng.oppowrite.ui.ReadingPreferences(this, rootContainer, "全局扫译")
         var statusNoteRef: TextView? = null
         panel.section("悬浮翻译球")
-        val runTv = panel.action("全局扫译悬浮球", if (com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)) "运行中" else "未开启") { status ->
+        lateinit var runTv: TextView
+        runTv = panel.action("全局扫译悬浮球", if (com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)) "运行中" else "未开启") {
             val svcRunning = com.guzifeng.oppowrite.scan.GlobalScanOverlayService.isRunning(this)
             if (svcRunning) {
                 com.guzifeng.oppowrite.scan.GlobalScanOverlayService.stopOverlay(this)
-                status.text = "未开启"
+                runTv.text = "未开启"
             } else {
                 val overlayOk = Settings.canDrawOverlays(this)
                 val a11yOk = com.guzifeng.oppowrite.scan.ScreenScanAccessibilityService.isEnabled(this)
@@ -2106,11 +2111,11 @@ class MainActivity : Activity() {
                         if (!overlayOk) add("悬浮窗权限")
                         if (!a11yOk) add("无障碍权限")
                     }.joinToString("、")
-                    status.text = "缺少权限"
+                    runTv.text = "缺少权限"
                     showGlassResultDialog("需要先开启权限", "全局扫译需要：$missing。\n\n请在下方对应入口开启后，再点一次「全局扫译悬浮球」开启。")
                 } else {
                     com.guzifeng.oppowrite.scan.GlobalScanOverlayService.startOverlay(this)
-                    status.text = "已请求开启"
+                    runTv.text = "已请求开启"
                     statusNoteRef?.text = "悬浮球「译」已启动：任意 App 界面点一下全屏翻译；长按悬浮球或点卡片「选块」勾选段落翻译。"
                 }
             }

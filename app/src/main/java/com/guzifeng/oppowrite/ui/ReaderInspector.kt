@@ -297,7 +297,7 @@ internal class TranslationPane(
     private val callbacks: TranslationPaneCallbacks
 ) : ScrollView(context) {
     private val engineBadge = context.caption("本地翻译", 17f, bold = true)
-    private val settingsBtn = context.icon(R.drawable.ic_settings_2, "翻译引擎与密钥设置")
+    private val settingsBtn = context.icon(R.drawable.ic_settings_2, "翻译引擎与密钥设置") { callbacks.openSettings() }
     private val source = context.caption("", 14f)
     private val result = context.caption("", 16f)
     private val status = context.caption("", 13f, Glass.blue)
@@ -315,7 +315,7 @@ internal class TranslationPane(
         addView(body)
         body.addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(engineBadge, LayoutParams(0, context.px(44), 1f))
+            addView(engineBadge, LinearLayout.LayoutParams(0, context.px(44), 1f))
             addView(settingsBtn, context.px(44), context.px(44))
         }, LayoutParams(MATCH_PARENT, context.px(44)))
         listOf(source, status, result, actionBtn, copy, retryBtn, select).forEach { text ->

@@ -217,7 +217,7 @@ internal class ReadingPreferences(context: Context, private val host: View, titl
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         row("").apply {
-            removeAt(0)
+            removeViewAt(0)
             setPadding(context.px(15), context.px(10), context.px(14), context.px(10))
             addView(tv, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
