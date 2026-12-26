@@ -25,7 +25,8 @@ internal class ReaderInspector(
     private val onTranslate: (String) -> Unit,
     private val onSelectText: () -> Unit,
     private val getPage: () -> PdfPageView?,
-    private val jump: (Int) -> Unit
+    private val jump: (Int) -> Unit,
+    private val translationCallbacks: TranslationPaneCallbacks? = null
 ) : LinearLayout(context) {
     private val tabs = Segments(context, listOf("笔记", "翻译", "预览")) { showTab(it) }
     private val title = context.caption("批注索引", 17f, bold = true)
@@ -52,7 +53,7 @@ internal class ReaderInspector(
     private var filterIndex = 0
     private var items: List<InkIndex> = emptyList()
     private var selected: String? = null
-    val translation = TranslationPane(context, onSelectText)
+    val translation = TranslationPane(context, translationCallbacks ?: TranslationPaneCallbacks(selectText = onSelectText))
     private val preview = LinearLayout(context).apply { orientation = VERTICAL }
     private val previewTitle = context.caption("", 15f, bold = true)
     private val previewImage = ImageView(context).apply {
@@ -267,12 +268,44 @@ internal class ReaderInspector(
     }
 }
 
-internal class TranslationPane(context: Context, selectText: () -> Unit) : ScrollView(context) {
+/** Callbacks for the right-hand Translation tab (switch engine, settings, retry, select text). */
+data class TranslationPaneCallbacks(
+    val selectText: () -> Unit,
+    val openSettings: () -> Unit = {},
+    val switchEngine: () -> Unit = {},
+    val retry: () -> Unit = {}
+)
+
+/** Pure label helpers for the Translation pane so JVM tests do not touch Android Views. */
+object TranslationBadgeLogic {
+    fun engineToggleTarget(currentModeLabel: String): String =
+        if (currentModeLabel.contains("Qwen", ignoreCase = true)) "混元本地" else "Qwen-MT"
+
+    fun badgeLabel(engineLabel: String, isStreaming: Boolean): String {
+        val clean = engineLabel.ifBlank { "混元本地" }
+        return if (isStreaming) "$clean · 翻译中" else clean
+    }
+
+    fun headerTitle(engineLabel: String): String {
+        val clean = engineLabel.ifBlank { "混元本地" }
+        return if (clean.contains("Qwen", ignoreCase = true)) "在线翻译" else "本地翻译"
+    }
+}
+
+internal class TranslationPane(
+    context: Context,
+    private val callbacks: TranslationPaneCallbacks
+) : ScrollView(context) {
+    private val engineBadge = context.caption("本地翻译", 17f, bold = true)
+    private val settingsBtn = context.icon(R.drawable.ic_settings_2, "翻译引擎与密钥设置")
     private val source = context.caption("", 14f)
     private val result = context.caption("", 16f)
     private val status = context.caption("", 13f, Glass.blue)
     private val copy = context.caption("复制译文", 14f, Glass.blue, true)
+    private val retryBtn = context.caption("重新翻译", 14f, Glass.ink, true)
+    private val actionBtn = context.caption("", 14f, Color.WHITE, true)
     private val select = context.caption("划词翻译", 14f, Color.WHITE, true)
+    private var currentAction: (() -> Unit)? = null
 
     init {
         val body = LinearLayout(context).apply {
@@ -280,27 +313,76 @@ internal class TranslationPane(context: Context, selectText: () -> Unit) : Scrol
             setPadding(context.px(6), context.px(22), context.px(6), context.px(16))
         }
         addView(body)
-        body.addView(context.caption("本地翻译", 17f, bold = true))
-        listOf(source, status, result, copy, select).forEach { text ->
+        body.addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(engineBadge, LayoutParams(0, context.px(44), 1f))
+            addView(settingsBtn, context.px(44), context.px(44))
+        }, LayoutParams(MATCH_PARENT, context.px(44)))
+        listOf(source, status, result, actionBtn, copy, retryBtn, select).forEach { text ->
             text.setLineSpacing(context.px(3).toFloat(), 1f)
-            val height = if (text == copy || text == select) context.px(48) else WRAP_CONTENT
-            body.addView(text, LinearLayout.LayoutParams(MATCH_PARENT, height).apply { topMargin = context.px(16) })
+            val height = if (text == copy || text == select || text == retryBtn || text == actionBtn) context.px(46) else WRAP_CONTENT
+            body.addView(text, LinearLayout.LayoutParams(MATCH_PARENT, height).apply { topMargin = context.px(12) })
         }
+        engineBadge.gravity = Gravity.CENTER_VERTICAL
+        engineBadge.setOnClickListener { callbacks.switchEngine() }
+        settingsBtn.setOnClickListener { callbacks.openSettings() }
         source.setTextIsSelectable(true)
         result.setTextIsSelectable(true)
         select.gravity = Gravity.CENTER
         select.background = context.surface(Glass.blue, 16)
-        select.setOnClickListener { selectText() }
+        select.setOnClickListener { callbacks.selectText() }
+        retryBtn.gravity = Gravity.CENTER
+        retryBtn.background = context.surface(Color.WHITE, 16)
+        retryBtn.setOnClickListener {
+            if (source.text.toString().isNotBlank() && source.text.toString().startsWith("在论文上").not()) {
+                callbacks.retry()
+            }
+        }
+        actionBtn.gravity = Gravity.CENTER
+        actionBtn.setTextColor(Glass.blue)
+        actionBtn.background = context.surface(Color.WHITE, 16)
+        actionBtn.setOnClickListener { currentAction?.invoke() }
         copy.gravity = Gravity.CENTER
         copy.background = context.surface(Color.WHITE, 16)
         copy.setOnClickListener {
-            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("译文", result.text))
+            val txt = result.text.toString()
+            if (txt.isNotBlank()) {
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("译文", txt))
+                copy.text = "已复制"
+                postDelayed({ copy.text = "复制译文" }, 1500)
+            }
         }
         clear()
     }
 
-    fun clear() = show("在论文上划过文字，即可在这里查看原文和译文。", "", "")
+    fun updateEngineBadge(engineLabel: String, isStreaming: Boolean = false) {
+        engineBadge.text = TranslationBadgeLogic.headerTitle(engineLabel)
+        if (engineLabel.isNotBlank()) {
+            status.text = TranslationBadgeLogic.badgeLabel(engineLabel, isStreaming)
+            status.visibility = VISIBLE
+        }
+        engineBadge.contentDescription = "当前引擎 ${engineLabel}，点按切换为 ${TranslationBadgeLogic.engineToggleTarget(engineLabel)}"
+    }
+
+    fun showActionButton(label: String, onClick: () -> Unit) {
+        currentAction = onClick
+        actionBtn.text = label
+        actionBtn.visibility = VISIBLE
+    }
+
+    fun hideActionButton() {
+        currentAction = null
+        actionBtn.visibility = GONE
+    }
+
+    fun clear() {
+        hideActionButton()
+        show("在论文上划过文字，即可在这里查看原文和译文。", "", "")
+        copy.text = "复制译文"
+    }
+
     fun show(original: String, translated: String, label: String) {
+        hideActionButton()
         if (source.text != original) scrollTo(0, 0)
         source.text = original
         result.text = translated
@@ -308,5 +390,20 @@ internal class TranslationPane(context: Context, selectText: () -> Unit) : Scrol
         copy.visibility = if (translated.isBlank()) GONE else VISIBLE
         result.visibility = copy.visibility
         status.visibility = if (label.isBlank()) GONE else VISIBLE
+    }
+
+    /** Show an error state with an optional primary action button (e.g. "填入 API Key"). */
+    fun showError(original: String, message: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        if (source.text != original) scrollTo(0, 0)
+        source.text = original
+        result.visibility = GONE
+        copy.visibility = GONE
+        status.text = message
+        status.visibility = VISIBLE
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            showActionButton(actionLabel, onAction)
+        } else {
+            hideActionButton()
+        }
     }
 }
