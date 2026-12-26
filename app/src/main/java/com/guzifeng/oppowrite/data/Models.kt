@@ -232,5 +232,6 @@ data class MatchBlock(
     val quotedText: String,
     val rectsPt: List<RectF>,
     val prefix: String,
-    val suffix: String
+    val suffix: String,
+    val wholeLines: Boolean = false
 )

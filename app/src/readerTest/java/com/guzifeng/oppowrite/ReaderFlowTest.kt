@@ -122,19 +122,20 @@ class ReaderFlowTest {
         idle(300)
     }
 
-    private fun stroke(view: View, x: Float, y: Float, end: Float, tool: Int = MotionEvent.TOOL_TYPE_STYLUS) {
+    private fun stroke(view: View, x: Float, y: Float, end: Float, tool: Int = MotionEvent.TOOL_TYPE_STYLUS,
+                       endY: Float = y, cancel: Boolean = false) {
         val down = SystemClock.uptimeMillis()
         val props = MotionEvent.PointerProperties().apply { id = 0; toolType = tool }
         for (i in 0..16) {
             val coords = MotionEvent.PointerCoords().apply {
                 this.x = x + (end - x) * i / 16
-                this.y = y
+                this.y = y + (endY - y) * i / 16
                 pressure = 1f
                 touchMajor = 4f
             }
             val action = when (i) {
                 0 -> MotionEvent.ACTION_DOWN
-                16 -> MotionEvent.ACTION_UP
+                16 -> if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP
                 else -> MotionEvent.ACTION_MOVE
             }
             val event = MotionEvent.obtain(down, down + i * 12L, action, 1, arrayOf(props), arrayOf(coords),
@@ -143,6 +144,41 @@ class ReaderFlowTest {
             finally { event.recycle() }
         }
         idle(30)
+    }
+
+    @Test fun downwardStrokeCommitsGreyWhileReturnStrokeOffersAColour() {
+        start()
+        val text = listOf("Read the important", "result here next", "across all lines", "Another paragraph")
+        var next = 0
+        val chars = text.flatMapIndexed { row, line ->
+            line.mapIndexed { i, ch ->
+                val x = 80f + i * 8f
+                val y = 210f + row * 20f
+                com.guzifeng.oppowrite.data.CharBox(next++, ch, x, y, x + 8, y + 12)
+            }
+        }
+        page.setPageText(com.guzifeng.oppowrite.data.PageTextModel(595f, 842f, chars, text.joinToString("")))
+        val s = page.getScalePxPerPt()
+        fun down(cancel: Boolean = false) = stroke(page, 113*s, 216*s, 112*s, endY = 256*s, cancel = cancel)
+        down(true)
+        assertTrue(page.getHighlightsOnPage().isEmpty())
+        down()
+        await("grey line selection saved") { db.getIndexes(info!!.docHash).size == 1 }
+        val marked = db.getIndexes(info!!.docHash).single()
+        assertEquals(3, marked.quads.size)
+        assertEquals(0xffaab3bf.toInt(), marked.color)
+        assertEquals(text.take(3).joinToString(" "), marked.quotedText)
+        assertFalse(hasPendingSelection())
+        assertNull(field(activity, "colorBarPopup"))
+        down()
+        assertEquals(marked.indexId, page.getHighlightsOnPage().single().indexId)
+        stroke(page, 188*s, 216*s, 105*s, endY = 236*s)
+        assertTrue(hasPendingSelection())
+        val palette = popup("colorBarPopup")
+        click(ColorBarPopup.COLOR_NAMES[0], palette)
+        await("return stroke keeps both words") {
+            db.getIndexes(info!!.docHash).any { it.quotedText == "important result" && it.quads.size == 2 }
+        }
     }
 
     private fun selectText() {

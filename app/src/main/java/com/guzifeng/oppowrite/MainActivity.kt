@@ -1456,6 +1456,15 @@ class MainActivity : Activity() {
         if (drafts.isEmpty() || drafts.any { it.docHash != hash }) return
         val parts = drafts.map { (pageViews[it.pageIndex] ?: return) to it }
         colorBarPopup?.dismiss()
+        // A downward stroke already carries its grey colour. Do not replace existing notes
+        // or a chosen colour if the user retraces the same lines.
+        if (drafts.all { it.color != Color.TRANSPARENT }) {
+            val additions = drafts.filter { draft ->
+                highlightById.values.none { it.pageIndex == draft.pageIndex && overlapRatio(it.quads, draft.quads) > .72f }
+            }
+            if (additions.isNotEmpty()) commitSelection(additions, drafts.first().color)
+            return
+        }
         parts.forEach { (page, draft) -> page.previewSelection(draft.quads) }
         val bar = ColorBarPopup(parts.first().first)
         colorBarPopup = bar

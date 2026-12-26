@@ -578,7 +578,8 @@ class PdfPageView @JvmOverloads constructor(
         val drafts = selected.map { (page, match) ->
             InkIndex(
                 docHash = page.docHash, seqNo = 0, pageIndex = page.pageIndex,
-                color = Color.TRANSPARENT, quads = match.rectsPt,
+                color = if (match.wholeLines) 0xffaab3bf.toInt() else Color.TRANSPARENT,
+                quads = match.rectsPt,
                 charStart = match.fromIndex, charEnd = match.toIndexExclusive,
                 textHash = Integer.toHexString(match.quotedText.hashCode()),
                 quotedText = match.quotedText, prefix = match.prefix, suffix = match.suffix

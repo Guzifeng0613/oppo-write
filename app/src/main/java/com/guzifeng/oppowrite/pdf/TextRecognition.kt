@@ -19,12 +19,14 @@ data class PureMatchResult(
     val fromIndex: Int,
     val toIndexExclusive: Int,
     val lineRects: List<FloatArray>,
-    val orderedIndices: List<Int> = emptyList()
+    val orderedIndices: List<Int> = emptyList(),
+    val wholeLines: Boolean = false
 )
 
 object StrokeTextCore {
     /** Immutable page geometry reused during an entire drag, including the final UP. */
-    class PageLayout(val boxes: List<PtBox>) {
+    class PageLayout(val boxes: List<PtBox>, internal val characters: String? = null) {
+        internal val lines by lazy(LazyThreadSafetyMode.NONE) { LineGestures.rows(this) }
         val cellSize = 24f
         val grid = HashMap<Long, MutableList<Int>>()
         val rowBandIndices = ArrayList<MutableList<Int>>()
@@ -95,6 +97,7 @@ object StrokeTextCore {
     }
 
     internal fun recognizePrepared(layout: PageLayout, strokePoints: List<FloatArray>, brushWidthPt: Float): PureMatchResult? {
+        LineGestures.select(layout, strokePoints)?.let { return it }
         val boxes = layout.boxes
         val cellSize = layout.cellSize
         val grid = layout.grid
@@ -427,7 +430,7 @@ object StrokeTextCore {
 object StrokeTextRecognizer {
     /** 把同一笔迹识别为选区：高亮矩形直接使用视觉行连续包络（同行内不漏窄字母 a），引用文字同步补齐乱序流中漏在区间外的选中字。 */
     fun prepare(pageText: PageTextModel) = StrokeTextCore.PageLayout(
-        pageText.chars.map { PtBox(it.left, it.top, it.right, it.bottom) }
+        pageText.chars.map { PtBox(it.left, it.top, it.right, it.bottom) }, pageText.text
     )
 
     fun recognizeBlock(pageText: PageTextModel, strokePointsPt: List<PointF>, strokeWidthPt: Float,
@@ -458,7 +461,8 @@ object StrokeTextRecognizer {
             quotedText = quoted,
             rectsPt = rects,
             prefix = prefix,
-            suffix = suffix
+            suffix = suffix,
+            wholeLines = core.wholeLines
         )
     }
 }
