@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
+import com.guzifeng.oppowrite.data.HighlightColors
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.InkStroke
 import com.guzifeng.oppowrite.ink.PageInkDrawing
@@ -57,8 +58,7 @@ internal class AnnotatedPagePreview(context: Context) {
         canvas.scale(width / page.widthPt, height / page.heightPt)
         canvas.clipRect(0f, 0f, page.widthPt, page.heightPt)
         for (item in page.highlights) {
-            fill.color = item.color
-            fill.alpha = 96
+            fill.color = HighlightColors.fill(item.color)
             for (rect in item.quads) {
                 val extra = rect.height() * (page.thickness - 1f) * .5f
                 canvas.drawRoundRect(rect.left, rect.top - extra, rect.right, rect.bottom + extra, 1.5f, 1.5f, fill)

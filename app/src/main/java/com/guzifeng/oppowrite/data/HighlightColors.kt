@@ -9,6 +9,9 @@ internal object HighlightColors {
     val labels = listOf("柠檬黄", "珊瑚红", "薄荷绿", "天空蓝", "薰衣草紫", "品红", "橙色", "灰色")
     private val names = listOf("yellow", "red", "green", "blue", "purple", "magenta", "orange", "gray")
 
+    /** Apply opacity at draw time only. The editor, HTML, backups and colour picker retain RGB. */
+    fun fill(color: Int): Int = (color and 0x00ffffff) or (96 shl 24)
+
     fun parse(value: String): Int? {
         val raw = value.trim().lowercase()
         val name = names.indexOf(raw)

@@ -20,6 +20,7 @@ import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.Toast
+import com.guzifeng.oppowrite.data.HighlightColors
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.InkStroke
 import com.guzifeng.oppowrite.data.PageTextModel
@@ -585,7 +586,7 @@ class PdfPageView @JvmOverloads constructor(
         val drafts = selected.map { (page, match) ->
             InkIndex(
                 docHash = page.docHash, seqNo = 0, pageIndex = page.pageIndex,
-                color = if (match.wholeLines) com.guzifeng.oppowrite.data.HighlightColors.gray else Color.TRANSPARENT,
+                color = if (match.wholeLines) HighlightColors.gray else Color.TRANSPARENT,
                 quads = match.rectsPt,
                 charStart = match.fromIndex, charEnd = match.toIndexExclusive,
                 textHash = Integer.toHexString(match.quotedText.hashCode()),
@@ -716,8 +717,8 @@ class PdfPageView @JvmOverloads constructor(
 
             // 1. 已保存荧光高亮（纯荧光色块；无笔记时绝无任何方框数字或图标！）
             for (item in highlights) {
-                fillPaint.color = item.color
-                fillPaint.alpha = if (item.indexId == flashingIndexId) 150 else 96
+                fillPaint.color = HighlightColors.fill(item.color)
+                if (item.indexId == flashingIndexId) fillPaint.alpha = 150
                 if (item.quads.size > 1) {
                     drawBridge(canvas, bridges.getOrPut(item.indexId) { bridgePath(item.quads, 1f) }, fillPaint)
                 }

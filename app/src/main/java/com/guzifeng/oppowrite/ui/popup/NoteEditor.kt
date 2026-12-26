@@ -11,6 +11,8 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Html
 import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.TextPaint
 import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
@@ -33,6 +35,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.guzifeng.oppowrite.R
+import com.guzifeng.oppowrite.data.HighlightColors
 import com.guzifeng.oppowrite.data.InkIndex
 import com.guzifeng.oppowrite.data.NoteFormat
 import androidx.core.widget.doAfterTextChanged
@@ -50,6 +53,25 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Android's HTML serializer reads the original colour from BackgroundColorSpan. Only
+ * the draw operation uses the same translucent fill as the page and both previews. */
+private class NoteHighlightSpan(color: Int) : BackgroundColorSpan(color) {
+    override fun updateDrawState(tp: TextPaint) {
+        tp.bgColor = HighlightColors.fill(backgroundColor)
+    }
+}
+
+private fun richBody(html: String): CharSequence {
+    if (html.isBlank()) return ""
+    val body = SpannableStringBuilder(Html.fromHtml(html, Html.FROM_HTML_MODE_COMPACT))
+    for (span in body.getSpans(0, body.length, BackgroundColorSpan::class.java)) {
+        body.setSpan(NoteHighlightSpan(span.backgroundColor), body.getSpanStart(span),
+            body.getSpanEnd(span), body.getSpanFlags(span))
+        body.removeSpan(span)
+    }
+    return body
+}
 
 /** Shared by the docked notes panel and its portrait drawer. */
 internal class NoteEditor(
@@ -291,7 +313,7 @@ internal class NoteEditor(
                 palette.show(anchor, current) { color ->
                     if (end <= edit.length() && edit === richEdit) {
                         removeFormatting(edit.text, start, end, onlyBackground = true)
-                        edit.text.setSpan(BackgroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        edit.text.setSpan(NoteHighlightSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         richChanged = true
                     }
                 }
@@ -371,7 +393,7 @@ internal class NoteEditor(
         for (span in text.getSpans(start, end, CharacterStyle::class.java)) {
             if (onlyBackground && span !is BackgroundColorSpan) continue
             val copy: () -> CharacterStyle = when (span) {
-                is BackgroundColorSpan -> { { BackgroundColorSpan(span.backgroundColor) } }
+                is BackgroundColorSpan -> { { NoteHighlightSpan(span.backgroundColor) } }
                 is ForegroundColorSpan -> { { ForegroundColorSpan(span.foregroundColor) } }
                 is StyleSpan -> { { StyleSpan(span.style) } }
                 is UnderlineSpan -> { { UnderlineSpan() } }
@@ -613,8 +635,7 @@ internal class NoteEditor(
         when (format) {
             NoteFormat.TEXT -> textEdit?.setText(idx.noteText)
             NoteFormat.RICH -> {
-                richEdit?.setText(if (idx.noteRichHtml.isBlank()) ""
-                    else Html.fromHtml(idx.noteRichHtml, Html.FROM_HTML_MODE_COMPACT))
+                richEdit?.setText(richBody(idx.noteRichHtml))
                 richChanged = false
                 refreshThumbnails(editable = false)
             }

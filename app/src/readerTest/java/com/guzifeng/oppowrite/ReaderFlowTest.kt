@@ -20,6 +20,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.descendants
 import com.guzifeng.oppowrite.data.IndexDatabase
+import com.guzifeng.oppowrite.data.HighlightColors
 import com.guzifeng.oppowrite.data.PaperField
 import com.guzifeng.oppowrite.data.trashItems
 import com.guzifeng.oppowrite.data.cached
@@ -815,7 +816,15 @@ class ReaderFlowTest {
         awaitDialog("编辑笔记")
         val body = dialog().descendants.filterIsInstance<EditText>().single { it.isShown }
         assertTrue(body.text.contains("Study design"))
-        assertTrue(body.text.getSpans(0, body.length(), android.text.style.BackgroundColorSpan::class.java).isNotEmpty())
+        fun verifyFill(text: android.text.Spanned, offset: Int, color: Int) {
+            val span = text.getSpans(offset, offset + 1, android.text.style.BackgroundColorSpan::class.java).single()
+            assertEquals(color, span.backgroundColor)
+            val paint = android.text.TextPaint()
+            span.updateDrawState(paint)
+            assertEquals(HighlightColors.fill(color), paint.bgColor)
+            assertEquals(96, android.graphics.Color.alpha(paint.bgColor))
+        }
+        verifyFill(body.text, body.text.indexOf("Study design"), ColorBarPopup.PALETTE[3])
         await("image preview ready") {
             dialog().descendants.filterIsInstance<ImageView>().any {
                 it.contentDescription == "放大笔记图片 1" && it.drawable != null
@@ -840,6 +849,9 @@ class ReaderFlowTest {
         }
         paint(0, 6, 0)
         paint(2, 4, 5)
+        verifyFill(edit.text, 0, ColorBarPopup.PALETTE[0])
+        verifyFill(edit.text, 3, ColorBarPopup.PALETTE[5])
+        verifyFill(edit.text, 5, ColorBarPopup.PALETTE[0])
         click("完成并保存", dialog())
         await("save standalone note") { db.getIndexes(note.docHash).single().richText().contains("新增实验") }
         val restored = android.text.Html.fromHtml(db.getIndexes(note.docHash).single().noteRichHtml,
